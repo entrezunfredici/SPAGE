@@ -1,0 +1,16 @@
+# Compilation Rust
+/target/
+**/*.rs.bk
+
+# Résultats de simulation exportés
+/output/
+
+# Réglages locaux
+.claude/settings.local.json
+.env
+
+# Système et éditeurs
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

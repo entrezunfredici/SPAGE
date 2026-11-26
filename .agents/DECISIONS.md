@@ -1,0 +1,13 @@
+# Registre des décisions
+
+| Décision | Statut |
+| --- | --- |
+| [ADR 0001 — Rust pour le moteur](design/adr/0001-rust.md) | Actée dans le README |
+| [ADR 0002 — Valider la physique en headless](design/adr/0002-headless-first.md) | Actée dans le README |
+| [ADR 0003 — Démarrer avec deux crates](design/adr/0003-start-with-two-crates.md) | Acceptée |
+| [ADR 0004 — Bibliothèque vectorielle `glam`](design/adr/0004-math-library.md) | Acceptée |
+| [ADR 0005 — Rendu et lumière](design/adr/0005-rendering-and-light.md) | Proposition à décider avant le jalon de rendu |
+| [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
+| [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
+
+Lorsqu'un choix d'architecture est acté, documenter son contexte, ses options et ses conséquences dans un ADR.

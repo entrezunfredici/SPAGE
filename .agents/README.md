@@ -1,0 +1,17 @@
+# Documentation de travail de SPAGE
+
+Cette documentation guide la réalisation et la validation du premier moteur physique headless. Le [README du dépôt](../README.md) présente le projet. [AGENTS.md](../AGENTS.md) fixe les règles transversales.
+
+| Pour travailler sur… | Consulter |
+| --- | --- |
+| Le périmètre et la prochaine étape | [État actuel](project/current-state.md), [feuille de route](project/roadmap.md), [vision](project/vision.md) |
+| Les jalons et décisions durables | [Historique](project/history.md), [registre des décisions](DECISIONS.md), [choix de Rust](design/adr/0001-rust.md), [priorité au moteur headless](design/adr/0002-headless-first.md) |
+| Les changements dans les consignes | [Journal des consignes](CHANGELOG_AGENTS.md) |
+| Le code Rust et ses dépendances | [Règles Rust](rules/rust.md), [frontières des couches](rules/architecture.md), [architecture V0.1](design/architecture.md) |
+| Le temps et l'ordre d'un pas | [Boucle de simulation](design/simulation-loop.md), [intégration temporelle](knowledge/physics/numerical-methods/time-integration.md) |
+| Les modèles mécaniques | [Lois de Newton](knowledge/physics/mechanics/newton-laws.md), [chute libre et projectile](knowledge/physics/mechanics/free-fall.md), [oscillateur harmonique](knowledge/physics/mechanics/harmonic-oscillator.md) |
+| Les tests et la précision | [Règles de test](rules/testing.md), [précision numérique](rules/numerical-accuracy.md), [cas de référence](validation/reference-cases.md) |
+| Le profilage et les mesures | [Règles de performance](rules/performance.md) |
+| La marche à suivre pour contribuer | [Implémenter une fonctionnalité](workflows/implement-feature.md), [ajouter un modèle physique](workflows/add-physics-model.md) |
+
+Mettre à jour l'état actuel quand une fonctionnalité ou un contrôle devient disponible. Consigner dans un ADR les décisions qui modifient durablement l'architecture. Lorsqu'un modèle ou une méthode change, mettre à jour sa fiche et les cas de référence concernés.

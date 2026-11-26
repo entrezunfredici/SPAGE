@@ -1,0 +1,82 @@
+//! Chemin complet : exécution du binaire puis relecture du CSV exporté.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_simulation-cli"))
+        .args(args)
+        .output()
+        .expect("lancement du CLI")
+}
+
+fn temp_file(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+#[test]
+fn projectile_export() {
+    let path = temp_file("projectile.csv");
+    let output = cli(&["projectile", "--out", path.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+
+    let csv = fs::read_to_string(&path).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "step,time_s,x_m,y_m,z_m,vx_m_per_s,vy_m_per_s,vz_m_per_s"
+    );
+    let rows: Vec<Vec<f64>> = lines
+        .map(|line| line.split(',').map(|v| v.parse().unwrap()).collect())
+        .collect();
+    assert_eq!(rows.len(), 101);
+
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), 8);
+        assert_eq!(row[0], index as f64);
+        assert!((row[1] - index as f64 * 0.01).abs() <= 1e-12);
+    }
+    assert_eq!(rows[0][2..], [1.0, 2.0, 10.0, 4.0, -3.0, 5.0]);
+
+    let expected = [5.0, -1.0, 10.04595, 4.0, -3.0, -4.81];
+    for (actual, expected) in rows[100][2..].iter().zip(expected) {
+        assert!((actual - expected).abs() <= 1e-10, "{actual} ≠ {expected}");
+    }
+}
+
+#[test]
+fn standard_output_with_options() {
+    let output = cli(&["free-fall", "--dt", "0.5", "--steps", "2", "--mass", "3"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 4);
+}
+
+#[test]
+fn invalid_input_fails_without_touching_the_output_file() {
+    let path = temp_file("preserved.csv");
+    fs::write(&path, "à conserver").unwrap();
+    let out = path.to_str().unwrap();
+
+    for args in [
+        ["free-fall", "--dt", "0", "--out", out],
+        ["free-fall", "--dt", "NaN", "--out", out],
+        ["free-fall", "--mass", "-1", "--out", out],
+        ["free-fall", "--steps", "-3", "--out", out],
+    ] {
+        let output = cli(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "à conserver");
+}
+
+#[test]
+fn usage_errors_and_help() {
+    assert_eq!(cli(&[]).status.code(), Some(2));
+    assert_eq!(cli(&["inconnu"]).status.code(), Some(2));
+    assert_eq!(cli(&["free-fall", "--dt"]).status.code(), Some(2));
+    assert_eq!(cli(&["free-fall", "--x", "1"]).status.code(), Some(2));
+    assert!(cli(&["--help"]).status.success());
+}

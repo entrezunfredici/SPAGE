@@ -62,14 +62,16 @@ spage/
 │   │       └── numerical-methods/
 │   │           └── time-integration.md
 │   ├── design/
-│   │   ├── architecture.md           # Architecture de la V0.1
+│   │   ├── architecture.md           # Architecture actuelle
 │   │   ├── simulation-loop.md        # Gestion du temps et ordre des systèmes
 │   │   └── adr/
 │   │       ├── 0001-rust.md
 │   │       ├── 0002-headless-first.md
 │   │       ├── 0003-start-with-two-crates.md
 │   │       ├── 0004-math-library.md
-│   │       └── 0005-rendering-and-light.md
+│   │       ├── 0005-rendering-and-light.md
+│   │       ├── 0006-central-engine.md
+│   │       └── 0007-reference-frames-and-simulation-modes.md
 │   ├── workflows/
 │   │   ├── implement-feature.md      # Processus de réalisation d'une fonctionnalité
 │   │   └── add-physics-model.md      # Ajout et validation d'un nouveau modèle
@@ -77,7 +79,10 @@ spage/
 │       └── reference-cases.md        # Chute libre et autres cas analytiques
 │
 ├── crates/
-│   └── physics-dynamics/             # Forces, mouvements, intégrateurs, temps et état
+│   ├── engine-core/                  # Grandeurs, particule, contrats, intégrateur, temps et état
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   └── physics-dynamics/             # Lois de la dynamique et leurs grandeurs
 │       ├── Cargo.toml
 │       └── src/lib.rs
 │
@@ -100,7 +105,6 @@ Les modules ci-dessous **ne doivent pas être créés vides dès le premier comm
 ```text
 crates/
 ├── foundation/                      # Types partagés, à extraire au besoin (ADR 0003)
-├── engine-core/                     # Orchestration des solveurs, à extraire au besoin (ADR 0003)
 ├── physics-collision/               # Détection et résolution des contacts
 ├── physics-constraints/             # Articulations et contraintes mécaniques
 ├── physics-materials/               # Propriétés des matériaux
@@ -144,7 +148,7 @@ apps/
 7. **Pas de contournement du borrow checker par réflexe.** `clone`, `Arc<Mutex<_>>`, allocations ou `unsafe` nécessitent une justification lorsqu'ils servent seulement à contourner un problème de conception.
 8. **Pas de code `unsafe` sans décision explicite**, audit du contrat de sûreté et tests adaptés.
 9. **Éviter les dépendances circulaires.** Les couches de plus haut niveau utilisent les couches fondamentales, pas l'inverse.
-10. **Mettre les documents à jour** lorsqu'une API, une hypothèse physique ou une décision d'architecture change.
+10. **Documenter au bon niveau.** Étape micro : seulement `current-state.md`. Étape macro (jalon terminé ou décision durable) : aussi la documentation générale. Une équation, une hypothèse physique ou une tolérance modifiée est corrigée immédiatement. Définitions dans [`current-state.md`](.agents/project/current-state.md).
 
 ## 5. Ordre de travail recommandé pour chaque tâche
 
@@ -161,7 +165,7 @@ apps/
    ```
 
 6. Effectuer les comparaisons analytiques et les benchmarks applicables ; consigner les tolérances.
-7. Mettre à jour `.agents/project/current-state.md`, puis la documentation et les ADR si nécessaire.
+7. Mettre à jour `.agents/project/current-state.md` ; à une étape macro, aussi la documentation générale et les ADR.
 8. Résumer précisément les fichiers modifiés, les commandes réellement exécutées et les limites restantes.
 
 **Ne jamais prétendre avoir exécuté une commande ou vérifié un résultat si cela n'a pas été fait.**
@@ -187,10 +191,10 @@ Exemple : pour une chute libre verticale sans résistance de l'air, comparer à 
 - **Git** est la référence pour l'historique détaillé du code.
 - `.agents/project/history.md` consigne seulement les jalons et enseignements importants.
 - `.agents/design/adr/` consigne les décisions ayant une portée architecturale : problème, options, décision, compromis et date.
-- `.agents/project/current-state.md` décrit **ce qui est effectivement implémenté**, avec les tests connus ; il ne doit jamais recopier la feuille de route comme si elle était terminée.
+- `.agents/project/current-state.md` suit les étapes micro du jalon en cours et décrit **ce qui est effectivement implémenté**, avec les tests connus ; une case n'est cochée qu'après vérification.
 
 ## 8. Priorité immédiate
 
-**Construire la V0.1 headless :** dépôt Rust compilable, état physique minimal, temps de simulation, première intégration numérique, chute libre et validation analytique.
+La V0.1 headless est livrée. Le jalon en cours et ses étapes sont dans [`current-state.md`](.agents/project/current-state.md).
 
 **Ne pas commencer le renderer, les fluides, la thermodynamique ou la relativité tant que ce socle n'est pas fonctionnel et testé**, sauf décision explicite modifiant la feuille de route.

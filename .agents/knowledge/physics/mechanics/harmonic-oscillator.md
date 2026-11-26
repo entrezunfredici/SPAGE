@@ -35,6 +35,6 @@ Avec [Euler semi-implicite](../numerical-methods/time-integration.md), `a_n = -�
 
 Les valeurs et seuils sont dans les [cas de référence](../../../validation/reference-cases.md).
 
-**Module prévu** — `physics-dynamics`, jalon V0.2. Modèle documenté, implémentation à venir.
+**Module** — `physics-dynamics`, `spring.rs`. Implémenté et vérifié (ressort isotrope, essais à une dimension).
 
 **Sources** — OpenStax, *University Physics, Volume 1*, [oscillateur harmonique](https://openstax.org/books/university-physics-volume-1/pages/15-1-simple-harmonic-motion). E. Hairer, C. Lubich et G. Wanner, *Geometric Numerical Integration*, 2e éd., Springer, 2006.

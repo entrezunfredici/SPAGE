@@ -1,15 +1,10 @@
-//! Translation d'une particule ponctuelle sous gravité uniforme, à pas fixe.
+//! Lois de la dynamique de translation : gravité uniforme et ressort linéaire.
 //!
-//! Unités SI, repère cartésien direct, `+z` vers le haut. Le modèle ne comprend
-//! ni traînée, ni contact, ni rotation.
+//! Chaque loi implémente [`engine_core::ForceModel`]. Les grandeurs propres à ce
+//! domaine sont déclarées ici.
 
-mod error;
-mod integrator;
-mod particle;
-mod simulation;
+mod gravity;
+mod spring;
 
-pub use error::SimulationError;
-pub use glam::DVec3;
-pub use integrator::semi_implicit_euler;
-pub use particle::Particle;
-pub use simulation::Simulation;
+pub use gravity::UniformGravity;
+pub use spring::{LinearSpring, Stiffness};

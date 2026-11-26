@@ -8,4 +8,6 @@ Après ce jalon, la feuille de route prévoit les corps rigides et les premiers 
 
 L'ambition d'ensemble est volontairement très grande et elle est maintenue. Le développement est progressif : un jalon exécutable et vérifié à la fois.
 
+Le moteur visera deux modes réalistes. **SimulMax** calcule tout et reste la référence la plus fidèle. **Optimix** ne calcule que l'essentiel, selon la distance et l'influence des objets, avec un écart borné et mesuré par rapport à SimulMax ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)).
+
 Voir la [feuille de route locale](roadmap.md) et la [présentation générale](../../README.md).

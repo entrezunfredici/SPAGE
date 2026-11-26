@@ -7,6 +7,8 @@ pub enum SimulationError {
     InvalidMass(f64),
     /// Le pas de temps (s) doit être fini et strictement positif.
     InvalidTimeStep(f64),
+    /// Paramètre de modèle hors de son domaine : nom et valeur.
+    InvalidParameter(&'static str, f64),
     /// La grandeur nommée contient une valeur infinie ou `NaN`.
     NonFiniteInput(&'static str),
     /// Le pas visant l'indice donné produirait une valeur non finie.
@@ -23,6 +25,9 @@ impl fmt::Display for SimulationError {
             }
             Self::InvalidTimeStep(dt) => {
                 write!(f, "pas de temps invalide : {dt} s (attendu : fini et > 0)")
+            }
+            Self::InvalidParameter(name, value) => {
+                write!(f, "paramètre invalide : {name} = {value}")
             }
             Self::NonFiniteInput(name) => write!(f, "valeur non finie : {name}"),
             Self::NonFiniteStep(step) => {

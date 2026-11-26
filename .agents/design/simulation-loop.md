@@ -6,7 +6,7 @@ La simulation démarre à l'état `S₀` au temps `t₀ = 0 s`. La V0.1 utilise 
 
 ## Ordre d'un pas
 
-1. Lire l'état courant et calculer l'accélération applicable au début du pas. En gravité uniforme, sa valeur peut être fournie directement par le champ.
+1. Lire l'état courant, additionner les forces des modèles actifs au début du pas et diviser par la masse pour obtenir l'accélération.
 2. Calculer la nouvelle vitesse à partir de l'accélération.
 3. Calculer la nouvelle position avec cette vitesse, selon la méthode d'[Euler semi-implicite](../knowledge/physics/numerical-methods/time-integration.md).
 4. Valider le résultat et avancer ensemble l'état et le compteur. Si le calcul échoue, le noyau conserve le dernier état complet et renvoie une erreur.

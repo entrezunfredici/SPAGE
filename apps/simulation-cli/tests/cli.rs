@@ -80,3 +80,28 @@ fn usage_errors_and_help() {
     assert_eq!(cli(&["free-fall", "--x", "1"]).status.code(), Some(2));
     assert!(cli(&["--help"]).status.success());
 }
+
+#[test]
+fn oscillator_scenario() {
+    let output = cli(&["oscillator", "--steps", "25"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let last: Vec<f64> = text
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    // Quart de période : valeurs d'Euler semi-implicite à h = 0.01 s.
+    assert!(
+        (last[2] + 0.031689940570227).abs() <= 1e-10,
+        "x = {}",
+        last[2]
+    );
+    assert!(
+        (last[5] + 6.286288021851852).abs() <= 1e-10,
+        "v = {}",
+        last[5]
+    );
+}

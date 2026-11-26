@@ -14,4 +14,4 @@ Cette documentation guide la réalisation et la validation du premier moteur phy
 | Le profilage et les mesures | [Règles de performance](rules/performance.md) |
 | La marche à suivre pour contribuer | [Implémenter une fonctionnalité](workflows/implement-feature.md), [ajouter un modèle physique](workflows/add-physics-model.md) |
 
-Mettre à jour l'état actuel quand une fonctionnalité ou un contrôle devient disponible. Consigner dans un ADR les décisions qui modifient durablement l'architecture. Lorsqu'un modèle ou une méthode change, mettre à jour sa fiche et les cas de référence concernés.
+L'[état actuel](project/current-state.md) suit les étapes micro ; le reste de cette documentation évolue aux étapes macro, selon les définitions qu'il donne. Consigner dans un ADR les décisions qui modifient durablement l'architecture. Lorsqu'un modèle ou une méthode change, mettre à jour sa fiche et les cas de référence concernés.

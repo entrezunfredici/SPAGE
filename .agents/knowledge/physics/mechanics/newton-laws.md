@@ -22,6 +22,6 @@ Le modèle utilise un repère cartésien direct, avec `+z` vers le haut, et des 
 
 La [méthode d'intégration](../numerical-methods/time-integration.md) fait évoluer position et vitesse. Le [cas de mouvement libre](../../../validation/reference-cases.md) vérifie la vitesse constante et le déplacement sur chaque axe. La [chute libre](free-fall.md) vérifie l'effet d'une force externe uniforme.
 
-**Module** — `physics-dynamics`. Implémenté pour une particule sous gravité uniforme ou sans force.
+**Module** — `physics-dynamics`. Somme des forces dans `engine-core` ; implémenté pour une particule.
 
 **Source** — OpenStax, *University Physics, Volume 1*, chap. 5. [Première loi](https://openstax.org/books/university-physics-volume-1/pages/5-2-newtons-first-law), [deuxième loi](https://openstax.org/books/university-physics-volume-1/pages/5-3-newtons-second-law), [troisième loi](https://openstax.org/books/university-physics-volume-1/pages/5-5-newtons-third-law).

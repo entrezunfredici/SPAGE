@@ -1,6 +1,6 @@
 # ADR 0003 — Démarrer avec deux crates
 
-- **Statut** — accepté
+- **Statut** — accepté, remplacé pour `engine-core` par l'[ADR 0006](0006-central-engine.md)
 - **Date** — 26 novembre 2026
 
 ## Contexte

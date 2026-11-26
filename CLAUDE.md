@@ -23,3 +23,4 @@ L'[index de la documentation](.agents/README.md) couvre le reste.
 - L'ambition long terme (multiphysique, rendu maison, moteur de jeu) est maintenue. On l'atteint jalon par jalon, sans créer d'avance les modules des jalons suivants.
 - Un jalon est terminé quand ses critères de sortie sont vérifiés par des commandes réellement exécutées.
 - La documentation suit le code : ne pas ajouter de document sans besoin présent.
+- Étape micro : mettre à jour seulement l'état actuel. La documentation générale attend une étape macro (règle 10 d'`AGENTS.md`).

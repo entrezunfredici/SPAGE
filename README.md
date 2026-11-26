@@ -46,6 +46,10 @@ Le projet utilisera un **Cargo Workspace**. Les crates seront créées au fur et
 
 Une simulation crédible à l'écran n'est pas forcément scientifiquement correcte. Les modèles indiqueront leurs unités SI, leurs domaines de validité, leurs méthodes numériques et leur erreur estimée ou mesurée. Les conservations de masse, d'énergie et de quantité de mouvement seront vérifiées **lorsqu'elles s'appliquent** au système considéré.
 
+### Deux modes de simulation (prévus)
+
+**SimulMax** calculera tout, avec la meilleure fidélité que permettent les modèles. **Optimix** ne calculera que l'essentiel, en jugeant la distance et l'influence des objets : il restera proche de SimulMax, avec un écart borné et mesuré. Voir l'[ADR 0007](.agents/design/adr/0007-reference-frames-and-simulation-modes.md).
+
 ### Performance fondée sur les mesures
 
 Rust permet un contrôle fin des données et des ressources, mais ne garantit pas à lui seul la rapidité. Les optimisations seront guidées par le profilage et les benchmarks.
@@ -171,7 +175,7 @@ Une fonctionnalité n'est considérée comme terminée que si :
 
 ## 9. État actuel
 
-**V0.1 headless implémentée** : une particule sous gravité uniforme ou sans force, à pas fixe, avec export CSV. Les autres modules décrits ci-dessus restent une cible. Le détail est dans [l'état actuel](.agents/project/current-state.md).
+**V0.1 headless implémentée** : une particule sous gravité uniforme ou sans force, à pas fixe, avec export CSV. La V0.2 est en cours : moteur central et ressort. Les autres modules décrits ci-dessus restent une cible. Le détail est dans [l'état actuel](.agents/project/current-state.md).
 
 ```sh
 cargo test --workspace

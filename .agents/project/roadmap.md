@@ -9,9 +9,22 @@ L'ambition long terme est maintenue. Chaque jalon livre quelque chose d'exécuta
 | V0.0 Fondations | Toolchain, workspace Cargo, intégration continue | Formatage, Clippy et tests passent depuis la racine et en CI |
 | V0.1 Translation | Pas fixe, particule, gravité uniforme, intégrateur, CLI et export CSV | Mouvement libre, chute, convergence, projectile et export vérifiés |
 | V0.2 Forces dépendant de l'état | Ressort, traînée, comparaison d'intégrateurs | Oscillateur harmonique : convergence, stabilité et énergie vérifiées. Cas de référence pour la traînée |
-| V0.3 Premières collisions | Sphères et plans, rebonds | Chocs élastiques et inélastiques comparés aux bilans attendus ; comportement aux grandes vitesses documenté |
-| V0.4 Corps rigides | Orientation, inertie, moments | Rotation libre : bilans du moment cinétique et de l'énergie |
+| V0.3 Premières collisions | Plusieurs corps, sphères et plans, rebonds | Chocs élastiques et inélastiques comparés aux bilans attendus ; comportement aux grandes vitesses documenté |
+| V0.4 Corps rigides et référentiels | Orientation, inertie, moments, référentiels accélérés ou en rotation | Rotation libre : bilans du moment cinétique et de l'énergie. Forces fictives comparées au calcul en référentiel inertiel |
 | V0.5 Contacts et contraintes | Frottement, empilements, articulations | Pile de boîtes stable sur une durée fixée ; plan incliné et pendule comparés à des références |
+
+Avant la V0.3, la représentation des corps doit tenir compte des référentiels et des niveaux de détail ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). Jusqu'au mode Optimix, tout est simulé : c'est SimulMax.
+
+## Grandes scènes et mode Optimix
+
+Ces jalons sont headless : la zone observée est une donnée du scénario. Ils peuvent donc avancer avant ou après le rendu.
+
+| Jalon | Livrable | Critère de sortie |
+| --- | --- | --- |
+| G1 N corps | Gravitation mutuelle entre corps, en SimulMax | Orbite à deux corps comparée à la solution analytique ; bilans d'énergie et de quantités de mouvement ; coût mesuré selon le nombre de corps |
+| G2 Optimix, gravité | Critère d'influence, regroupement des petits corps, niveaux de détail | Écart avec SimulMax sous un seuil fixé à l'avance ; gain mesuré ; corps rapide approchant la zone observée bien suivi ; transitions sans saut |
+
+G1 demande la V0.3. Les autres domaines définiront leur propre critère d'influence quand ils existeront.
 
 ## Rendu et interaction
 
@@ -31,12 +44,12 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | Fluides | Un écoulement simple de référence |
 | Couplage multiphysique | Échange entre deux solveurs déjà validés |
 | Électromagnétisme | Charge dans des champs uniformes |
-| Gravitation et relativité | Problème à N corps, puis modèles relativistes spécialisés |
+| Relativité | Modèles relativistes spécialisés, après le jalon G1 |
 | Rendu avancé | Matériaux, éclairage, lancer de rayons |
 | Moteur de jeu | Ressources, gameplay, éditeur |
 
 ## Prochaine action
 
-La V0.1 est implémentée et vérifiée en local. Exécuter l'intégration continue pour clore la V0.0, puis ouvrir la V0.2 avec l'oscillateur harmonique. Voir l'[état actuel](current-state.md).
+Les jalons V0.0 et V0.1 sont terminés. Le jalon en cours est la V0.2. Voir l'[état actuel](current-state.md).
 
 Les étapes détaillées sont dans la [boucle de simulation](../design/simulation-loop.md) et les [cas de référence](../validation/reference-cases.md). La présentation des phases figure dans le [README](../../README.md).

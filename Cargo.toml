@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/physics-dynamics", "apps/simulation-cli"]
+members = ["crates/engine-core", "crates/physics-dynamics", "apps/simulation-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std", "f64"] }
+engine-core = { path = "crates/engine-core" }
 physics-dynamics = { path = "crates/physics-dynamics" }
 
 [workspace.lints.rust]

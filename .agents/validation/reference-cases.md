@@ -1,6 +1,6 @@
 # Cas de référence de la V0.1
 
-Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur reste à implémenter.
+Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur est automatisé dans `crates/physics-dynamics/tests/harmonic_oscillator.rs`.
 
 ## Conditions communes
 
@@ -32,7 +32,7 @@ Vérifier que le rapport entre deux erreurs absolues successives appartient à `
 - **Écart vertical attendu** — `-0.04905 m`, soit `z_num = 10.04595 m`. Appliquer les marges communes aux composantes et au temps.
 - **Contrôle CLI** — relire l'en-tête défini dans la [boucle de simulation](../design/simulation-loop.md), puis les 101 lignes de données attendues. Vérifier les indices consécutifs, le temps `n × h`, les conditions initiales à l'indice 0 et le résultat numérique à l'indice 100.
 
-## Oscillateur harmonique (V0.2)
+## Oscillateur harmonique
 
 Voir la [fiche](../knowledge/physics/mechanics/harmonic-oscillator.md). Les marges communes ci-dessus ne s'appliquent pas à ce cas.
 
@@ -50,7 +50,7 @@ Chaque erreur est attendue à `1e-6 m` près, et le rapport entre deux erreurs s
 - **Énergie** (`h = 0.01 s`, `10 000` pas) — l'écart relatif maximal `|E - E₀| / E₀` reste inférieur à `0.035` (environ `0.0324` calculé).
 - **Grandeur conservée** — sur le même essai, `E - ½ h k x v` varie de moins de `1e-10` en relatif.
 
-Ces valeurs viennent d'un calcul indépendant en Python (flottants double précision) du 26 novembre 2026, pas du moteur.
+Ces valeurs viennent d'un calcul indépendant en Python (flottants double précision) du 26 novembre 2026, fait avant l'implémentation dans le moteur.
 
 ## Entrées invalides
 

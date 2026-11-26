@@ -23,6 +23,6 @@ Les premiers cas évoluent sur une durée finie dans l'espace libre. Le pas se c
 
 Sous accélération constante, Euler semi-implicite et Euler explicite font des erreurs de même amplitude et de signes opposés, et Verlet vitesse serait exact aux arrondis près. L'intérêt d'Euler semi-implicite est son comportement énergétique borné sur les systèmes oscillants, pour un coût d'une évaluation des forces par pas. Comparer les méthodes au jalon V0.2.
 
-**Module** — `physics-dynamics`, `integrator.rs`. Implémenté. Voir la [boucle](../../../design/simulation-loop.md) et les [cas de référence](../../../validation/reference-cases.md).
+**Module** — `engine-core`, `integrator.rs`. Implémenté. Voir la [boucle](../../../design/simulation-loop.md) et les [cas de référence](../../../validation/reference-cases.md).
 
 **Source** — E. Hairer, C. Lubich et G. Wanner, *Geometric Numerical Integration*, 2e éd., Springer, 2006. [Ouvrage de référence](https://link.springer.com/book/10.1007/3-540-30666-8).

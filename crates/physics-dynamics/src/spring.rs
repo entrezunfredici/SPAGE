@@ -1,7 +1,7 @@
 use std::ops::Mul;
 
 use engine_core::quantities::{Displacement, Energy, Force, Position, Time};
-use engine_core::{ForceModel, Particle, SimulationError};
+use engine_core::{BodyState, ForceModel, SimulationError};
 
 /// Raideur d'un ressort en N/m.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,13 +37,13 @@ impl LinearSpring {
 }
 
 impl ForceModel for LinearSpring {
-    fn force(&self, particle: &Particle, _time: Time) -> Force {
-        self.stiffness * (particle.position() - self.anchor)
+    fn force(&self, body: &BodyState<'_>, _time: Time) -> Force {
+        self.stiffness * (body.particle.position() - self.anchor)
     }
 
     /// `½ k |r - ancrage|²`.
-    fn potential_energy(&self, particle: &Particle) -> Option<Energy> {
-        let extension = particle.position() - self.anchor;
+    fn potential_energy(&self, body: &BodyState<'_>) -> Option<Energy> {
+        let extension = body.particle.position() - self.anchor;
         Some(Energy(
             0.5 * self.stiffness.0 * extension.0.length_squared(),
         ))

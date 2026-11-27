@@ -1,12 +1,13 @@
 //! Cas « Comparaison d'intégrateurs » de `.agents/validation/reference-cases.md`.
 
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError};
+use engine_core::{DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError, Sphere};
 use physics_dynamics::{
-    Density, Diameter, DynamicViscosity, Fluid, LinearSpring, QuadraticDrag,
-    QuadraticDragCoefficient, SphereDrag, Stiffness, UniformGravity,
+    Density, DynamicViscosity, Fluid, LinearSpring, QuadraticDrag, QuadraticDragCoefficient,
+    SphereDrag, Stiffness, UniformGravity,
 };
 
 use Integrator::{ExplicitEuler, SemiImplicitEuler, VelocityVerlet};
@@ -158,17 +159,17 @@ fn validity_is_checked_at_every_evaluation() {
         Mass(100.0),
     )
     .unwrap();
-    let forces: Vec<Box<dyn ForceModel>> = vec![
-        gravity(),
-        Box::new(SphereDrag::new(air, Diameter(0.1)).unwrap()),
-    ];
+    let forces: Vec<Box<dyn ForceModel>> = vec![gravity(), Box::new(SphereDrag::new(air).unwrap())];
     let mut simulation = Simulation::new(start, forces, Time(0.1))
         .unwrap()
         .with_integrator(VelocityVerlet);
+    let id = simulation.bodies().next().unwrap();
+    let sphere = Arc::new(Sphere::new(0.05).unwrap());
+    simulation.set_shape(id, sphere).unwrap();
 
     assert!(matches!(
         simulation.advance(),
-        Err(SimulationError::OutOfValidity(1, _))
+        Err(SimulationError::OutOfValidity(1, _, _))
     ));
     assert_eq!(simulation.step(), 0);
     assert_eq!(simulation.particle(), start);

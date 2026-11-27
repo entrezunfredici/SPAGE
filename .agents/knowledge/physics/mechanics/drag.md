@@ -63,7 +63,7 @@ Ces solutions se vérifient par substitution dans `m dv/dt = ΣF`.
 
 ## Hypothèses et limites
 
-Particule ponctuelle pour le mouvement, fluide au repos, uniforme et illimité, écoulement établi, sphère lisse pour `SphereDrag`. La [poussée d'Archimède](buoyancy.md) est un modèle séparé, à ajouter quand elle compte. La masse ajoutée n'est pas modélisée : les transitoires sont faux quand l'objet n'est pas bien plus dense que le fluide. Ni portance, ni rotation, ni vent, ni déformation des gouttes, ni effets de compressibilité. La masse et le diamètre sont fournis séparément : leur cohérence est à la charge de l'appelant.
+Particule ponctuelle pour le mouvement, fluide au repos, uniforme et illimité, écoulement établi, sphère lisse pour `SphereDrag`. La [poussée d'Archimède](buoyancy.md) est un modèle séparé, à ajouter quand elle compte. La masse ajoutée n'est pas modélisée : les transitoires sont faux quand l'objet n'est pas bien plus dense que le fluide. Ni portance, ni rotation, ni vent, ni déformation des gouttes, ni effets de compressibilité. Le diamètre est lu dans la forme du corps ; la masse est fournie séparément.
 
 ## Méthode numérique
 

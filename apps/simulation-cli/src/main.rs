@@ -6,13 +6,16 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError};
+use engine_core::{
+    Collider, Cuboid, DQuat, DVec3, ForceModel, Integrator, Particle, Plane, Shape, Simulation,
+    SimulationError, Sphere,
+};
 use physics_dynamics::{
-    Buoyancy, Density, Diameter, DynamicViscosity, FloatingSphere, Fluid, LinearSpring,
-    QuadraticDrag, QuadraticDragCoefficient, SphereDrag, Stiffness, SurfaceHeight, UniformGravity,
-    Volume,
+    Buoyancy, Density, DynamicViscosity, FloatingSphere, Fluid, LinearSpring, QuadraticDrag,
+    QuadraticDragCoefficient, SphereDrag, Stiffness, SurfaceHeight, UniformGravity,
 };
 
 const USAGE: &str = "\
@@ -32,12 +35,18 @@ Scénarios :
 
   drop-race       trois corps lâchés de 30 m : sans traînée, traînée
                   quadratique, balle de ping-pong (colonne `body` en plus)
+  bounce          balle de 20 cm lâchée à 1 m sur un sol, restitution 0.8
+                  (intégrateur verlet par défaut)
+  stack           trois cubes de 20 cm lâchés en colonne sur un sol
+                  (colonne `body` en plus)
+  tumble          pavé lancé en tournant sur un sol avec frottement
+                  (colonnes d'orientation et de vitesse angulaire en plus)
 
 Options :
   --dt <s>         pas de temps fixe
   --steps <n>      nombre de pas
   --mass <kg>      masse (un seul corps ; défaut propre au scénario)
-  --integrator <m> euler, semi-implicit (défaut) ou verlet
+  --integrator <m> euler, semi-implicit ou verlet (défaut propre au scénario)
   --out <fichier>  fichier CSV, écrasé s'il existe (sortie standard par défaut)
   -h, --help       cette aide
 ";
@@ -65,13 +74,13 @@ fn gravity() -> Result<Box<dyn ForceModel>, SimulationError> {
     Ok(Box::new(UniformGravity::new(Acceleration(GRAVITY))?))
 }
 
-/// Traînée dans l'air d'une balle de 4 cm.
-fn ping_pong_drag() -> Result<Box<dyn ForceModel>, SimulationError> {
+/// Traînée dans l'air ; le diamètre est celui de la forme du corps.
+fn air_drag() -> Result<Box<dyn ForceModel>, SimulationError> {
     let air = Fluid {
         density: Density(1.2),
         viscosity: DynamicViscosity(1.8e-5),
     };
-    Ok(Box::new(SphereDrag::new(air, Diameter(0.04))?))
+    Ok(Box::new(SphereDrag::new(air)?))
 }
 
 impl Forces {
@@ -83,8 +92,8 @@ impl Forces {
                 gravity()?,
                 Box::new(QuadraticDrag::new(QuadraticDragCoefficient(0.1))?),
             ],
-            Self::GravityAndSphereDrag => vec![gravity()?, ping_pong_drag()?],
-            Self::SphereDragOnly => vec![ping_pong_drag()?],
+            Self::GravityAndSphereDrag => vec![gravity()?, air_drag()?],
+            Self::SphereDragOnly => vec![air_drag()?],
             Self::QuadraticDragOnly => {
                 vec![Box::new(QuadraticDrag::new(QuadraticDragCoefficient(0.1))?)]
             }
@@ -95,19 +104,14 @@ impl Forces {
                 };
                 vec![
                     gravity()?,
-                    Box::new(Buoyancy::new(
-                        water.density,
-                        Volume(BEAD_VOLUME),
-                        Acceleration(GRAVITY),
-                    )?),
-                    Box::new(SphereDrag::new(water, Diameter(0.01))?),
+                    Box::new(Buoyancy::new(water.density, Acceleration(GRAVITY))?),
+                    Box::new(SphereDrag::new(water)?),
                 ]
             }
             Self::Floating => vec![
                 gravity()?,
                 Box::new(FloatingSphere::new(
                     Density(1000.0),
-                    Diameter(0.1),
                     SurfaceHeight(0.0),
                     Acceleration(GRAVITY),
                 )?),
@@ -118,6 +122,22 @@ impl Forces {
             )?)],
         })
     }
+}
+
+impl Forces {
+    /// Rayon de la sphère dont les lois lisent les dimensions.
+    fn radius(self) -> Option<f64> {
+        match self {
+            Self::GravityAndSphereDrag | Self::SphereDragOnly => Some(0.02),
+            Self::SinkingInWater => Some(0.005),
+            Self::Floating => Some(0.05),
+            _ => None,
+        }
+    }
+}
+
+fn sphere(radius: f64) -> Result<Arc<dyn Shape>, SimulationError> {
+    Ok(Arc::new(Sphere::new(radius)?))
 }
 
 struct Config {
@@ -132,6 +152,12 @@ struct Config {
     /// Corps ajoutés au premier : masse et lois propres, mêmes conditions
     /// initiales. La gravité est alors un champ commun.
     others: Vec<(f64, Forces)>,
+    /// Rayon du premier corps et restitution, avec un sol fixe en `z = 0`.
+    bounce: Option<(f64, f64)>,
+    /// Empilement de cubes autour du premier corps.
+    stack: bool,
+    /// Pavé en rotation ; l'export ajoute l'orientation.
+    tumble: bool,
 }
 
 /// Conditions initiales des cas de référence.
@@ -150,6 +176,58 @@ fn scenario(name: &str) -> Option<Config> {
                 (1.0, Forces::QuadraticDragOnly),
                 (0.0027, Forces::SphereDragOnly),
             ],
+            bounce: None,
+            stack: false,
+            tumble: false,
+        });
+    }
+    if name == "stack" {
+        return Some(Config {
+            position: DVec3::new(0.0, 0.0, 0.15),
+            velocity: DVec3::ZERO,
+            forces: Forces::Gravity,
+            mass: 1.0,
+            time_step: 0.001,
+            steps: 1000,
+            integrator: Integrator::default(),
+            out: None,
+            others: Vec::new(),
+            bounce: None,
+            stack: true,
+            tumble: false,
+        });
+    }
+    if name == "tumble" {
+        return Some(Config {
+            position: DVec3::new(0.0, 0.0, 1.0),
+            velocity: DVec3::X,
+            forces: Forces::Gravity,
+            mass: 1.0,
+            time_step: 0.001,
+            steps: 2000,
+            integrator: Integrator::default(),
+            out: None,
+            others: Vec::new(),
+            bounce: None,
+            stack: false,
+            tumble: true,
+        });
+    }
+    if name == "bounce" {
+        return Some(Config {
+            position: DVec3::new(0.0, 0.0, 1.0),
+            velocity: DVec3::ZERO,
+            forces: Forces::Gravity,
+            mass: 1.0,
+            time_step: 0.001,
+            steps: 2000,
+            // Verlet : mille fois plus précis que semi-implicite sur les rebonds.
+            integrator: Integrator::VelocityVerlet,
+            out: None,
+            others: Vec::new(),
+            bounce: Some((0.1, 0.8)),
+            stack: false,
+            tumble: false,
         });
     }
     let (position, velocity, forces, time_step, steps) = match name {
@@ -222,6 +300,9 @@ fn scenario(name: &str) -> Option<Config> {
         integrator: Integrator::default(),
         out: None,
         others: Vec::new(),
+        bounce: None,
+        stack: false,
+        tumble: false,
     })
 }
 
@@ -266,7 +347,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Config>, Strin
 }
 
 /// Écrit l'état de chaque corps. La colonne `body` n'existe qu'à plusieurs corps.
-fn write_rows(output: &mut dyn Write, simulation: &Simulation, several: bool) -> io::Result<()> {
+fn write_rows(
+    output: &mut dyn Write,
+    simulation: &Simulation,
+    several: bool,
+    turning: bool,
+) -> io::Result<()> {
     for id in simulation.bodies() {
         let Some(particle) = simulation.body(id) else {
             continue;
@@ -277,7 +363,7 @@ fn write_rows(output: &mut dyn Write, simulation: &Simulation, several: bool) ->
             write!(output, "{},", id.index())?;
         }
         // `{}` écrit assez de chiffres pour relire exactement chaque `f64`.
-        writeln!(
+        write!(
             output,
             "{},{},{},{},{},{},{}",
             simulation.time().0,
@@ -288,6 +374,43 @@ fn write_rows(output: &mut dyn Write, simulation: &Simulation, several: bool) ->
             v.y,
             v.z
         )?;
+        if turning && let Some(rotation) = simulation.rotation(id) {
+            let (q, w) = (rotation.orientation, rotation.angular_velocity);
+            write!(
+                output,
+                ",{},{},{},{},{},{},{}",
+                q.w, q.x, q.y, q.z, w.x, w.y, w.z
+            )?;
+        }
+        writeln!(output)?;
+    }
+    Ok(())
+}
+
+/// Un sol rugueux et le premier corps, un pavé lancé en tournant.
+fn build_tumble(simulation: &mut Simulation) -> Result<(), Box<dyn Error>> {
+    let rough = |shape: Arc<dyn Shape>| Collider::new(shape, 0.3)?.with_friction(0.5);
+    let floor = rough(Arc::new(Plane::new(DVec3::Z)?))?;
+    simulation.add_static(Position(DVec3::ZERO), floor)?;
+    let first = simulation.bodies().next().ok_or("aucun corps")?;
+    let block = rough(Arc::new(Cuboid::new(DVec3::new(0.2, 0.15, 0.1))?))?;
+    simulation.set_collider(first, block)?;
+    simulation.set_rotation(first, DQuat::IDENTITY, DVec3::new(3.0, -2.0, 1.0))?;
+    Ok(())
+}
+
+/// Un sol, le cube déjà créé et deux autres au-dessus, sans rebond.
+fn build_stack(simulation: &mut Simulation, mass: f64) -> Result<(), Box<dyn Error>> {
+    let floor = Collider::new(Arc::new(Plane::new(DVec3::Z)?), 0.0)?.with_friction(0.5)?;
+    simulation.add_static(Position(DVec3::ZERO), floor)?;
+    let cube = Collider::new(Arc::new(Cuboid::new(DVec3::splat(0.1))?), 0.0)?.with_friction(0.5)?;
+    let first = simulation.bodies().next().ok_or("aucun corps")?;
+    simulation.set_collider(first, cube.clone())?;
+    for height in [0.4, 0.65] {
+        let position = Position(DVec3::new(0.0, 0.0, height));
+        let particle = Particle::new(position, Velocity(DVec3::ZERO), Mass(mass))?;
+        let id = simulation.add_body(particle, vec![gravity()?])?;
+        simulation.set_collider(id, cube.clone())?;
     }
     Ok(())
 }
@@ -302,9 +425,26 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mut simulation =
         Simulation::new(particle, config.forces.models()?, Time(config.time_step))?
             .with_integrator(config.integrator);
-    let several = !config.others.is_empty();
-    if several {
-        simulation.add_field(gravity()?);
+    if let Some((radius, restitution)) = config.bounce {
+        let floor = Collider::new(Arc::new(Plane::new(DVec3::Z)?), restitution)?;
+        simulation.add_static(Position(DVec3::ZERO), floor)?;
+        let ball = Collider::new(Arc::new(Sphere::new(radius)?), restitution)?;
+        let first = simulation.bodies().next().ok_or("aucun corps")?;
+        simulation.set_collider(first, ball)?;
+    }
+    if let Some(radius) = config.forces.radius() {
+        let first = simulation.bodies().next().ok_or("aucun corps")?;
+        simulation.set_shape(first, sphere(radius)?)?;
+    }
+    if config.stack {
+        build_stack(&mut simulation, config.mass)?;
+    }
+    if config.tumble {
+        build_tumble(&mut simulation)?;
+    }
+    let several = config.stack || !config.others.is_empty();
+    if !config.others.is_empty() {
+        simulation.add_field(gravity()?)?;
     }
     for &(mass, forces) in &config.others {
         let body = Particle::new(
@@ -312,7 +452,10 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
             Velocity(config.velocity),
             Mass(mass),
         )?;
-        simulation.add_body(body, forces.models()?);
+        let id = simulation.add_body(body, forces.models()?)?;
+        if let Some(radius) = forces.radius() {
+            simulation.set_shape(id, sphere(radius)?)?;
+        }
     }
 
     let mut output: Box<dyn Write> = match &config.out {
@@ -328,12 +471,17 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if several {
         writeln!(output, "{}", HEADER.replacen("step,", "step,body,", 1))?;
     } else {
-        writeln!(output, "{HEADER}")?;
+        let extra = if config.tumble {
+            ",qw,qx,qy,qz,wx_rad_per_s,wy_rad_per_s,wz_rad_per_s"
+        } else {
+            ""
+        };
+        writeln!(output, "{HEADER}{extra}")?;
     }
-    write_rows(&mut output, &simulation, several)?;
+    write_rows(&mut output, &simulation, several, config.tumble)?;
     for _ in 0..config.steps {
         simulation.advance()?;
-        write_rows(&mut output, &simulation, several)?;
+        write_rows(&mut output, &simulation, several, config.tumble)?;
     }
     output.flush()?;
     Ok(())

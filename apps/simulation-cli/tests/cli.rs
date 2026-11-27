@@ -228,3 +228,60 @@ fn several_bodies_export() {
     }
     assert_eq!(cli(&["drop-race", "--mass", "2"]).status.code(), Some(2));
 }
+
+#[test]
+fn bounce_scenario() {
+    let output = cli(&["bounce"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let heights: Vec<f64> = text
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').nth(4).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(heights.len(), 2001);
+    // La balle de rayon 0.1 m ne traverse jamais le sol.
+    assert!(heights.iter().all(|&z| z >= 0.1 - 1e-12));
+}
+
+#[test]
+fn stack_export_ends_as_a_column() {
+    let output = cli(&["stack"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let last: Vec<Vec<f64>> = text
+        .lines()
+        .rev()
+        .take(3)
+        .map(|line| line.split(',').map(|v| v.parse().unwrap()).collect())
+        .collect();
+    // Colonnes step, body, time, x, y, z : cubes de 20 cm posés sans écart.
+    for (row, height) in last.iter().zip([0.5, 0.3, 0.1]) {
+        assert!((row[5] - height).abs() <= 1e-6, "{row:?}");
+    }
+}
+
+#[test]
+fn tumble_export_has_rotation_columns() {
+    let output = cli(&["tumble"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .ends_with("wy_rad_per_s,wz_rad_per_s")
+    );
+    let last: Vec<f64> = text
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(last.len(), 15);
+    // Quaternion unitaire ; le pavé est posé et immobile.
+    let norm: f64 = last[8..12].iter().map(|q| q * q).sum();
+    assert!((norm - 1.0).abs() <= 1e-12);
+    assert!(last[12..].iter().all(|w| w.abs() <= 1e-3), "{last:?}");
+}

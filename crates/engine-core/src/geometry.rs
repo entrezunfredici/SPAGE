@@ -1,0 +1,580 @@
+//! Écart entre deux pièces (GJK, EPA) et instant de leur premier contact.
+//! Voir `.agents/knowledge/physics/mechanics/contacts.md`.
+
+use glam::{DQuat, DVec3};
+
+use crate::Shape;
+
+/// Pièce convexe ou plan, placée dans le monde.
+#[derive(Clone, Copy)]
+pub(crate) struct Piece<'a> {
+    pub(crate) shape: &'a dyn Shape,
+    pub(crate) center: DVec3,
+    pub(crate) rotation: DQuat,
+}
+
+impl Piece<'_> {
+    /// Point du cœur le plus loin dans une direction du monde, relatif au centre.
+    pub(crate) fn support(&self, direction: DVec3) -> DVec3 {
+        self.rotation
+            * self
+                .shape
+                .support(self.rotation.inverse() * direction)
+                .unwrap_or_default()
+    }
+
+    /// Normale d'un plan, dans le monde.
+    pub(crate) fn plane_normal(&self) -> Option<DVec3> {
+        self.shape
+            .plane_normal()
+            .map(|normal| self.rotation * normal)
+    }
+}
+
+/// Écart signé (négatif : recouvrement) et normale unitaire de `b` vers `a`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Gap {
+    pub(crate) distance: f64,
+    pub(crate) normal: DVec3,
+}
+
+/// Boîte englobante alignée sur les axes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bounds {
+    pub(crate) min: DVec3,
+    pub(crate) max: DVec3,
+}
+
+impl Bounds {
+    /// Boîte d'une pièce centrée à l'origine ; infinie pour un plan.
+    pub(crate) fn of(shape: &dyn Shape, rotation: DQuat) -> Self {
+        let rounding = shape.rounding();
+        let reach = |axis: DVec3| {
+            shape
+                .support(rotation.inverse() * axis)
+                .map_or(f64::INFINITY, |point| {
+                    (rotation * point).dot(axis) + rounding
+                })
+        };
+        Self {
+            min: -DVec3::new(reach(-DVec3::X), reach(-DVec3::Y), reach(-DVec3::Z)),
+            max: DVec3::new(reach(DVec3::X), reach(DVec3::Y), reach(DVec3::Z)),
+        }
+    }
+
+    /// Boîte balayée entre deux centres, élargie de `margin`.
+    pub(crate) fn swept(self, from: DVec3, to: DVec3, margin: f64) -> Self {
+        Self {
+            min: self.min + from.min(to) - DVec3::splat(margin),
+            max: self.max + from.max(to) + DVec3::splat(margin),
+        }
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
+    }
+
+    /// Demi-plus-grand côté ; infini pour un plan.
+    pub(crate) fn size(&self) -> f64 {
+        0.5 * (self.max - self.min).max_element()
+    }
+}
+
+/// Longueur de référence d'une paire, pour des tolérances sans échelle fixe.
+pub(crate) fn scale(a: &dyn Shape, b: &dyn Shape) -> f64 {
+    let size = Bounds::of(a, DQuat::IDENTITY)
+        .size()
+        .min(Bounds::of(b, DQuat::IDENTITY).size());
+    if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        1.0
+    }
+}
+
+/// `None` pour deux plans.
+pub(crate) fn gap(a: Piece<'_>, b: Piece<'_>) -> Option<Gap> {
+    match (a.plane_normal(), b.plane_normal()) {
+        (Some(_), Some(_)) => None,
+        (None, Some(normal)) => {
+            a.shape.support(DVec3::X)?;
+            let deepest = a.center + a.support(-normal);
+            Some(Gap {
+                distance: normal.dot(deepest - b.center) - a.shape.rounding(),
+                normal,
+            })
+        }
+        (Some(_), None) => gap(b, a).map(|gap| Gap {
+            distance: gap.distance,
+            normal: -gap.normal,
+        }),
+        (None, None) => convex_gap(a, b),
+    }
+}
+
+fn convex_gap(a: Piece<'_>, b: Piece<'_>) -> Option<Gap> {
+    let offset = a.center - b.center;
+    // Les deux formes sont convexes : `support` répond dans toute direction.
+    a.shape.support(DVec3::X)?;
+    b.shape.support(DVec3::X)?;
+    // Support de la différence de Minkowski A - B.
+    let support = |direction: DVec3| offset + a.support(direction) - b.support(-direction);
+    let size = scale(a.shape, b.shape);
+    let radii = a.shape.rounding() + b.shape.rounding();
+    Some(match gjk(&support, offset, size) {
+        Ok(closest) => Gap {
+            distance: closest.length() - radii,
+            normal: closest.try_normalize().unwrap_or(DVec3::Z),
+        },
+        Err(simplex) => {
+            let (outward, depth) = epa(&support, simplex, size);
+            Gap {
+                distance: -depth - radii,
+                normal: -outward,
+            }
+        }
+    })
+}
+
+const ITERATIONS: usize = 128;
+
+/// Gilbert-Johnson-Keerthi : point de A - B le plus proche de l'origine, ou le
+/// simplexe qui la contient.
+fn gjk(support: &impl Fn(DVec3) -> DVec3, offset: DVec3, size: f64) -> Result<DVec3, Vec<DVec3>> {
+    let mut closest = support(-offset.try_normalize().unwrap_or(DVec3::X));
+    let mut simplex = vec![closest];
+    for _ in 0..ITERATIONS {
+        if closest.length() <= 1e-10 * size {
+            return Err(simplex);
+        }
+        let next = support(-closest);
+        let squared = closest.length_squared();
+        if squared - closest.dot(next) <= 1e-12 * squared || simplex.contains(&next) {
+            return Ok(closest);
+        }
+        simplex.push(next);
+        let (nearer, kept) = nearest_on_simplex(&simplex);
+        if kept.len() == 4 {
+            return Err(kept);
+        }
+        if nearer.length_squared() >= squared {
+            return Ok(closest);
+        }
+        closest = nearer;
+        simplex = kept;
+    }
+    Ok(closest)
+}
+
+/// Point du simplexe le plus proche de l'origine et sommets qui le portent. Les
+/// quinze sous-ensembles au plus sont essayés : simple et sûr.
+fn nearest_on_simplex(points: &[DVec3]) -> (DVec3, Vec<DVec3>) {
+    let mut best: Option<(DVec3, Vec<DVec3>)> = None;
+    for mask in 1..(1_u32 << points.len()) {
+        let subset: Vec<DVec3> = (0..points.len())
+            .filter(|&i| mask & (1 << i) != 0)
+            .map(|i| points[i])
+            .collect();
+        let Some(point) = project_origin(&subset) else {
+            continue;
+        };
+        let better = best.as_ref().is_none_or(|(current, kept)| {
+            let (new, old) = (point.length_squared(), current.length_squared());
+            new < old || (new == old && subset.len() < kept.len())
+        });
+        if better {
+            best = Some((point, subset));
+        }
+    }
+    best.expect("un sommet seul convient toujours")
+}
+
+/// Projection de l'origine sur l'enveloppe affine, si elle tombe à l'intérieur
+/// du simplexe.
+fn project_origin(points: &[DVec3]) -> Option<DVec3> {
+    let base = points[0];
+    let n = points.len() - 1;
+    let edges: Vec<DVec3> = points[1..].iter().map(|&point| point - base).collect();
+    let mut system = [[0.0_f64; 4]; 3];
+    for row in 0..n {
+        for column in 0..n {
+            system[row][column] = edges[row].dot(edges[column]);
+        }
+        system[row][n] = -edges[row].dot(base);
+    }
+    let largest = (0..n).map(|i| system[i][i]).fold(0.0, f64::max);
+
+    // Élimination de Gauss ; la matrice de Gram est symétrique positive.
+    for pivot in 0..n {
+        if system[pivot][pivot] <= 1e-14 * largest {
+            return None;
+        }
+        for row in (pivot + 1)..n {
+            let factor = system[row][pivot] / system[pivot][pivot];
+            for column in pivot..=n {
+                system[row][column] -= factor * system[pivot][column];
+            }
+        }
+    }
+    let mut weights = [0.0_f64; 3];
+    for row in (0..n).rev() {
+        let known: f64 = ((row + 1)..n).map(|c| system[row][c] * weights[c]).sum();
+        weights[row] = (system[row][n] - known) / system[row][row];
+    }
+
+    let first = 1.0 - weights[..n].iter().sum::<f64>();
+    if first < -1e-12 || weights[..n].iter().any(|&w| w < -1e-12) {
+        return None;
+    }
+    Some(
+        edges
+            .iter()
+            .zip(weights)
+            .fold(base, |point, (&edge, weight)| point + edge * weight),
+    )
+}
+
+/// Face du polytope de EPA, sommets dans le sens direct vu de l'extérieur.
+#[derive(Clone, Copy)]
+struct Face {
+    vertices: [usize; 3],
+    normal: DVec3,
+    distance: f64,
+}
+
+fn face(points: &[DVec3], vertices: [usize; 3]) -> Face {
+    let [a, b, c] = vertices.map(|i| points[i]);
+    match (b - a).cross(c - a).try_normalize() {
+        Some(normal) => Face {
+            vertices,
+            normal,
+            distance: normal.dot(a),
+        },
+        // Face aplatie : jamais choisie.
+        None => Face {
+            vertices,
+            normal: DVec3::ZERO,
+            distance: f64::INFINITY,
+        },
+    }
+}
+
+/// Complète le simplexe en tétraèdre. Échoue si A - B est plat, avec la normale
+/// à cet ensemble : la pénétration des cœurs est alors nulle.
+fn tetrahedron(
+    support: &impl Fn(DVec3) -> DVec3,
+    mut points: Vec<DVec3>,
+    size: f64,
+) -> Result<Vec<DVec3>, DVec3> {
+    let tolerance = 1e-9 * size;
+    let axes = [
+        DVec3::X,
+        -DVec3::X,
+        DVec3::Y,
+        -DVec3::Y,
+        DVec3::Z,
+        -DVec3::Z,
+    ];
+    while points.len() < 4 {
+        let origin = points[0];
+        let found = match points.len() {
+            1 => axes
+                .into_iter()
+                .map(support)
+                .find(|&w| (w - origin).length() > tolerance)
+                .ok_or(-DVec3::Z),
+            2 => {
+                let line = (points[1] - origin).normalize_or_zero();
+                let side = line.any_orthonormal_vector();
+                let other = line.cross(side);
+                [side, -side, other, -other]
+                    .into_iter()
+                    .map(support)
+                    .find(|&w| (w - origin).cross(line).length() > tolerance)
+                    .ok_or(side)
+            }
+            _ => {
+                let normal = (points[1] - origin)
+                    .cross(points[2] - origin)
+                    .normalize_or_zero();
+                [normal, -normal]
+                    .into_iter()
+                    .map(support)
+                    .find(|&w| normal.dot(w - origin).abs() > tolerance)
+                    .ok_or(normal)
+            }
+        };
+        points.push(found?);
+    }
+    Ok(points)
+}
+
+/// Expanding Polytope Algorithm : direction sortante et profondeur du point du
+/// bord de A - B le plus proche de l'origine, située à l'intérieur.
+fn epa(support: &impl Fn(DVec3) -> DVec3, simplex: Vec<DVec3>, size: f64) -> (DVec3, f64) {
+    let mut points = match tetrahedron(support, simplex, size) {
+        Ok(points) => points,
+        Err(flat) => return (flat, 0.0),
+    };
+    let center = points.iter().copied().sum::<DVec3>() / 4.0;
+    let mut faces: Vec<Face> = [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]]
+        .into_iter()
+        .map(|[a, b, c]| {
+            let outward = face(&points, [a, b, c]);
+            if outward.normal.dot(points[a] - center) < 0.0 {
+                face(&points, [a, c, b])
+            } else {
+                outward
+            }
+        })
+        .collect();
+
+    let mut best = (DVec3::Z, 0.0);
+    for _ in 0..ITERATIONS {
+        let Some(nearest) = faces
+            .iter()
+            .filter(|f| f.distance.is_finite())
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .copied()
+        else {
+            break;
+        };
+        best = (nearest.normal, nearest.distance.max(0.0));
+        let next = support(nearest.normal);
+        if nearest.normal.dot(next) - nearest.distance <= 1e-10 * size {
+            break;
+        }
+        points.push(next);
+        let added = points.len() - 1;
+
+        // Retirer les faces visibles du nouveau point et refermer le trou.
+        let mut horizon: Vec<(usize, usize)> = Vec::new();
+        faces.retain(|f| {
+            let visible = f.normal.dot(next - points[f.vertices[0]]) > 1e-12 * size;
+            if visible {
+                let [a, b, c] = f.vertices;
+                for edge in [(a, b), (b, c), (c, a)] {
+                    match horizon.iter().position(|&(x, y)| (y, x) == edge) {
+                        Some(shared) => {
+                            horizon.swap_remove(shared);
+                        }
+                        None => horizon.push(edge),
+                    }
+                }
+            }
+            !visible
+        });
+        if horizon.is_empty() {
+            break;
+        }
+        for (a, b) in horizon {
+            faces.push(face(&points, [a, b, added]));
+        }
+    }
+    best
+}
+
+/// Premier contact pendant que `a` parcourt `motion` par rapport à `b`.
+///
+/// Retourne la fraction du parcours, seulement si la suite du mouvement ferait
+/// s'enfoncer les pièces de plus de `slack`.
+pub(crate) fn impact(a: Piece<'_>, b: Piece<'_>, motion: DVec3, slack: f64) -> Option<f64> {
+    let (fraction, rate) = match (a.shape.sphere_radius(), b.shape.sphere_radius()) {
+        (Some(radius_a), Some(radius_b)) => {
+            spheres(a.center - b.center, radius_a + radius_b, motion)?
+        }
+        _ if a.shape.plane_normal().is_some() || b.shape.plane_normal().is_some() => {
+            let gap = gap(a, b)?;
+            let rate = -gap.normal.dot(motion);
+            (rate > 0.0).then_some((gap.distance.max(0.0) / rate, rate))?
+        }
+        _ => advance(a, b, motion)?,
+    };
+    (fraction < 1.0 && rate * (1.0 - fraction) > slack).then_some(fraction)
+}
+
+/// Deux sphères : `|d + u m| = R`, racine écrite pour éviter les annulations.
+fn spheres(d: DVec3, radii: f64, motion: DVec3) -> Option<(f64, f64)> {
+    let half_b = d.dot(motion);
+    if half_b >= 0.0 {
+        return None;
+    }
+    let distance = d.length();
+    if distance <= radii {
+        return Some((0.0, -half_b / distance.max(f64::MIN_POSITIVE)));
+    }
+    // b² - ac = a R² - |d × m|² (identité de Lagrange).
+    let discriminant = motion.length_squared() * radii * radii - d.cross(motion).length_squared();
+    if discriminant <= 0.0 {
+        return None;
+    }
+    let root = discriminant.sqrt();
+    let fraction = (distance - radii) * (distance + radii) / (-half_b + root);
+    Some((fraction, root / radii))
+}
+
+/// Avancée conservative : sous une translation, la distance entre deux convexes
+/// est une fonction convexe du chemin parcouru ; avancer de `distance / vitesse
+/// de rapprochement` ne dépasse donc jamais le premier contact.
+fn advance(a: Piece<'_>, b: Piece<'_>, motion: DVec3) -> Option<(f64, f64)> {
+    let tolerance = 1e-9 * scale(a.shape, b.shape);
+    let mut fraction = 0.0;
+    let mut rate = 0.0;
+    for _ in 0..64 {
+        let moved = Piece {
+            center: a.center + motion * fraction,
+            ..a
+        };
+        let gap = gap(moved, b)?;
+        rate = -gap.normal.dot(motion);
+        if rate <= 0.0 {
+            return None;
+        }
+        if gap.distance <= tolerance {
+            break;
+        }
+        fraction += gap.distance / rate;
+        if fraction >= 1.0 {
+            return None;
+        }
+    }
+    Some((fraction, rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Capsule, ConvexHull, Cuboid, Cylinder, Sphere};
+
+    /// Suite pseudo-aléatoire reproductible dans [-1, 1].
+    fn noise() -> impl FnMut() -> f64 {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0
+        }
+    }
+
+    fn piece(shape: &dyn Shape, center: DVec3) -> Piece<'_> {
+        Piece {
+            shape,
+            center,
+            rotation: DQuat::IDENTITY,
+        }
+    }
+
+    /// Écart exact entre deux pavés alignés.
+    fn boxes(offset: DVec3, half: DVec3) -> f64 {
+        let beyond = offset.abs() - half;
+        if beyond.max_element() > 0.0 {
+            beyond.max(DVec3::ZERO).length()
+        } else {
+            beyond.max_element()
+        }
+    }
+
+    #[test]
+    fn boxes_match_the_exact_gap() {
+        let mut random = noise();
+        let mut vector = move || DVec3::new(random(), random(), random());
+        for _ in 0..4_000 {
+            let a = Cuboid::new(vector().abs() + DVec3::splat(0.1)).unwrap();
+            let b = Cuboid::new(vector().abs() + DVec3::splat(0.1)).unwrap();
+            let offset = vector() * 3.0;
+            let half = a.support(DVec3::ONE).unwrap() + b.support(DVec3::ONE).unwrap();
+            let found = gap(piece(&a, offset), piece(&b, DVec3::ZERO)).unwrap();
+            let expected = boxes(offset, half);
+            assert!(
+                (found.distance - expected).abs() <= 1e-8,
+                "{offset} {half} : {} au lieu de {expected}",
+                found.distance
+            );
+        }
+    }
+
+    #[test]
+    fn touching_boxes_have_the_face_normal() {
+        let cube = Cuboid::new(DVec3::splat(0.5)).unwrap();
+        for (offset, normal) in [
+            (DVec3::new(0.0, 0.0, 1.0), DVec3::Z),
+            (DVec3::new(0.25, -0.5, 1.0), DVec3::Z),
+            (DVec3::new(-1.0, 0.25, 0.25), -DVec3::X),
+        ] {
+            let found = gap(piece(&cube, offset), piece(&cube, DVec3::ZERO)).unwrap();
+            assert!(found.distance.abs() <= 1e-9, "{offset} {found:?}");
+            assert!(
+                (found.normal - normal).length() <= 1e-9,
+                "{offset} {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sphere_against_a_box_matches_the_exact_gap() {
+        let mut random = noise();
+        let mut vector = move || DVec3::new(random(), random(), random());
+        let half = DVec3::new(0.5, 0.8, 0.3);
+        let cube = Cuboid::new(half).unwrap();
+        let ball = Sphere::new(0.2).unwrap();
+        for _ in 0..4_000 {
+            let center = vector() * 2.0;
+            let found = gap(piece(&ball, center), piece(&cube, DVec3::ZERO)).unwrap();
+            let expected = boxes(center, half) - 0.2;
+            assert!(
+                (found.distance - expected).abs() <= 1e-8,
+                "{center} : {} au lieu de {expected}",
+                found.distance
+            );
+        }
+    }
+
+    #[test]
+    fn every_convex_pair_separates_along_its_normal() {
+        // Propriété commune : déplacer `a` de `-distance` le long de la normale
+        // amène les deux pièces exactement en contact.
+        let shapes: [&dyn Shape; 5] = [
+            &Sphere::new(0.4).unwrap(),
+            &Cuboid::new(DVec3::new(0.3, 0.5, 0.4)).unwrap(),
+            &Capsule::new(0.4, 0.2).unwrap(),
+            &Cylinder::new(0.3, 0.4).unwrap(),
+            &ConvexHull::new(vec![
+                DVec3::new(0.5, 0.0, -0.2),
+                DVec3::new(-0.3, 0.4, -0.2),
+                DVec3::new(-0.3, -0.4, -0.2),
+                DVec3::new(0.0, 0.0, 0.6),
+            ])
+            .unwrap(),
+        ];
+        let mut random = noise();
+        let mut vector = move || DVec3::new(random(), random(), random());
+        for a in shapes {
+            for b in shapes {
+                for _ in 0..40 {
+                    let center = vector() * 1.2;
+                    let first = gap(piece(a, center), piece(b, DVec3::ZERO)).unwrap();
+                    let moved = center - first.normal * first.distance;
+                    let second = gap(piece(a, moved), piece(b, DVec3::ZERO)).unwrap();
+                    assert!(
+                        second.distance.abs() <= 2e-3,
+                        "{a:?} {b:?} {center} : {first:?} puis {second:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_contact_of_moving_boxes_is_found() {
+        // Pavés de côté 1 : contact quand les centres sont à 1 l'un de l'autre.
+        let cube = Cuboid::new(DVec3::splat(0.5)).unwrap();
+        let a = piece(&cube, DVec3::new(-5.0, 0.2, 0.1));
+        let b = piece(&cube, DVec3::ZERO);
+        let fraction = impact(a, b, 100.0 * DVec3::X, 1e-9).unwrap();
+        assert!((fraction - 0.04).abs() <= 1e-9, "{fraction}");
+        assert_eq!(impact(a, b, -DVec3::X, 1e-9), None);
+        let beside = piece(&cube, DVec3::new(-5.0, 1.001, 0.0));
+        assert_eq!(impact(beside, b, 100.0 * DVec3::X, 1e-9), None);
+    }
+}

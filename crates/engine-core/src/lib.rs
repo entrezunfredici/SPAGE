@@ -4,18 +4,29 @@
 //! Unités SI, repère cartésien direct, `+z` vers le haut. Les lois physiques sont
 //! apportées par les domaines, qui implémentent [`ForceModel`].
 
+mod contact;
 mod error;
 mod force;
+mod geometry;
 mod integrator;
+mod manifold;
+mod mass;
 mod particle;
 pub mod quantities;
+mod rotation;
+mod shape;
 mod simulation;
+mod solver;
 mod world;
 
+pub use contact::{Collider, ContactReport};
 pub use error::SimulationError;
-pub use force::ForceModel;
-pub use glam::DVec3;
+pub use force::{BodyState, ForceModel, Medium};
+pub use glam::{DMat3, DQuat, DVec3, EulerRot};
 pub use integrator::Integrator;
+pub use mass::MassProperties;
 pub use particle::Particle;
+pub use rotation::Rotation;
+pub use shape::{Capsule, Compound, ConvexHull, Cuboid, Cylinder, Part, Plane, Shape, Sphere};
 pub use simulation::Simulation;
 pub use world::BodyId;

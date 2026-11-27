@@ -1,12 +1,13 @@
 //! Cas « Flottaison » et « Masse ajoutée » de `.agents/validation/reference-cases.md`.
 
 use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Particle, Simulation, SimulationError};
+use engine_core::{BodyState, DVec3, ForceModel, Particle, Simulation, SimulationError, Sphere};
 use physics_dynamics::{
-    Buoyancy, Density, Diameter, DynamicViscosity, FloatingSphere, Fluid, SphereAddedMass,
-    SphereDrag, SurfaceHeight, UniformGravity, Volume,
+    Buoyancy, Density, DynamicViscosity, FloatingSphere, Fluid, SphereAddedMass, SphereDrag,
+    SurfaceHeight, UniformGravity,
 };
 
 const WATER: f64 = 1000.0;
@@ -19,13 +20,20 @@ fn full_volume() -> f64 {
 }
 
 fn floating() -> FloatingSphere {
-    FloatingSphere::new(
-        Density(WATER),
-        Diameter(2.0 * R),
-        SurfaceHeight(0.0),
-        Acceleration(FIELD),
-    )
-    .unwrap()
+    FloatingSphere::new(Density(WATER), SurfaceHeight(0.0), Acceleration(FIELD)).unwrap()
+}
+
+fn shaped(
+    start: Particle,
+    radius: f64,
+    forces: Vec<Box<dyn ForceModel>>,
+    time_step: f64,
+) -> Simulation {
+    let mut simulation = Simulation::new(start, forces, Time(time_step)).unwrap();
+    let id = simulation.bodies().next().unwrap();
+    let sphere = Arc::new(Sphere::new(radius).unwrap());
+    simulation.set_shape(id, sphere).unwrap();
+    simulation
 }
 
 fn gravity() -> Box<dyn ForceModel> {
@@ -41,13 +49,15 @@ fn at(z: f64, mass: f64) -> Particle {
 fn bobbing(ratio: f64, z: f64, time_step: f64) -> Simulation {
     let start = at(z, ratio * WATER * full_volume());
     let forces: Vec<Box<dyn ForceModel>> = vec![gravity(), Box::new(floating())];
-    Simulation::new(start, forces, Time(time_step)).unwrap()
+    shaped(start, R, forces, time_step)
 }
 
 #[test]
 fn immersed_volume_goes_from_nothing_to_the_whole_sphere() {
     let model = floating();
-    let volume = |z: f64| model.immersed_volume(&at(z, 1.0)).0;
+    let ball = Sphere::new(R).unwrap();
+    let body = |z: f64| BodyState::shaped(at(z, 1.0), &ball);
+    let volume = |z: f64| model.immersed_volume(&body(z)).0;
     assert_eq!(volume(R), 0.0);
     assert_eq!(volume(1.0), 0.0);
     assert!((volume(0.0) / full_volume() - 0.5).abs() <= 1e-12);
@@ -55,8 +65,8 @@ fn immersed_volume_goes_from_nothing_to_the_whole_sphere() {
     assert!((volume(-1.0) / full_volume() - 1.0).abs() <= 1e-12);
 
     // Entièrement immergée : même force que la poussée d'un volume constant.
-    let constant = Buoyancy::new(Density(WATER), Volume(full_volume()), Acceleration(FIELD));
-    let deep = at(-1.0, 1.0);
+    let constant = Buoyancy::new(Density(WATER), Acceleration(FIELD));
+    let deep = body(-1.0);
     let difference = model.force(&deep, Time(0.0)).0 - constant.unwrap().force(&deep, Time(0.0)).0;
     assert!(difference.length() <= 1e-12);
 }
@@ -112,20 +122,18 @@ fn bubble(drag: bool, time_step: f64, steps: u64) -> Simulation {
     let volume = PI / 6.0 * diameter * diameter * diameter;
     let mut forces: Vec<Box<dyn ForceModel>> = vec![
         gravity(),
-        Box::new(Buoyancy::new(Density(WATER), Volume(volume), Acceleration(FIELD)).unwrap()),
-        Box::new(SphereAddedMass::new(Density(WATER), Diameter(diameter)).unwrap()),
+        Box::new(Buoyancy::new(Density(WATER), Acceleration(FIELD)).unwrap()),
+        Box::new(SphereAddedMass::new(Density(WATER)).unwrap()),
     ];
     if drag {
         let water = Fluid {
             density: Density(WATER),
             viscosity: DynamicViscosity(1.0e-3),
         };
-        forces.push(Box::new(
-            SphereDrag::new(water, Diameter(diameter)).unwrap(),
-        ));
+        forces.push(Box::new(SphereDrag::new(water).unwrap()));
     }
     let start = at(0.0, 1.2 * volume);
-    let mut simulation = Simulation::new(start, forces, Time(time_step)).unwrap();
+    let mut simulation = shaped(start, diameter / 2.0, forces, time_step);
     for _ in 0..steps {
         simulation.advance().unwrap();
     }
@@ -156,16 +164,15 @@ fn invalid_parameters_are_rejected() {
     let field = Acceleration(FIELD);
     let surface = SurfaceHeight(0.0);
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(FloatingSphere::new(Density(bad), Diameter(0.1), surface, field).is_err());
-        assert!(FloatingSphere::new(Density(WATER), Diameter(bad), surface, field).is_err());
-        assert!(SphereAddedMass::new(Density(bad), Diameter(0.1)).is_err());
-        assert!(SphereAddedMass::new(Density(WATER), Diameter(bad)).is_err());
+        assert!(FloatingSphere::new(Density(bad), surface, field).is_err());
+        assert!(SphereAddedMass::new(Density(bad)).is_err());
+        assert!(Sphere::new(bad).is_err());
     }
     let tilted = Acceleration(DVec3::new(1.0, 0.0, -G));
     assert!(matches!(
-        FloatingSphere::new(Density(WATER), Diameter(0.1), surface, tilted),
+        FloatingSphere::new(Density(WATER), surface, tilted),
         Err(SimulationError::InvalidParameter(..))
     ));
     let nowhere = SurfaceHeight(f64::NAN);
-    assert!(FloatingSphere::new(Density(WATER), Diameter(0.1), nowhere, field).is_err());
+    assert!(FloatingSphere::new(Density(WATER), nowhere, field).is_err());
 }

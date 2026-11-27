@@ -1,7 +1,7 @@
 //! Cas « Traînée » de `.agents/validation/reference-cases.md`.
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Particle, Simulation, SimulationError};
+use engine_core::{BodyState, DVec3, ForceModel, Particle, Simulation, SimulationError};
 use physics_dynamics::{QuadraticDrag, QuadraticDragCoefficient, UniformGravity};
 
 const G: f64 = 9.81;
@@ -123,7 +123,7 @@ fn braking_without_gravity() {
 fn opposes_velocity_in_three_dimensions() {
     let velocity = DVec3::new(3.0, -4.0, 12.0); // norme 13
     let particle = Particle::new(Position(DVec3::ZERO), Velocity(velocity), Mass(1.0)).unwrap();
-    let force = drag(0.1).force(&particle, Time(0.0)).0;
+    let force = drag(0.1).force(&BodyState::point(particle), Time(0.0)).0;
     let expected = velocity * -1.3;
     assert!((force - expected).length() <= 1e-12, "{force} ≠ {expected}");
 }

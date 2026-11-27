@@ -61,7 +61,9 @@ spage/
 │   │       │   ├── free-fall.md
 │   │       │   ├── harmonic-oscillator.md
 │   │       │   ├── drag.md
-│   │       │   └── buoyancy.md
+│   │       │   ├── buoyancy.md
+│   │       │   ├── contacts.md
+│   │       │   └── rotation.md
 │   │       └── numerical-methods/
 │   │           └── time-integration.md
 │   ├── design/
@@ -83,7 +85,9 @@ spage/
 │   │       ├── 0012-integrators.md
 │   │       ├── 0013-transformable-matter.md
 │   │       ├── 0014-body-representation.md
-│   │       └── 0015-ecs-and-open-shapes.md
+│   │       ├── 0015-ecs-and-open-shapes.md
+│   │       ├── 0016-contacts.md
+│   │       └── 0017-rotation-and-friction.md
 │   ├── workflows/
 │   │   ├── implement-feature.md      # Processus de réalisation d'une fonctionnalité
 │   │   └── add-physics-model.md      # Ajout et validation d'un nouveau modèle

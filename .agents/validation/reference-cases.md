@@ -1,6 +1,6 @@
 # Cas de référence de la V0.1
 
-Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur et la traînée sont automatisés dans `crates/physics-dynamics/tests/`, fichiers `harmonic_oscillator.rs`, `drag.rs`, `sphere_drag.rs`, `buoyancy.rs`, `flotation.rs`, `integrators.rs` et `multi_body.rs`.
+Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur et la traînée sont automatisés dans `crates/physics-dynamics/tests/`, fichiers `harmonic_oscillator.rs`, `drag.rs`, `sphere_drag.rs`, `buoyancy.rs`, `flotation.rs`, `integrators.rs`, `multi_body.rs`, `collisions.rs` et `rotation.rs`.
 
 ## Conditions communes
 
@@ -133,6 +133,42 @@ Voir la [fiche](../knowledge/physics/numerical-methods/time-integration.md). Ord
 - **Reproductibilité** — deux exécutions identiques de 500 pas donnent les mêmes valeurs, au bit près.
 - **Énergie** — l'énergie totale est la somme sur les corps.
 - **Export `drop-race`** — 603 lignes de données ; à `T = 2 s`, `z = 10.2819`, `16.8624838` et `17.5454596 m` à `1e-9` près.
+
+## Contacts
+
+Voir la [fiche](../knowledge/physics/mechanics/contacts.md).
+
+- **Choc frontal** — `m₁ = 1 kg` à `2 m/s`, `m₂ = 3 kg` au repos : pour `e = 1, 0.5, 0`, `v₁ = -1, -0.25, 0.5` et `v₂ = 1, 0.75, 0.5 m/s` (`1e-12`).
+- **Choc oblique élastique** — quantité de mouvement et énergie conservées à `1e-12`.
+- **Masse ajoutée** — inertie 2 kg contre 1 kg, élastique : `v₁ = 2/3`, `v₂ = 8/3 m/s` (`1e-12`).
+- **Rebond** — chute libre de 1 m, `e = 0.8`, `h = 1e-4 s` : hauteur `0.64 m` à `2e-3 m`. **Précision (Verlet)** : écart à la solution exacte sur 2 s au plus `6e-5 m` à `h = 2 ms`, `2e-5 m` à `1 ms`, ordre 2.
+- **Repos** — `h = 1e-3 s` : écart à la position posée au plus `g h²`, vitesse au plus `g h`.
+- **Grande vitesse** — 10 m par pas : instant exact, positions à `1e-9 m` ; 13 rebonds entre deux murs en un pas.
+- **Gaz** — 27 sphères élastiques en boîte, 400 pas : ni sortie ni recouvrement (`1e-6 m`), énergie à `1e-9`.
+- **Piles sans frottement** — 20 pavés, 8 sphères, 100 kg sur deux fois 1 kg, 1000 pas : positions et vitesses à `1e-4` (glissement lent attendu) ; quelques pas peuvent ne pas converger (au plus 5 %).
+- **Piles avec frottement** (`μ = 0.5`) — 10 pavés, 500 pas : `1e-4 m`. Trois cubes lâchés : colonne à `1e-5 m`.
+- **Formes** — six formes se posent sur un sol à `1e-4 m` ; les 36 paires se heurtent à 100 m/s sans se traverser, quantité de mouvement à `1e-9`, énergie à `1e-4`.
+- **Géométrie** — écarts exacts à `1e-8 m` (pavés, sphère-pavé) ; pour toute paire convexe, séparation le long de la normale à `2e-3 m`.
+- **Tas denses** — 40 corps : aucune création d'énergie, aucune fuite (`1e-4 m`).
+- **Colonne élastique lâchée** — `h = 1 ms`, Verlet, 5000 pas : énergie entre `-2 %` et `+2 %`.
+
+## Rotation
+
+Voir la [fiche](../knowledge/physics/mechanics/rotation.md).
+
+- **Toupie symétrique** (barreau 1×1×2) — précession `Ω = (I₃-I₁)/I₁ ω₃` : erreur au plus `5e-4` à `h = 10 ms`, ordre 2.
+- **Corps libre à trois moments distincts** — se retourne (axe intermédiaire) ; énergie à `1e-4`, moment cinétique à `1e-10`.
+- **Couple constant** — `ω = τ t / I` à `1e-10`.
+- **Propriétés de masse** — polyèdre et assemblage égaux au pavé exact à `1e-12` ; tétraèdre : volume `1/6`.
+- **Choc excentré élastique** — quantité de mouvement, moment cinétique total et énergie à `1e-9`.
+- **Boîte qui culbute** — coins jamais sous `-2e-3 m`, énergie au plus `+0.1 %`, finit posée et immobile.
+
+## Frottement
+
+- **Plan incliné à 20°** — `v = g (sin θ - μ cos θ) t`, ou immobile si `μ ≥ tan θ` : `μ = 0.5, 0.2, 0` à `1e-3 m/s`, sans basculer.
+- **Bille qui roule** — `a = 5/7 g sin θ`, `ω = v / r` (`1e-3`).
+- **Bille glissante** — `v = v₀ - μ g t`, puis roulement à `5/7 v₀` (`1e-3`).
+- **Associations refusées** — forme sans contact, restitution hors `[0, 1]`, surface libre avec immersion totale, forme absente ou inadaptée à une loi, plan mobile.
 
 ## Entrées invalides
 

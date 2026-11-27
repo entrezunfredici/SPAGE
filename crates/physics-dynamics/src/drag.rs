@@ -4,7 +4,7 @@
 use std::ops::Mul;
 
 use engine_core::quantities::{Force, Time, Velocity};
-use engine_core::{ForceModel, Particle, SimulationError};
+use engine_core::{BodyState, ForceModel, SimulationError};
 
 /// Coefficient de traînée quadratique `c` en kg/m.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,7 +40,7 @@ impl QuadraticDrag {
 
 // La traînée dissipe de l'énergie : pas d'énergie potentielle.
 impl ForceModel for QuadraticDrag {
-    fn force(&self, particle: &Particle, _time: Time) -> Force {
-        self.coefficient * particle.velocity()
+    fn force(&self, body: &BodyState<'_>, _time: Time) -> Force {
+        self.coefficient * body.particle.velocity()
     }
 }

@@ -26,5 +26,9 @@
 - Monde en ECS et formes ouvertes ([ADR 0015](../design/adr/0015-ecs-and-open-shapes.md)).
 - Moteur passé sur l'ECS `hecs` sans changement de résultats ([ADR 0015](../design/adr/0015-ecs-and-open-shapes.md)).
 - Plusieurs corps dans un même monde, champs communs et modèles propres, sans interaction entre corps.
+- V0.3 terminée en local : formes quelconques, corps fixes, chocs sans traversée, empilements au repos, lois lisant la forme ([ADR 0016](../design/adr/0016-contacts.md)). La première version (fin de pas, un contact à la fois) a été remplacée avant d'être commitée.
+- Enseignement : résoudre un par un des contacts denses créait de l'énergie ; seul un test qui la mesure l'a montré.
+- Rotation et frottement ajoutés en local ([ADR 0017](../design/adr/0017-rotation-and-friction.md)).
+- Enseignement : la précision d'un rebond dépend surtout de l'intégrateur en vol libre.
 
 Ajouter ici les jalons et enseignements qui restent utiles à la compréhension du projet. Git conserve le détail des changements.

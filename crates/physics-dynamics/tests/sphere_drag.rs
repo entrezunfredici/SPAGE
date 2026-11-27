@@ -1,10 +1,11 @@
 //! Cas « Traînée d'une sphère » de `.agents/validation/reference-cases.md`.
 
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Particle, Simulation, SimulationError};
-use physics_dynamics::{Density, Diameter, DynamicViscosity, Fluid, SphereDrag, UniformGravity};
+use engine_core::{BodyState, DVec3, ForceModel, Particle, Simulation, SimulationError, Sphere};
+use physics_dynamics::{Density, DynamicViscosity, Fluid, SphereDrag, UniformGravity};
 
 const RHO: f64 = 1.2; // kg/m³
 const MU: f64 = 1.8e-5; // Pa·s
@@ -17,8 +18,26 @@ fn air() -> Fluid {
     }
 }
 
-fn sphere(diameter: f64) -> SphereDrag {
-    SphereDrag::new(air(), Diameter(diameter)).unwrap()
+fn drag() -> SphereDrag {
+    SphereDrag::new(air()).unwrap()
+}
+
+fn ball(diameter: f64) -> Arc<Sphere> {
+    Arc::new(Sphere::new(diameter / 2.0).unwrap())
+}
+
+fn force(diameter: f64, particle: Particle) -> DVec3 {
+    let shape = ball(diameter);
+    drag()
+        .force(&BodyState::shaped(particle, shape.as_ref()), Time(0.0))
+        .0
+}
+
+fn shaped(start: Particle, diameter: f64, forces: Vec<Box<dyn ForceModel>>, h: f64) -> Simulation {
+    let mut simulation = Simulation::new(start, forces, Time(h)).unwrap();
+    let id = simulation.bodies().next().unwrap();
+    simulation.set_shape(id, ball(diameter)).unwrap();
+    simulation
 }
 
 fn moving(velocity: DVec3, mass: f64) -> Particle {
@@ -36,9 +55,9 @@ fn fall(z0: f64, mass: f64, diameter: f64, time_step: f64, steps: u64) -> Partic
     let field = Acceleration(DVec3::new(0.0, 0.0, -G));
     let forces: Vec<Box<dyn ForceModel>> = vec![
         Box::new(UniformGravity::new(field).unwrap()),
-        Box::new(sphere(diameter)),
+        Box::new(drag()),
     ];
-    let mut simulation = Simulation::new(start, forces, Time(time_step)).unwrap();
+    let mut simulation = shaped(start, diameter, forces, time_step);
     for _ in 0..steps {
         simulation.advance().unwrap();
     }
@@ -59,9 +78,9 @@ fn drag_coefficient_follows_reynolds_number() {
     let diameter = 0.01;
     for (reynolds, expected) in cases {
         let speed = reynolds * MU / (RHO * diameter);
-        let force = sphere(diameter).force(&moving(speed * DVec3::X, 1.0), Time(0.0));
+        let force = force(diameter, moving(speed * DVec3::X, 1.0));
         let area = PI * diameter * diameter / 4.0;
-        let coefficient = -force.0.x / (0.5 * RHO * area * speed * speed);
+        let coefficient = -force.x / (0.5 * RHO * area * speed * speed);
         assert!(
             (coefficient / expected - 1.0).abs() <= 1e-9,
             "Re {reynolds} : C_D {coefficient}"
@@ -72,12 +91,11 @@ fn drag_coefficient_follows_reynolds_number() {
 #[test]
 fn low_speed_matches_stokes_law() {
     let (diameter, speed) = (1e-6, 1e-6); // Re ≈ 6.7e-8
-    let force = sphere(diameter).force(&moving(speed * DVec3::X, 1.0), Time(0.0));
+    let slow = force(diameter, moving(speed * DVec3::X, 1.0));
     let stokes = -3.0 * PI * MU * diameter * speed;
-    assert!((force.0.x / stokes - 1.0).abs() <= 1e-5);
+    assert!((slow.x / stokes - 1.0).abs() <= 1e-5);
 
-    let at_rest = sphere(diameter).force(&moving(DVec3::ZERO, 1.0), Time(0.0));
-    assert_eq!(at_rest.0, DVec3::ZERO);
+    assert_eq!(force(diameter, moving(DVec3::ZERO, 1.0)), DVec3::ZERO);
 }
 
 #[test]
@@ -119,12 +137,12 @@ fn transient_converges_to_the_numerical_reference() {
 fn refuses_to_extrapolate_beyond_its_range() {
     // d = 0.1 m dans l'air : Re = 2e5 est atteint à 30 m/s.
     let too_fast = moving(40.0 * DVec3::X, 1.0);
-    let forces: Vec<Box<dyn ForceModel>> = vec![Box::new(sphere(0.1))];
-    let mut simulation = Simulation::new(too_fast, forces, Time(0.01)).unwrap();
+    let forces: Vec<Box<dyn ForceModel>> = vec![Box::new(drag())];
+    let mut simulation = shaped(too_fast, 0.1, forces, 0.01);
 
     assert!(matches!(
         simulation.advance(),
-        Err(SimulationError::OutOfValidity(1, _))
+        Err(SimulationError::OutOfValidity(1, _, _))
     ));
     assert_eq!(simulation.step(), 0);
     assert_eq!(simulation.particle(), too_fast);
@@ -137,11 +155,7 @@ fn invalid_parameters_are_rejected() {
         thin.density = Density(bad);
         let mut runny = air();
         runny.viscosity = DynamicViscosity(bad);
-        for result in [
-            SphereDrag::new(thin, Diameter(0.1)),
-            SphereDrag::new(runny, Diameter(0.1)),
-            SphereDrag::new(air(), Diameter(bad)),
-        ] {
+        for result in [SphereDrag::new(thin), SphereDrag::new(runny)] {
             assert!(matches!(result, Err(SimulationError::InvalidParameter(..))));
         }
     }

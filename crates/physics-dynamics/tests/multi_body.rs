@@ -1,12 +1,13 @@
 //! Cas « Plusieurs corps » de `.agents/validation/reference-cases.md`.
 
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError};
+use engine_core::{DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError, Sphere};
 use physics_dynamics::{
-    Density, Diameter, DynamicViscosity, Fluid, LinearSpring, QuadraticDrag,
-    QuadraticDragCoefficient, SphereDrag, Stiffness, UniformGravity,
+    Density, DynamicViscosity, Fluid, LinearSpring, QuadraticDrag, QuadraticDragCoefficient,
+    SphereDrag, Stiffness, UniformGravity,
 };
 
 const METHODS: [Integrator; 3] = [
@@ -48,9 +49,9 @@ fn together(integrator: Integrator) -> Simulation {
     let mut simulation = Simulation::new(first, forces, Time(0.01))
         .unwrap()
         .with_integrator(integrator);
-    simulation.add_field(gravity());
+    simulation.add_field(gravity()).unwrap();
     for (body, forces) in bodies {
-        simulation.add_body(body, forces);
+        simulation.add_body(body, forces).unwrap();
     }
     simulation
 }
@@ -86,8 +87,10 @@ fn each_body_moves_as_if_it_were_alone() {
 fn a_field_acts_on_bodies_added_later() {
     let start = particle(DVec3::new(0.0, 0.0, 30.0), DVec3::ZERO, 1.0);
     let mut simulation = Simulation::new(start, Vec::new(), Time(0.01)).unwrap();
-    simulation.add_field(gravity());
-    let heavy = simulation.add_body(particle(start.position().0, DVec3::ZERO, 50.0), Vec::new());
+    simulation.add_field(gravity()).unwrap();
+    let heavy = simulation
+        .add_body(particle(start.position().0, DVec3::ZERO, 50.0), Vec::new())
+        .unwrap();
     advance(&mut simulation, 200);
 
     let heavy = simulation.body(heavy).unwrap();
@@ -102,16 +105,19 @@ fn one_failing_body_leaves_every_body_unchanged() {
         density: Density(1.2),
         viscosity: DynamicViscosity(1.8e-5),
     };
-    let drag = SphereDrag::new(air, Diameter(0.1)).unwrap();
+    let drag = SphereDrag::new(air).unwrap();
     let healthy = particle(DVec3::ZERO, DVec3::X, 1.0);
     let too_fast = particle(DVec3::ZERO, 40.0 * DVec3::X, 1.0);
 
     let mut simulation = Simulation::new(healthy, Vec::new(), Time(0.01)).unwrap();
-    let second = simulation.add_body(too_fast, vec![Box::new(drag)]);
+    let second = simulation.add_body(too_fast, vec![Box::new(drag)]).unwrap();
+    let sphere = Arc::new(Sphere::new(0.05).unwrap());
+    simulation.set_shape(second, sphere).unwrap();
 
+    // L'erreur désigne le corps fautif.
     assert!(matches!(
         simulation.advance(),
-        Err(SimulationError::OutOfValidity(1, _))
+        Err(SimulationError::OutOfValidity(1, body, _)) if body == second
     ));
     assert_eq!(simulation.step(), 0);
     assert_eq!(simulation.particle(), healthy);
@@ -135,6 +141,7 @@ fn results_are_reproducible() {
 fn mechanical_energy_adds_up_over_bodies() {
     let first = particle(DVec3::ZERO, DVec3::X, 2.0); // 1 J
     let mut simulation = Simulation::new(first, Vec::new(), Time(0.01)).unwrap();
-    simulation.add_body(particle(DVec3::ZERO, 3.0 * DVec3::X, 2.0), Vec::new()); // 9 J
+    let nine = particle(DVec3::ZERO, 3.0 * DVec3::X, 2.0); // 9 J
+    simulation.add_body(nine, Vec::new()).unwrap();
     assert_eq!(simulation.mechanical_energy().0, 10.0);
 }

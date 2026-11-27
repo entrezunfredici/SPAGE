@@ -17,6 +17,8 @@
 | [ADR 0013 — Matière transformable](design/adr/0013-transformable-matter.md) | Acceptée |
 | [ADR 0014 — Représentation des corps](design/adr/0014-body-representation.md) | Remplacée en partie par l'ADR 0015 |
 | [ADR 0015 — ECS et formes ouvertes](design/adr/0015-ecs-and-open-shapes.md) | Acceptée, `hecs` en place |
+| [ADR 0016 — Contacts, formes quelconques, lois lisant la forme](design/adr/0016-contacts.md) | Acceptée, révisable |
+| [ADR 0017 — Rotation et frottement](design/adr/0017-rotation-and-friction.md) | Acceptée, révisable |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

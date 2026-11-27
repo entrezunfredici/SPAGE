@@ -10,7 +10,7 @@
 Euler explicite      rₙ₊₁ = rₙ + h vₙ
                      vₙ₊₁ = vₙ + h aₙ
 
-Euler semi-implicite vₙ₊₁ = vₙ + h aₙ            (défaut)
+Euler semi-implicite vₙ₊₁ = vₙ + h aₙ
 (symplectique)       rₙ₊₁ = rₙ + h vₙ₊₁
 
 Verlet vitesse       rₙ₊₁ = rₙ + h vₙ + ½ h² aₙ
@@ -31,8 +31,8 @@ Valeurs calculées en Python avant l'implémentation et vérifiées par les test
 
 ## Choisir
 
-- **Euler semi-implicite** (défaut) : peu coûteux, énergie bornée sur les oscillateurs.
-- **Verlet vitesse** : bien plus précis à pas égal, pour deux évaluations des forces.
+- **Euler semi-implicite** : peu coûteux, énergie bornée sur les oscillateurs.
+- **Verlet vitesse** (défaut) : bien plus précis à pas égal, pour deux évaluations des forces.
 - **Euler explicite** : seulement comme point de comparaison.
 
 ## Forces dépendant de la vitesse
@@ -52,4 +52,4 @@ Pour une accélération constante et `T = N h`, la vitesse des trois méthodes e
 
 ## Rebonds
 
-Pour un rebond, l'erreur dominante est celle du vol libre : à `h = 1 ms` sur 2 s, `14.7 mm` en Euler (explicite ou semi-implicite) contre `0.012 mm` en Verlet, qui reste d'ordre 2. Employer Verlet quand la trajectoire d'un rebond compte.
+Pour un rebond, l'erreur dominante est celle du vol libre : à `h = 1 ms` sur 2 s, `14.7 mm` en Euler (explicite ou semi-implicite) contre `0.012 mm` en Verlet, qui reste d'ordre 2. C'est pourquoi Verlet est le défaut.

@@ -118,6 +118,15 @@ fn hull_triangles(points: &[DVec3]) -> Vec<[DVec3; 3]> {
     triangles
 }
 
+/// Triangles de la surface de l'enveloppe convexe de points, sommets dans le
+/// sens direct vu de l'extérieur. Vide si le nuage est plat. Coût en `n⁴`.
+pub fn convex_triangles(points: &[DVec3]) -> Vec<[DVec3; 3]> {
+    if points.len() < 4 {
+        return Vec::new();
+    }
+    hull_triangles(points)
+}
+
 /// Volume, centre et inertie d'un polyèdre convexe, par pyramides signées
 /// construites sur les triangles de sa surface. `None` s'il est plat.
 pub(crate) fn polyhedron(points: &[DVec3]) -> Option<(MassProperties, DVec3)> {

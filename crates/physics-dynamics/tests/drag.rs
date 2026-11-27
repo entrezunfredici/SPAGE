@@ -1,7 +1,9 @@
 //! Cas « Traînée » de `.agents/validation/reference-cases.md`.
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{BodyState, DVec3, ForceModel, Particle, Simulation, SimulationError};
+use engine_core::{
+    BodyState, DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError,
+};
 use physics_dynamics::{QuadraticDrag, QuadraticDragCoefficient, UniformGravity};
 
 const G: f64 = 9.81;
@@ -24,7 +26,10 @@ fn run(
     steps: u64,
 ) -> Particle {
     let start = Particle::new(Position(position), Velocity(velocity), Mass(1.0)).unwrap();
-    let mut simulation = Simulation::new(start, forces, Time(time_step)).unwrap();
+    // Valeurs de référence calculées pour Euler semi-implicite.
+    let mut simulation = Simulation::new(start, forces, Time(time_step))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
     for _ in 0..steps {
         simulation.advance().unwrap();
     }

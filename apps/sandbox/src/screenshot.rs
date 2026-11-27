@@ -1,0 +1,108 @@
+//! Rendu sans fenêtre dans une image PNG, pour vérifier l'affichage.
+
+use std::error::Error;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
+
+use crate::build::{Brush, Mode};
+use crate::camera::Camera;
+use crate::hud;
+use crate::render::{Frame, Renderer};
+use crate::scene::Scene;
+
+const WIDTH: u32 = 960;
+const HEIGHT: u32 = 540;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+pub fn save(
+    scene: &Scene,
+    camera: &Camera,
+    brush: &Brush,
+    help: bool,
+    path: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+    let mut renderer = Renderer::new(&device, &queue, FORMAT, WIDTH, HEIGHT);
+    renderer.sync(&device, &queue, scene.fragments());
+
+    let size = wgpu::Extent3d {
+        width: WIDTH,
+        height: HEIGHT,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("capture"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    // Les lignes copiées doivent être alignées sur 256 octets.
+    let row = (4 * WIDTH).div_ceil(256) * 256;
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pixels"),
+        size: u64::from(row * HEIGHT),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bodies: Vec<_> = scene.drawn(false).collect();
+    let status = hud::Status {
+        brush,
+        mode: Mode::Form,
+        choosing: false,
+        fixing: None,
+        message: "",
+        help,
+        stress: false,
+    };
+    let lines = hud::lines(scene, &status);
+    let quads = hud::layout(&lines, WIDTH as f32, HEIGHT as f32);
+    let frame = Frame {
+        view_projection: camera.view_projection(WIDTH as f32 / HEIGHT as f32),
+        bodies: &bodies,
+        ghost: scene.preview(brush, camera.eye, camera.forward()),
+        quads: &quads,
+        size: (WIDTH, HEIGHT),
+    };
+    renderer.draw(&queue, &mut encoder, &view, &frame);
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &output,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+
+    let slice = output.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    let mapped = slice.get_mapped_range()?;
+    let pixels: Vec<u8> = mapped
+        .chunks(row as usize)
+        .flat_map(|line| line[..4 * WIDTH as usize].iter().copied())
+        .collect();
+
+    let mut png = png::Encoder::new(BufWriter::new(File::create(path)?), WIDTH, HEIGHT);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    png.write_header()?.write_image_data(&pixels)?;
+    Ok(())
+}

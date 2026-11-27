@@ -17,3 +17,7 @@ La matière est transformable : les objets se déforment, cassent, fondent ou se
 Le monde visé est **inventé et généré de façon procédurale**, avec des planètes régies par des lois réalistes ([ADR 0008](../design/adr/0008-procedural-world.md)).
 
 Voir la [feuille de route locale](roadmap.md) et la [présentation générale](../../README.md).
+
+## Cible de jeu
+
+Un « Minecraft de la physique » : construire, casser et transformer un monde où la physique est réelle. On construit **un moteur puis un jeu** sur ce moteur, sans éditeur tant qu'il n'est pas nécessaire ([ADR 0018](../design/adr/0018-engine-then-game.md)).

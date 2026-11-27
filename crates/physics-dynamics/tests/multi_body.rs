@@ -86,7 +86,9 @@ fn each_body_moves_as_if_it_were_alone() {
 #[test]
 fn a_field_acts_on_bodies_added_later() {
     let start = particle(DVec3::new(0.0, 0.0, 30.0), DVec3::ZERO, 1.0);
-    let mut simulation = Simulation::new(start, Vec::new(), Time(0.01)).unwrap();
+    let mut simulation = Simulation::new(start, Vec::new(), Time(0.01))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
     simulation.add_field(gravity()).unwrap();
     let heavy = simulation
         .add_body(particle(start.position().0, DVec3::ZERO, 50.0), Vec::new())

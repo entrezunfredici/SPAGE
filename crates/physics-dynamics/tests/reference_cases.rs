@@ -1,7 +1,7 @@
 //! Cas de translation de `.agents/validation/reference-cases.md`.
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Particle, Simulation, SimulationError};
+use engine_core::{DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError};
 use physics_dynamics::{LinearSpring, Stiffness, UniformGravity};
 
 const POSITION_TOL: f64 = 1e-10; // m
@@ -23,7 +23,10 @@ fn run(
     time_step: f64,
     steps: u64,
 ) -> Simulation {
-    let mut simulation = Simulation::new(start, forces, Time(time_step)).unwrap();
+    // Valeurs de référence calculées pour Euler semi-implicite.
+    let mut simulation = Simulation::new(start, forces, Time(time_step))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
     for _ in 0..steps {
         simulation.advance().unwrap();
     }

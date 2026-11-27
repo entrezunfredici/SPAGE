@@ -3,14 +3,17 @@
 use std::f64::consts::TAU;
 
 use engine_core::quantities::{Mass, Position, Time, Velocity};
-use engine_core::{DVec3, Particle, Simulation};
+use engine_core::{DVec3, Integrator, Particle, Simulation};
 use physics_dynamics::{LinearSpring, Stiffness};
 
 /// `m = 1 kg`, `ω = 2π rad/s`, `x₀ = 1 m`, `v₀ = 0`.
 fn oscillator(time_step: f64) -> Simulation {
     let particle = Particle::new(Position(DVec3::X), Velocity(DVec3::ZERO), Mass(1.0)).unwrap();
     let spring = LinearSpring::new(Position(DVec3::ZERO), Stiffness(TAU * TAU)).unwrap();
-    Simulation::new(particle, vec![Box::new(spring)], Time(time_step)).unwrap()
+    // Valeurs de référence calculées pour Euler semi-implicite.
+    Simulation::new(particle, vec![Box::new(spring)], Time(time_step))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler)
 }
 
 #[test]

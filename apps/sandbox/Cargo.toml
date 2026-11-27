@@ -1,0 +1,21 @@
+[package]
+name = "sandbox"
+description = "Bac à sable 3D de SPAGE : premier rendu et interaction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+physics-dynamics.workspace = true
+physics-structures = { path = "../../crates/physics-structures" }
+glam.workspace = true
+wgpu = "30"
+winit = "0.30"
+pollster = "1"
+bytemuck = "1"
+png = "0.18"
+
+[lints]
+workspace = true

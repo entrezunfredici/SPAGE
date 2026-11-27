@@ -37,6 +37,7 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 3. **Groupes serrés.** Au-delà de 32 chocs dans un pas, le corps et ceux qu'il a touchés sont résolus d'un bloc, sans rebond.
 4. **Rotation** de chaque corps ([fiche](rotation.md)).
 5. **Recouvrements** restants : écartés en translation seule, pour ne pas changer l'énergie de rotation.
+6. **Bilan d'énergie**, pour les corps qui viennent de **rebondir** : `ΔE = Δ(énergie cinétique) - Σ F·(x - x_libre)` doit être négatif ou nul, avec `x_libre = x₀ + (v₀ + v₁) h / 2`. L'excès est retiré des vitesses. Il ne s'applique **pas** aux appuis ni aux basculements : appliqué partout, il retirait la vitesse donnée par la gravité et **figeait des corps en plein déséquilibre** (bug corrigé le 28 novembre 2026).
 
 ## Choix propres au projet
 
@@ -48,7 +49,8 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 
 - Un seul coefficient de frottement : pas de distinction statique et dynamique, ni de résistance au roulement ou au pivotement.
 - La détection continue ne couvre que la **translation** : un corps allongé qui tourne très vite peut traverser un obstacle.
-- Avec des corps qui tournent, la correction des recouvrements peut **ajouter de l'énergie** : colonne élastique, `+7 %` à `h = 10 ms`, `+1 %` à `1 ms`, `+0.2 %` à `0.5 ms`.
+- La correction des recouvrements peut encore ajouter un peu d'énergie : colonne élastique qui culbute, `0.36 %` au pic à `h = 1 ms`.
+- Un objet posé le centre exactement sur une arête est en équilibre théorique : il met quelques secondes à basculer, ou reste.
 - Sans frottement, une pile glisse lentement : le moindre bruit l'incline.
 - Hautes piles avec frottement et tas denses : convergence lente et **coûteuse** (voir [l'état actuel](../../../project/current-state.md)), signalée par `unconverged_steps`.
 - Loin de l'origine, la précision de `f64` limitera les contacts.
@@ -57,7 +59,7 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 
 Les valeurs et seuils sont dans les [cas de référence](../../../validation/reference-cases.md).
 
-**Module** — `engine-core` : `shape.rs`, `geometry.rs`, `manifold.rs`, `solver.rs`, `contact.rs`. Implémenté.
+**Module** — `engine-core` : `shape.rs`, `geometry.rs`, `manifold.rs`, `solver.rs`, `contact.rs`, `balance.rs`. Implémenté. Le bilan d'énergie est un choix du projet, sans source consultée.
 
 ## Sources
 

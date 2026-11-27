@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use glam::{DMat3, DQuat, DVec3};
 
-use crate::contact::{self, Cache};
+use crate::balance::{self, Motion};
+use crate::contact::{self, Cache, ContactImpulse, Effort, Log};
 use crate::quantities::{Acceleration, Energy, Force, Mass, Position, Time, Velocity};
 use crate::rotation::{Spin, world_inverse};
 use crate::solver::Solid;
@@ -35,9 +36,12 @@ pub struct Simulation {
     time_step: Time,
     integrator: Integrator,
     step: u64,
+    effort: Effort,
     /// Impulsions des contacts au repos du dernier pas.
     resting: Cache,
     report: ContactReport,
+    /// Impulsions de contact du dernier pas.
+    impulses: Vec<ContactImpulse>,
 }
 
 /// Refuse une association de modèles et de forme impossible.
@@ -85,15 +89,29 @@ impl Simulation {
             time_step,
             integrator: Integrator::default(),
             step: 0,
+            effort: Effort::default(),
             resting: Cache::new(),
             report: ContactReport::default(),
+            impulses: Vec::new(),
         })
     }
 
-    /// Choisit la méthode d'intégration (Euler semi-implicite par défaut).
+    /// Choisit la méthode d'intégration (Verlet vitesse par défaut).
     pub fn with_integrator(mut self, integrator: Integrator) -> Self {
         self.integrator = integrator;
         self
+    }
+
+    /// Contacts **interactifs** : au plus `iterations` pour les appuis, et des
+    /// recouvrements de quelques micromètres tolérés. Environ dix fois plus
+    /// rapide sur une pile, qui s'enfonce et glisse alors davantage. Par défaut
+    /// (4000 itérations), la précision passe avant la vitesse.
+    pub fn use_interactive_contacts(&mut self, iterations: usize) {
+        self.effort = Effort {
+            iterations: iterations.max(1),
+            separations: 20,
+            slop: 1e-5,
+        };
     }
 
     /// Ajoute un corps mobile entre deux pas, avec ses modèles propres.
@@ -220,13 +238,9 @@ impl Simulation {
         Ok(())
     }
 
-    /// Retire un corps entre deux pas. Retourne `false` s'il est inconnu, ou si
-    /// c'est le dernier corps mobile. La conservation de la masse est à la charge
-    /// de l'appelant.
+    /// Retire un corps, mobile ou fixe, entre deux pas. Retourne `false` s'il
+    /// est inconnu. La conservation de la masse est à la charge de l'appelant.
     pub fn remove_body(&mut self, id: BodyId) -> bool {
-        if self.world.dynamic_ids() == [id] {
-            return false;
-        }
         let removed = self.world.despawn(id);
         if removed {
             self.loads[id.index()].clear();
@@ -255,7 +269,8 @@ impl Simulation {
             .map(|id| self.next_state(id, step))
             .collect::<Result<Vec<_>, SimulationError>>()?;
         let mut report = self.report;
-        let resting = self.resolve_contacts(&mut next, step, &mut report)?;
+        let mut log = Log::default();
+        let resting = self.resolve_contacts(&mut next, step, &mut report, &mut log)?;
         for body in next {
             self.world.set_particle(body.id, body.particle);
             if body.spin.is_some() {
@@ -264,6 +279,7 @@ impl Simulation {
         }
         self.resting = resting;
         self.report = report;
+        self.impulses = log.impulses;
         self.step = step;
         Ok(())
     }
@@ -274,6 +290,7 @@ impl Simulation {
         next: &mut [Next],
         step: u64,
         report: &mut ContactReport,
+        log: &mut Log,
     ) -> Result<Cache, SimulationError> {
         let h = self.time_step.0;
         let mut solids = Vec::new();
@@ -306,6 +323,29 @@ impl Simulation {
             owners.push(index);
         }
 
+        // Vol libre de chaque corps mobile, référence du bilan d'énergie.
+        let rotation_energy =
+            |spin: Option<Spin>| spin.map_or(0.0, |s| 0.5 * s.angular_velocity().dot(s.momentum));
+        let mut motions: Vec<Motion> = solids
+            .iter()
+            .zip(&owners)
+            .map(|(solid, &index)| Motion {
+                mass: 1.0 / solid.inverse_mass,
+                force: (solid.velocity - solid.previous) / (solid.inverse_mass * h),
+                // Vol exact sous force constante, quel que soit l'intégrateur :
+                // sinon son erreur serait imputée au contact.
+                free_position: solid.start + (solid.previous + solid.velocity) * (0.5 * h),
+                free_velocity: solid.velocity,
+                // Mesurée à l'orientation de départ, conservée en vol libre.
+                free_rotation: rotation_energy(next[index].spin.map(|mut s| {
+                    s.orientation = solid.orientation;
+                    s
+                })),
+                position: solid.end,
+                velocity: solid.velocity,
+                rotation: 0.0,
+            })
+            .collect();
         let mut resting = Cache::new();
         if !solids.is_empty() {
             for (id, position, collider) in self.world.static_bodies() {
@@ -328,7 +368,14 @@ impl Simulation {
         // Moment cinétique avant les contacts, pour ne reporter que leur effet.
         let before: Vec<DVec3> = solids.iter().map(|s| s.angular).collect();
         if !solids.is_empty() {
-            resting = contact::solve(&mut solids, h, &self.resting, report);
+            resting = contact::solve(
+                &mut solids,
+                h,
+                self.effort.iterations,
+                &self.resting,
+                report,
+                log,
+            );
         }
         for ((solid, &index), angular) in solids.iter().zip(&owners).zip(&before) {
             if let Some(spin) = &mut next[index].spin
@@ -350,13 +397,28 @@ impl Simulation {
                     solid.orientation = spin.orientation;
                 }
             }
-            if !contact::separate(&mut solids) {
+            if !contact::separate(&mut solids, self.effort) {
                 report.unconverged_steps += 1;
             }
         }
 
-        for (solid, index) in solids.into_iter().zip(owners) {
+        // Un contact est passif : retirer l'énergie qu'il aurait créée.
+        for ((motion, solid), &index) in motions.iter_mut().zip(&solids).zip(&owners) {
+            motion.position = solid.end;
+            motion.velocity = solid.velocity;
+            motion.rotation = rotation_energy(next[index].spin);
+        }
+        let spins = balance::dissipate(&mut motions, &log.links);
+
+        for ((solid, index), (motion, factor)) in solids
+            .into_iter()
+            .zip(owners)
+            .zip(motions.into_iter().zip(spins))
+        {
             let body = &mut next[index];
+            if let Some(spin) = &mut body.spin {
+                spin.momentum *= factor;
+            }
             if let Some(spin) = body.spin
                 && !(spin.orientation.is_finite() && spin.momentum.is_finite())
             {
@@ -364,7 +426,7 @@ impl Simulation {
             }
             body.particle = Particle::new(
                 Position(solid.end),
-                Velocity(solid.velocity),
+                Velocity(motion.velocity),
                 body.particle.mass(),
             )
             .map_err(|_| SimulationError::NonFiniteStep(step, body.id))?;
@@ -511,6 +573,10 @@ impl Simulation {
     }
 
     /// Premier corps mobile : celui passé à [`Simulation::new`] tant qu'il existe.
+    ///
+    /// # Panics
+    ///
+    /// S'il n'y a plus aucun corps mobile.
     pub fn particle(&self) -> Particle {
         self.state(self.first())
     }
@@ -518,6 +584,12 @@ impl Simulation {
     /// Masse du premier corps augmentée des masses ajoutées par ses modèles.
     pub fn inertia(&self) -> Mass {
         self.inertia_with_shape(self.first(), self.particle())
+    }
+
+    /// Impulsions reçues par les pièces pendant le dernier pas : de quoi
+    /// calculer les efforts dans une structure.
+    pub fn contact_impulses(&self) -> &[ContactImpulse] {
+        &self.impulses
     }
 
     /// Ce que les contacts n'ont pas pu résoudre exactement jusqu'ici.

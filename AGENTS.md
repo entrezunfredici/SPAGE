@@ -63,7 +63,8 @@ spage/
 │   │       │   ├── drag.md
 │   │       │   ├── buoyancy.md
 │   │       │   ├── contacts.md
-│   │       │   └── rotation.md
+│   │       │   ├── rotation.md
+│   │       │   └── structures.md
 │   │       └── numerical-methods/
 │   │           └── time-integration.md
 │   ├── design/
@@ -87,7 +88,9 @@ spage/
 │   │       ├── 0014-body-representation.md
 │   │       ├── 0015-ecs-and-open-shapes.md
 │   │       ├── 0016-contacts.md
-│   │       └── 0017-rotation-and-friction.md
+│   │       ├── 0017-rotation-and-friction.md
+│   │       ├── 0018-engine-then-game.md
+│   │       └── 0019-structures.md
 │   ├── workflows/
 │   │   ├── implement-feature.md      # Processus de réalisation d'une fonctionnalité
 │   │   └── add-physics-model.md      # Ajout et validation d'un nouveau modèle

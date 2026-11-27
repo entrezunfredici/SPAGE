@@ -18,7 +18,13 @@ fn temp_file(name: &str) -> PathBuf {
 #[test]
 fn projectile_export() {
     let path = temp_file("projectile.csv");
-    let output = cli(&["projectile", "--out", path.to_str().unwrap()]);
+    let output = cli(&[
+        "projectile",
+        "--integrator",
+        "semi-implicit",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
     assert!(output.status.success(), "{output:?}");
 
     let csv = fs::read_to_string(&path).unwrap();
@@ -83,7 +89,13 @@ fn usage_errors_and_help() {
 
 #[test]
 fn oscillator_scenario() {
-    let output = cli(&["oscillator", "--steps", "25"]);
+    let output = cli(&[
+        "oscillator",
+        "--steps",
+        "25",
+        "--integrator",
+        "semi-implicit",
+    ]);
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let last: Vec<f64> = text
@@ -108,7 +120,7 @@ fn oscillator_scenario() {
 
 #[test]
 fn drag_scenario() {
-    let output = cli(&["quadratic-drag"]);
+    let output = cli(&["quadratic-drag", "--integrator", "semi-implicit"]);
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(text.lines().count(), 202);
@@ -127,7 +139,7 @@ fn drag_scenario() {
 
 #[test]
 fn sphere_drag_scenario() {
-    let output = cli(&["sphere-drag"]);
+    let output = cli(&["sphere-drag", "--integrator", "semi-implicit"]);
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let z: f64 = text
@@ -144,7 +156,7 @@ fn sphere_drag_scenario() {
 
 #[test]
 fn water_sink_scenario() {
-    let output = cli(&["water-sink"]);
+    let output = cli(&["water-sink", "--integrator", "semi-implicit"]);
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let z: f64 = text
@@ -161,7 +173,7 @@ fn water_sink_scenario() {
 
 #[test]
 fn float_scenario() {
-    let output = cli(&["float"]);
+    let output = cli(&["float", "--integrator", "semi-implicit"]);
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let z: f64 = text
@@ -206,7 +218,7 @@ fn integrator_option() {
 
 #[test]
 fn several_bodies_export() {
-    let output = cli(&["drop-race"]);
+    let output = cli(&["drop-race", "--integrator", "semi-implicit"]);
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let mut lines = text.lines();
@@ -284,4 +296,22 @@ fn tumble_export_has_rotation_columns() {
     let norm: f64 = last[8..12].iter().map(|q| q * q).sum();
     assert!((norm - 1.0).abs() <= 1e-12);
     assert!(last[12..].iter().all(|w| w.abs() <= 1e-3), "{last:?}");
+}
+
+#[test]
+fn verlet_is_the_default_and_exact_for_a_projectile() {
+    let output = cli(&["projectile"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let last: Vec<f64> = text
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    // r₀ + v₀ t + ½ g t² à t = 1 s, sous accélération constante.
+    for (actual, expected) in last[2..].iter().zip([5.0, -1.0, 10.095, 4.0, -3.0, -4.81]) {
+        assert!((actual - expected).abs() <= 1e-10, "{actual} ≠ {expected}");
+    }
 }

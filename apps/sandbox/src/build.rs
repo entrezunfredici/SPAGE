@@ -1,0 +1,364 @@
+//! Le pinceau de construction : forme, dimensions et matière de ce qu'on pose.
+
+use std::f64::consts::TAU;
+use std::sync::Arc;
+
+use engine_core::{ConvexHull, Cuboid, Cylinder, DQuat, DVec3, Shape, SimulationError, Sphere};
+use physics_structures::{Family, MATERIALS, Material};
+
+use crate::ray::Hitbox;
+
+/// Maillage employé pour dessiner un corps. Le nombre de côtés va de 3 à 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mesh {
+    Cube,
+    Sphere,
+    Cylinder,
+    Prism(u32),
+    Pyramid(u32),
+    /// Morceau d'une pièce cassée, repéré par son numéro.
+    Fragment(u64),
+}
+
+pub const MIN_SIDES: u32 = 3;
+pub const MAX_SIDES: u32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Block,
+    Sphere,
+    Cylinder,
+    Prism,
+    Pyramid,
+}
+
+impl Form {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Block => "PAVE",
+            Self::Sphere => "SPHERE",
+            Self::Cylinder => "CYLINDRE",
+            Self::Prism => "PRISME",
+            Self::Pyramid => "PYRAMIDE",
+        }
+    }
+}
+
+/// Formes standard, dans l'ordre de la molette.
+pub const FORMS: [Form; 5] = [
+    Form::Block,
+    Form::Sphere,
+    Form::Cylinder,
+    Form::Prism,
+    Form::Pyramid,
+];
+
+/// Ce que règle la molette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Form,
+    X,
+    Y,
+    Z,
+    Scale,
+    Sides,
+    Rotation,
+    Family,
+    Material,
+}
+
+impl Mode {
+    pub const ALL: [Self; 9] = [
+        Self::Form,
+        Self::X,
+        Self::Y,
+        Self::Z,
+        Self::Scale,
+        Self::Sides,
+        Self::Rotation,
+        Self::Family,
+        Self::Material,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Form => "FORME",
+            Self::X => "LARGEUR X",
+            Self::Y => "PROFONDEUR Y",
+            Self::Z => "HAUTEUR Z",
+            Self::Scale => "TAILLE (PROPORTIONS GARDEES)",
+            Self::Sides => "NOMBRE DE COTES",
+            Self::Rotation => "ROTATION",
+            Self::Family => "FAMILLE DE MATIERE",
+            Self::Material => "MATIERE",
+        }
+    }
+
+    /// Mode voisin dans la liste.
+    pub fn step(self, notches: i32) -> Self {
+        let index = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as i32;
+        Self::ALL[(index + notches).rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+}
+
+/// Tout ce qu'il faut pour créer et dessiner une forme.
+pub struct Model {
+    pub shape: Arc<dyn Shape>,
+    pub mesh: Mesh,
+    /// Échelle appliquée au maillage unité.
+    pub scale: DVec3,
+    pub hitbox: Hitbox,
+    /// Volume de matière en m³.
+    pub volume: f64,
+    /// Sommets relatifs au centre, pour que la pièce puisse se fendre ; vide
+    /// pour une sphère.
+    pub vertices: Vec<DVec3>,
+}
+
+/// Sommets d'un polygone régulier de rayon `radius` à l'altitude `z`.
+fn ring(sides: u32, radius: f64, z: f64) -> impl Iterator<Item = DVec3> {
+    (0..sides).map(move |i| {
+        let angle = TAU * f64::from(i) / f64::from(sides);
+        DVec3::new(radius * angle.cos(), radius * angle.sin(), z)
+    })
+}
+
+/// Construit un modèle. Les dimensions sont en mètres : côtés d'un pavé, sinon
+/// diamètre (`size.x`) et hauteur (`size.z`).
+pub fn model(form: Form, size: DVec3, sides: u32) -> Result<Model, SimulationError> {
+    let half = size * 0.5;
+    let radius = half.x;
+    let (shape, mesh, scale, hitbox): (Arc<dyn Shape>, _, _, _) = match form {
+        Form::Block => (
+            Arc::new(Cuboid::new(half)?),
+            Mesh::Cube,
+            half,
+            Hitbox::block(half),
+        ),
+        Form::Sphere => (
+            Arc::new(Sphere::new(radius)?),
+            Mesh::Sphere,
+            DVec3::splat(radius),
+            Hitbox::Sphere(radius),
+        ),
+        Form::Cylinder => (
+            Arc::new(Cylinder::new(half.z, radius)?),
+            Mesh::Cylinder,
+            DVec3::new(radius, radius, half.z),
+            // Visée approchée par un prisme à 24 côtés.
+            Hitbox::prism(24, radius, half.z),
+        ),
+        Form::Prism => {
+            let points = ring(sides, radius, -half.z)
+                .chain(ring(sides, radius, half.z))
+                .collect();
+            (
+                Arc::new(ConvexHull::new(points)?),
+                Mesh::Prism(sides),
+                DVec3::new(radius, radius, half.z),
+                Hitbox::prism(sides, radius, half.z),
+            )
+        }
+        Form::Pyramid => {
+            // Le centre de masse est au quart de la hauteur au-dessus de la base.
+            let quarter = size.z / 4.0;
+            let apex = DVec3::new(0.0, 0.0, 3.0 * quarter);
+            let base: Vec<DVec3> = ring(sides, radius, -quarter).collect();
+            let hitbox = Hitbox::pyramid(&base, apex);
+            let mut points = base;
+            points.push(apex);
+            (
+                Arc::new(ConvexHull::new(points)?),
+                Mesh::Pyramid(sides),
+                DVec3::new(radius, radius, quarter),
+                hitbox,
+            )
+        }
+    };
+    let volume = shape.volume().unwrap_or(0.0);
+    let vertices = match form {
+        Form::Block => (0..8)
+            .map(|i| {
+                let sign = |bit: u8| if i & bit == 0 { -1.0 } else { 1.0 };
+                half * DVec3::new(sign(1), sign(2), sign(4))
+            })
+            .collect(),
+        Form::Sphere => Vec::new(),
+        // Douze côtés suffisent pour fendre un cylindre.
+        Form::Cylinder => ring(12, radius, -half.z)
+            .chain(ring(12, radius, half.z))
+            .collect(),
+        Form::Prism => ring(sides, radius, -half.z)
+            .chain(ring(sides, radius, half.z))
+            .collect(),
+        Form::Pyramid => {
+            let quarter = size.z / 4.0;
+            ring(sides, radius, -quarter)
+                .chain([DVec3::new(0.0, 0.0, 3.0 * quarter)])
+                .collect()
+        }
+    };
+    Ok(Model {
+        shape,
+        mesh,
+        scale,
+        hitbox,
+        volume,
+        vertices,
+    })
+}
+
+/// Pas de réglage des dimensions et de la grille, en mètres.
+const STEP: f64 = 0.1;
+const SMALLEST: f64 = 0.1;
+const LARGEST: f64 = 2.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Brush {
+    pub form: Form,
+    /// Côtés d'un pavé ; sinon diamètre (`x`) et hauteur (`z`), en mètres.
+    pub size: DVec3,
+    pub sides: u32,
+    pub material: &'static Material,
+    /// Rotation autour de la verticale, en radians.
+    pub yaw: f64,
+    pub snap: bool,
+}
+
+impl Default for Brush {
+    fn default() -> Self {
+        Self {
+            form: Form::Block,
+            size: DVec3::splat(0.4),
+            sides: 6,
+            material: &MATERIALS[0],
+            yaw: 0.0,
+            snap: true,
+        }
+    }
+}
+
+/// Élément voisin dans une liste circulaire.
+fn neighbour<T: Copy + PartialEq>(list: &[T], current: T, notches: i32) -> T {
+    let index = list.iter().position(|&item| item == current).unwrap_or(0) as i32;
+    list[(index + notches).rem_euclid(list.len() as i32) as usize]
+}
+
+/// Dimension ajustée de `notches` pas, sans dérive des sommes décimales.
+fn resized(value: f64, notches: i32) -> f64 {
+    (((value / STEP).round() + f64::from(notches)) * STEP).clamp(SMALLEST, LARGEST)
+}
+
+impl Brush {
+    /// Applique la molette dans ce mode.
+    pub fn adjust(&mut self, mode: Mode, notches: i32) {
+        match mode {
+            Mode::Form => self.form = neighbour(&FORMS, self.form, notches),
+            Mode::X => self.size.x = resized(self.size.x, notches),
+            Mode::Y => self.size.y = resized(self.size.y, notches),
+            Mode::Z => self.size.z = resized(self.size.z, notches),
+            Mode::Scale => {
+                let largest = self.size.max_element();
+                let factor = resized(largest, notches) / largest;
+                self.size =
+                    (self.size * factor).clamp(DVec3::splat(SMALLEST), DVec3::splat(LARGEST));
+            }
+            Mode::Sides => {
+                let count = (MAX_SIDES - MIN_SIDES + 1) as i32;
+                let rank = (self.sides - MIN_SIDES) as i32 + notches;
+                self.sides = MIN_SIDES + rank.rem_euclid(count) as u32;
+            }
+            Mode::Rotation => {
+                self.yaw = (self.yaw + f64::from(notches) * TAU / 24.0).rem_euclid(TAU);
+            }
+            Mode::Family => {
+                let family = neighbour(&Family::ALL, self.material.family, notches);
+                if let Some(first) = MATERIALS.iter().find(|m| m.family == family) {
+                    self.material = first;
+                }
+            }
+            Mode::Material => {
+                let same: Vec<&'static Material> = MATERIALS
+                    .iter()
+                    .filter(|m| m.family == self.material.family)
+                    .collect();
+                let index = same
+                    .iter()
+                    .position(|m| m.name == self.material.name)
+                    .unwrap_or(0) as i32;
+                self.material = same[(index + notches).rem_euclid(same.len() as i32) as usize];
+            }
+        }
+    }
+
+    pub fn orientation(&self) -> DQuat {
+        DQuat::from_rotation_z(self.yaw)
+    }
+
+    pub fn model(&self) -> Result<Model, SimulationError> {
+        model(self.form, self.size, self.sides)
+    }
+
+    pub fn mass(&self, volume: f64) -> f64 {
+        self.material.density * volume
+    }
+
+    /// Centre où poser la forme contre la surface visée.
+    pub fn center(&self, shape: &dyn Shape, point: DVec3, normal: DVec3) -> DVec3 {
+        let mut anchor = point;
+        if self.snap {
+            let rounded = (point / STEP).round() * STEP;
+            // Rester sur la surface après l'arrondi.
+            anchor = rounded - normal * normal.dot(rounded - point);
+        }
+        // Étendue de la forme du côté de la surface.
+        let towards = self.orientation().inverse() * -normal;
+        let reach = shape
+            .support(towards)
+            .map_or(0.0, |p| p.dot(towards) + shape.rounding());
+        anchor + normal * (reach + 1e-3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+
+    #[test]
+    fn volumes_of_every_form_are_exact() {
+        let size = DVec3::new(0.4, 0.6, 0.5);
+        let volume = |form, sides| model(form, size, sides).unwrap().volume;
+        assert!((volume(Form::Block, 6) - 0.4 * 0.6 * 0.5).abs() <= 1e-12);
+        assert!((volume(Form::Sphere, 6) - PI / 6.0 * 0.4_f64.powi(3)).abs() <= 1e-12);
+        assert!((volume(Form::Cylinder, 6) - PI * 0.04 * 0.5).abs() <= 1e-12);
+        // Aire d'un polygone régulier : n/2 r² sin(2π/n).
+        for sides in MIN_SIDES..=MAX_SIDES {
+            let n = f64::from(sides);
+            let area = n / 2.0 * 0.04 * (TAU / n).sin();
+            assert!((volume(Form::Prism, sides) - area * 0.5).abs() <= 1e-12);
+            assert!((volume(Form::Pyramid, sides) - area * 0.5 / 3.0).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn the_wheel_adjusts_the_selected_setting() {
+        let mut brush = Brush::default();
+        brush.adjust(Mode::X, 50);
+        assert!((brush.size.x - LARGEST).abs() <= 1e-12);
+        brush.adjust(Mode::X, -50);
+        assert!((brush.size.x - SMALLEST).abs() <= 1e-12);
+        brush.adjust(Mode::Y, 3);
+        assert!((brush.size.y - 0.7).abs() <= 1e-12);
+        brush.adjust(Mode::Form, -1);
+        assert_eq!(brush.form, Form::Pyramid);
+        brush.adjust(Mode::Family, 1);
+        assert_eq!(brush.material.family, Family::Stone);
+        brush.adjust(Mode::Material, -1);
+        assert_eq!(brush.material.name, "BRIQUE");
+        brush.adjust(Mode::Sides, 3);
+        assert_eq!(brush.sides, 3);
+        assert_eq!(Mode::Form.step(-1), Mode::Material);
+    }
+}

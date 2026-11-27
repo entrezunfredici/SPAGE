@@ -571,10 +571,12 @@ fn bodies_can_be_removed_between_steps() {
     assert!(!simulation.remove_body(first));
     assert_eq!(simulation.body(first), None);
     assert_eq!(simulation.particle(), b);
-    // Le dernier corps mobile ne peut pas être retiré.
-    assert!(!simulation.remove_body(second));
+    // Le dernier corps mobile peut l'être aussi.
     advance(&mut simulation, 1);
     assert_eq!(simulation.bodies().collect::<Vec<_>>(), [second]);
+    assert!(simulation.remove_body(second));
+    advance(&mut simulation, 1);
+    assert_eq!(simulation.bodies().count(), 0);
 }
 
 /// Cases d'une grille de 4 × 4, empilées, avec de petits décalages.
@@ -628,31 +630,37 @@ fn dense_heaps_neither_leak_nor_create_energy() {
 }
 
 #[test]
-fn a_dropped_elastic_column_keeps_its_energy_within_two_percent() {
-    let place = |i: u32| {
-        let z = 1.0 + 0.2 * f64::from(i);
-        particle(DVec3::new(0.0, 0.0, z), DVec3::ZERO, 1.0)
-    };
-    let mut simulation = Simulation::new(place(0), Vec::new(), Time(0.001))
-        .unwrap()
-        .with_integrator(Integrator::VelocityVerlet);
-    for i in 1..5 {
-        simulation.add_body(place(i), Vec::new()).unwrap();
-    }
-    simulation.add_field(gravity()).unwrap();
-    for id in simulation.bodies() {
-        simulation.set_collider(id, cube(0.1, 1.0)).unwrap();
-    }
-    simulation
-        .add_static(Position(DVec3::ZERO), floor(1.0))
-        .unwrap();
-    // Avec des corps qui tournent, la correction des recouvrements peut ajouter
-    // de l'énergie : l'erreur diminue avec le pas (7 % à 10 ms, 1 % à 1 ms).
-    let start = simulation.mechanical_energy().0;
-    for _ in 0..5_000 {
-        simulation.advance().unwrap();
-        let ratio = simulation.mechanical_energy().0 / start;
-        assert!((0.98..=1.02).contains(&ratio), "{ratio}");
+fn a_tumbling_elastic_column_hardly_gains_energy() {
+    // Le bilan d'énergie ne porte que sur les rebonds : appliqué aux appuis, il
+    // figeait les corps. La correction des recouvrements peut alors ajouter un
+    // peu d'énergie (0,36 % observé au pic à 1 ms).
+    for (time_step, floor_ratio) in [(0.01, 0.90), (0.005, 0.90), (0.001, 0.96)] {
+        let place = |i: u32| {
+            let z = 1.0 + 0.2 * f64::from(i);
+            particle(DVec3::new(0.0, 0.0, z), DVec3::ZERO, 1.0)
+        };
+        let mut simulation = Simulation::new(place(0), Vec::new(), Time(time_step))
+            .unwrap()
+            .with_integrator(Integrator::VelocityVerlet);
+        for i in 1..5 {
+            simulation.add_body(place(i), Vec::new()).unwrap();
+        }
+        simulation.add_field(gravity()).unwrap();
+        for id in simulation.bodies() {
+            simulation.set_collider(id, cube(0.1, 1.0)).unwrap();
+        }
+        simulation
+            .add_static(Position(DVec3::ZERO), floor(1.0))
+            .unwrap();
+        let start = simulation.mechanical_energy().0;
+        let mut ratio = 1.0;
+        for _ in 0..(5.0 / time_step).round() as u64 {
+            simulation.advance().unwrap();
+            ratio = simulation.mechanical_energy().0 / start;
+            assert!(ratio <= 1.01, "h {time_step} : {ratio}");
+        }
+        println!("h {time_step} : {ratio}");
+        assert!(ratio >= floor_ratio, "h {time_step} : {ratio}");
     }
 }
 

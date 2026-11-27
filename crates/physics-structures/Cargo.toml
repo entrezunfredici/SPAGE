@@ -1,0 +1,16 @@
+[package]
+name = "physics-structures"
+description = "Matériaux, fixations, efforts et rupture des structures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+
+[dev-dependencies]
+physics-dynamics.workspace = true
+
+[lints]
+workspace = true

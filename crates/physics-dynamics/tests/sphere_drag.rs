@@ -4,7 +4,9 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{BodyState, DVec3, ForceModel, Particle, Simulation, SimulationError, Sphere};
+use engine_core::{
+    BodyState, DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError, Sphere,
+};
 use physics_dynamics::{Density, DynamicViscosity, Fluid, SphereDrag, UniformGravity};
 
 const RHO: f64 = 1.2; // kg/m³
@@ -34,7 +36,10 @@ fn force(diameter: f64, particle: Particle) -> DVec3 {
 }
 
 fn shaped(start: Particle, diameter: f64, forces: Vec<Box<dyn ForceModel>>, h: f64) -> Simulation {
-    let mut simulation = Simulation::new(start, forces, Time(h)).unwrap();
+    // Valeurs de référence calculées pour Euler semi-implicite.
+    let mut simulation = Simulation::new(start, forces, Time(h))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
     let id = simulation.bodies().next().unwrap();
     simulation.set_shape(id, ball(diameter)).unwrap();
     simulation

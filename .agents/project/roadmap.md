@@ -54,7 +54,7 @@ Système retenu dans l'[ADR 0013](../design/adr/0013-transformable-matter.md). C
 
 | Jalon | Livrable | Critère de sortie |
 | --- | --- | --- |
-| V0.6 Rendu minimal | Fenêtre, pipeline GPU, caméra, maillages | Une même simulation tourne en CLI et alimente l'affichage |
+| V0.6 Rendu minimal (entamé en avance : [ADR 0018](../design/adr/0018-engine-then-game.md)) | Fenêtre, pipeline GPU, caméra, maillages | Une même simulation tourne en CLI et alimente l'affichage |
 | V0.7 Sandbox | Scènes, contrôles, sauvegarde, tracés de débogage | Pas physique indépendant de la fréquence d'affichage ; scène rechargée à l'identique |
 
 ## Horizon long

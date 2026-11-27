@@ -1,0 +1,58 @@
+//! Caméra libre, dans le repère de la simulation (`+z` vers le haut).
+
+use engine_core::DVec3;
+use glam::camera::rh::{proj, view};
+use glam::{Mat4, Vec3};
+
+pub struct Camera {
+    pub eye: DVec3,
+    /// Lacet autour de `z`, en radians ; 0 regarde vers `+x`.
+    yaw: f64,
+    /// Tangage, positif vers le haut.
+    pitch: f64,
+}
+
+impl Camera {
+    /// Placée devant la scène, regardant vers `+y`.
+    pub fn new() -> Self {
+        Self {
+            eye: DVec3::new(0.0, -4.5, 1.8),
+            yaw: std::f64::consts::FRAC_PI_2,
+            pitch: -0.2,
+        }
+    }
+
+    pub fn forward(&self) -> DVec3 {
+        let flat = self.pitch.cos();
+        DVec3::new(
+            self.yaw.cos() * flat,
+            self.yaw.sin() * flat,
+            self.pitch.sin(),
+        )
+    }
+
+    /// Rotation à la souris, en pixels.
+    pub fn look(&mut self, dx: f64, dy: f64) {
+        const SENSITIVITY: f64 = 0.0025;
+        self.yaw -= dx * SENSITIVITY;
+        self.pitch = (self.pitch - dy * SENSITIVITY).clamp(-1.5, 1.5);
+    }
+
+    /// Déplacement horizontal (avant, droite) et vertical, en mètres.
+    pub fn walk(&mut self, ahead: f64, right: f64, up: f64) {
+        let forward = DVec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+        let side = DVec3::new(self.yaw.sin(), -self.yaw.cos(), 0.0);
+        self.eye += forward * ahead + side * right + DVec3::Z * up;
+        // On ne passe pas sous le sol.
+        self.eye.z = self.eye.z.max(0.2);
+    }
+
+    /// Projection × vue. La conversion en `f32` est faite ici, pour le GPU.
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+        let eye: Vec3 = self.eye.as_vec3();
+        let view = view::look_to_mat4(eye, self.forward().as_vec3(), Vec3::Z);
+        // Convention WebGPU : `y` vers le haut, profondeur de 0 à 1.
+        let projection = proj::directx::perspective(60_f32.to_radians(), aspect, 0.05, 200.0);
+        projection * view
+    }
+}

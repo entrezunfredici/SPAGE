@@ -30,6 +30,10 @@ pub(crate) struct Solid {
 pub(crate) struct Constraint {
     pub(crate) a: usize,
     pub(crate) b: usize,
+    /// Rang de la pièce touchée dans chacun des deux corps.
+    pub(crate) parts: (usize, usize),
+    /// Point de contact dans le monde.
+    pub(crate) point: DVec3,
     /// Bras de levier depuis chaque centre de masse.
     pub(crate) arm_a: DVec3,
     pub(crate) arm_b: DVec3,
@@ -57,6 +61,8 @@ impl Constraint {
         Self {
             a,
             b,
+            parts: (0, 0),
+            point: position,
             arm_a: position - centers.0,
             arm_b: position - centers.1,
             normal,
@@ -135,17 +141,23 @@ impl Constraint {
     }
 }
 
-const ITERATIONS: usize = 4_000;
+/// Itérations au plus, par défaut : précis, mais coûteux pour de hautes piles.
+pub(crate) const ITERATIONS: usize = 4_000;
 
 /// Gauss-Seidel projeté : impulsions successives et cumulées. La normale ne tire
 /// jamais ; le frottement reste dans le cône `|Pt| ≤ μ Pn`.
 ///
 /// S'arrête quand plus aucune vitesse ne change de plus de `tolerance` ;
 /// retourne le dernier plus grand changement.
-pub(crate) fn iterate(solids: &mut [Solid], constraints: &mut [Constraint], tolerance: f64) -> f64 {
+pub(crate) fn iterate(
+    solids: &mut [Solid],
+    constraints: &mut [Constraint],
+    tolerance: f64,
+    limit: usize,
+) -> f64 {
     let mut change = 0.0;
     let count = constraints.len();
-    for pass in 0..ITERATIONS {
+    for pass in 0..limit {
         change = 0.0_f64;
         for step in 0..count {
             // Un sens sur deux : l'information monte et descend dans une pile.
@@ -179,7 +191,12 @@ pub(crate) fn iterate(solids: &mut [Solid], constraints: &mut [Constraint], tole
 /// empêche de nouveaux rapprochements. Pour un seul point c'est la loi
 /// `v⁺ = -e v⁻` ; à plusieurs points, contrairement à viser `-e v⁻` en chacun,
 /// cela ne crée pas d'énergie.
-pub(crate) fn rebound(solids: &mut [Solid], constraints: &mut [Constraint], tolerance: f64) {
+pub(crate) fn rebound(
+    solids: &mut [Solid],
+    constraints: &mut [Constraint],
+    tolerance: f64,
+    limit: usize,
+) {
     if !constraints
         .iter()
         .any(|c| c.restitution > 0.0 && c.push > 0.0)
@@ -195,7 +212,7 @@ pub(crate) fn rebound(solids: &mut [Solid], constraints: &mut [Constraint], tole
         c.push = 0.0;
         c.drag = DVec3::ZERO;
     }
-    iterate(solids, constraints, tolerance);
+    iterate(solids, constraints, tolerance, limit);
     for (c, (push, drag)) in constraints.iter_mut().zip(kept) {
         c.push += push * (1.0 + c.restitution);
         c.drag += drag;

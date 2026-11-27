@@ -1,0 +1,269 @@
+//! Texte et viseur à l'écran, faits de petits rectangles : une police 5 × 7.
+
+use physics_structures::{Family, Fixing};
+
+use crate::build::{Brush, Form, Mode};
+use crate::scene::Scene;
+
+/// Rectangle en pixels, origine en haut à gauche.
+#[derive(Debug, Clone, Copy)]
+pub struct Quad {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub color: [f32; 3],
+}
+
+/// Sept lignes de cinq points, de haut en bas ; le bit de poids fort est à
+/// gauche. Les caractères absents sont laissés vides.
+fn glyph(c: char) -> [u8; 7] {
+    match c {
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [14, 17, 16, 23, 17, 17, 14],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [14, 4, 4, 4, 4, 4, 14],
+        'J' => [7, 2, 2, 2, 2, 18, 12],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 25, 21, 19, 19, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 27, 17],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 30, 1, 1, 17, 14],
+        '6' => [6, 8, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 2, 12],
+        '.' => [0, 0, 0, 0, 0, 12, 12],
+        ':' => [0, 12, 12, 0, 12, 12, 0],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        '[' => [14, 8, 8, 8, 8, 8, 14],
+        ']' => [14, 2, 2, 2, 2, 2, 14],
+        '/' => [1, 1, 2, 4, 8, 16, 16],
+        '(' => [2, 4, 8, 8, 8, 4, 2],
+        ')' => [8, 4, 2, 2, 2, 4, 8],
+        '%' => [25, 26, 2, 4, 8, 11, 19],
+        '>' => [8, 4, 2, 1, 2, 4, 8],
+        '<' => [2, 4, 8, 16, 8, 4, 2],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        ',' => [0, 0, 0, 0, 12, 4, 8],
+        '=' => [0, 0, 31, 0, 31, 0, 0],
+        _ => [0; 7],
+    }
+}
+
+/// Taille d'un point de la police, en pixels.
+const DOT: f32 = 2.0;
+const ADVANCE: f32 = 6.0 * DOT;
+const LINE: f32 = 10.0 * DOT;
+const PANEL: [f32; 3] = [0.09, 0.10, 0.12];
+
+fn write(quads: &mut Vec<Quad>, x: f32, y: f32, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    // Fond sombre : lisible sur le ciel comme sur le sol.
+    quads.push(Quad {
+        x: x - 2.0 * DOT,
+        y: y - 1.5 * DOT,
+        width: text.chars().count() as f32 * ADVANCE + 3.0 * DOT,
+        height: LINE,
+        color: PANEL,
+    });
+    for (index, c) in text.chars().enumerate() {
+        let left = x + index as f32 * ADVANCE;
+        for (row, bits) in glyph(c).into_iter().enumerate() {
+            // Les points voisins d'une ligne forment un seul rectangle.
+            let mut column = 0;
+            while column < 5 {
+                let start = column;
+                while column < 5 && bits & (16 >> column) != 0 {
+                    column += 1;
+                }
+                if column > start {
+                    quads.push(Quad {
+                        x: left + start as f32 * DOT,
+                        y: y + row as f32 * DOT,
+                        width: (column - start) as f32 * DOT,
+                        height: DOT,
+                        color: [1.0, 1.0, 1.0],
+                    });
+                }
+                column += 1;
+            }
+        }
+    }
+}
+
+/// Ce que l'affichage doit savoir de l'état du joueur.
+pub struct Status<'a> {
+    pub brush: &'a Brush,
+    pub mode: Mode,
+    /// La liste des modes est ouverte (Tab maintenu).
+    pub choosing: bool,
+    /// Fixation en cours de choix : celle proposée et toutes les possibles.
+    pub fixing: Option<(Fixing, &'a [Fixing])>,
+    pub message: &'a str,
+    pub help: bool,
+    pub stress: bool,
+}
+
+pub fn lines(scene: &Scene, status: &Status<'_>) -> Vec<String> {
+    let brush = status.brush;
+    let volume = brush.model().map_or(0.0, |m| m.volume);
+    let size = brush.size;
+    let mut shape = format!("FORME: {}", brush.form.name());
+    if matches!(brush.form, Form::Prism | Form::Pyramid) {
+        shape += &format!(" {} COTES", brush.sides);
+    }
+    shape += &match brush.form {
+        Form::Block => format!("   X {:.1}  Y {:.1}  Z {:.1} M", size.x, size.y, size.z),
+        Form::Sphere => format!("   DIAMETRE {:.1} M", size.x),
+        _ => format!("   DIAMETRE {:.1}  HAUTEUR {:.1} M", size.x, size.z),
+    };
+    shape += &format!("   ROTATION {:.0}", brush.yaw.to_degrees());
+    let material = brush.material;
+    let estimated = if material.estimated {
+        "  (RESISTANCE ESTIMEE)"
+    } else {
+        ""
+    };
+    let consumed: Vec<String> = Family::ALL
+        .into_iter()
+        // `+ 0.0` évite « -0.000 » pour une somme vide.
+        .map(|f| format!("{} {:.3}", f.name(), scene.consumed(f) + 0.0))
+        .collect();
+    let mut lines = vec![
+        format!(
+            "MOLETTE: {}   (TAB MAINTENU POUR CHANGER)",
+            status.mode.name()
+        ),
+        shape,
+        format!(
+            "MATIERE: {} ({}){estimated}",
+            material.name,
+            material.family.name()
+        ),
+        format!(
+            "RHO {:.0} KG/M3   VOLUME {volume:.4} M3   MASSE {:.1} KG",
+            material.density,
+            brush.mass(volume)
+        ),
+        format!("POSE EN M3 : {}", consumed.join("  ")),
+    ];
+    if status.stress {
+        lines.push("EFFORTS: VERT = FAIBLE, ROUGE = PRES DE CEDER".into());
+    }
+    if let Some((chosen, choices)) = status.fixing {
+        lines.push(String::new());
+        lines.push("FIXATION (MOLETTE, CLIC DROIT VALIDE, ECHAP ANNULE)".into());
+        lines.extend(choices.iter().map(|&f| {
+            let mark = if f == chosen { ">" } else { " " };
+            format!("{mark} {}", f.name())
+        }));
+    } else if status.choosing {
+        lines.push(String::new());
+        lines.extend(Mode::ALL.map(|m| {
+            let mark = if m == status.mode { ">" } else { " " };
+            format!("{mark} {}", m.name())
+        }));
+    }
+    lines.push(status.message.to_string());
+    if status.help && status.fixing.is_none() && !status.choosing {
+        lines.extend(
+            [
+                "CLIC DROIT: POSER   CLIC GAUCHE: RETIRER   CLIC MOLETTE: PIPETTE",
+                "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
+                "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
+                "ZQSD ESPACE MAJ: BOUGER   1 2 3 4: SCENES",
+                "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
+            ]
+            .map(String::from),
+        );
+    } else if !status.help {
+        lines.push("H: AIDE".into());
+    }
+    lines
+}
+
+/// Texte en haut à gauche et viseur au centre d'un écran de cette taille.
+pub fn layout(lines: &[String], width: f32, height: f32) -> Vec<Quad> {
+    let mut quads = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        write(&mut quads, 12.0, 12.0 + index as f32 * LINE, line);
+    }
+    let (x, y) = (width / 2.0, height / 2.0);
+    for (w, h) in [(18.0, 2.0), (2.0, 18.0)] {
+        quads.push(Quad {
+            x: x - w / 2.0,
+            y: y - h / 2.0,
+            width: w,
+            height: h,
+            color: [1.0, 1.0, 1.0],
+        });
+    }
+    quads
+}
+
+#[cfg(test)]
+mod tests {
+    use physics_structures::MATERIALS;
+
+    use super::*;
+    use crate::scene::Kind;
+
+    #[test]
+    fn every_character_of_the_display_has_a_glyph() {
+        let scene = Scene::new(Kind::Site).unwrap();
+        let mut brush = Brush::default();
+        let choices = Fixing::ALL;
+        let check = |brush: &Brush, fixing, choosing| {
+            let status = Status {
+                brush,
+                mode: Mode::Scale,
+                choosing,
+                fixing,
+                message: "RUPTURE: COLLE (123 %)",
+                help: true,
+                stress: true,
+            };
+            for line in lines(&scene, &status) {
+                for c in line.chars() {
+                    assert!(c == ' ' || glyph(c) != [0; 7], "{c:?} dans {line}");
+                }
+            }
+        };
+        for _ in 0..5 {
+            check(&brush, None, false);
+            check(&brush, None, true);
+            check(&brush, Some((Fixing::Glue, &choices[..])), false);
+            brush.adjust(Mode::Form, 1);
+        }
+        // Tous les noms de matière.
+        for material in MATERIALS {
+            brush.material = material;
+            check(&brush, None, false);
+        }
+    }
+}

@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine-core", "crates/physics-dynamics", "apps/simulation-cli"]
+members = [
+    "crates/engine-core",
+    "crates/physics-dynamics",
+    "crates/physics-structures",
+    "apps/simulation-cli",
+    "apps/sandbox",
+]
 
 [workspace.package]
 version = "0.1.0"

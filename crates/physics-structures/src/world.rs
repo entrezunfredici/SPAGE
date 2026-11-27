@@ -1,0 +1,1110 @@
+//! Pièces construites, regroupées en corps rigides qui se fusionnent à la pose et
+//! se séparent à la rupture.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use engine_core::quantities::{Mass, Position, Velocity};
+use engine_core::{
+    BodyId, Collider, Compound, ConvexHull, DMat3, DQuat, DVec3, Oriented, Part, Particle, Shape,
+    Simulation, SimulationError, shape_gap,
+};
+
+use crate::fracture::{Cut, Motion, Spread, cuts, weakest};
+use crate::{Effort, Fixing, Link, Load, Material, solve, utilization};
+
+/// Identifiant d'une pièce, jamais réutilisé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PartId(u64);
+
+/// Ce sur quoi une pièce peut s'appuyer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Support {
+    /// Le sol horizontal `z = 0`.
+    Ground,
+    /// Une autre pièce.
+    Part(PartId),
+}
+
+/// Contact entre une forme qu'on veut poser et un appui existant.
+#[derive(Debug, Clone, Copy)]
+pub struct Touch {
+    /// Appui touché.
+    pub support: Support,
+    center: DVec3,
+    /// Deux directions de la section, puis la normale de la forme vers l'appui.
+    axes: [DVec3; 3],
+    half: [f64; 2],
+}
+
+impl Touch {
+    /// Aire de la section de contact en m².
+    pub fn area(&self) -> f64 {
+        4.0 * self.half[0] * self.half[1]
+    }
+}
+
+/// Pièce à créer.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    /// Forme convexe.
+    pub shape: Arc<dyn Shape>,
+    /// Centre de masse dans le monde.
+    pub position: DVec3,
+    /// Orientation.
+    pub orientation: DQuat,
+    /// Vitesse initiale.
+    pub velocity: DVec3,
+    /// Matière.
+    pub material: &'static Material,
+    /// Masse en kg.
+    pub mass: f64,
+    /// Sommets du polyèdre, relatifs au centre, pour pouvoir le fendre ; vide
+    /// pour une pièce qui ne se fend pas.
+    pub vertices: Vec<DVec3>,
+}
+
+/// Liaison qui vient de céder.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Broken {
+    /// Pièce d'un côté.
+    pub part: PartId,
+    /// Appui de l'autre côté.
+    pub support: Support,
+    /// Fixation employée.
+    pub fixing: Fixing,
+    /// Taux de travail atteint (au-delà de 1).
+    pub utilization: f64,
+}
+
+/// Morceau issu d'une pièce fendue.
+#[derive(Debug, Clone)]
+pub struct Fragment {
+    /// Nouvelle pièce.
+    pub id: PartId,
+    /// Sommets relatifs à son centre.
+    pub vertices: Vec<DVec3>,
+    /// Volume en m³.
+    pub volume: f64,
+}
+
+/// Pièce qui vient de se fendre en deux.
+#[derive(Debug, Clone)]
+pub struct Fracture {
+    /// Pièce disparue.
+    pub part: PartId,
+    /// Les deux morceaux.
+    pub fragments: [Fragment; 2],
+    /// Matière.
+    pub material: &'static Material,
+    /// Taux de travail atteint dans la section (au-delà de 1).
+    pub utilization: f64,
+}
+
+/// Ce qui a cédé pendant un pas.
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    /// Fixations rompues.
+    pub broken: Vec<Broken>,
+    /// Pièces fendues.
+    pub fractures: Vec<Fracture>,
+}
+
+impl Report {
+    /// Vrai si rien n'a cédé.
+    pub fn is_empty(&self) -> bool {
+        self.broken.is_empty() && self.fractures.is_empty()
+    }
+}
+
+/// Face d'une pièce et objet qui la touche : chaque paire est un appui distinct.
+type Face = (u8, usize, usize);
+
+/// Contacts d'une face d'une pièce, dans son repère.
+#[derive(Debug, Clone, Copy)]
+struct Patch {
+    force: DVec3,
+    /// Moment autour du centre de la pièce.
+    moment: DVec3,
+    low: DVec3,
+    high: DVec3,
+    /// L'autre côté n'est pas une pièce construite : le sol.
+    foundation: bool,
+}
+
+impl Patch {
+    const EMPTY: Self = Self {
+        force: DVec3::ZERO,
+        moment: DVec3::ZERO,
+        low: DVec3::INFINITY,
+        high: DVec3::NEG_INFINITY,
+        foundation: false,
+    };
+
+    fn add(&mut self, point: DVec3, force: DVec3) {
+        self.force += force;
+        self.moment += point.cross(force);
+        self.low = self.low.min(point);
+        self.high = self.high.max(point);
+    }
+
+    fn spread(&self) -> Spread {
+        let point = 0.5 * (self.low + self.high);
+        Spread {
+            force: self.force,
+            couple: self.moment - point.cross(self.force),
+            point,
+            low: self.low,
+            high: self.high,
+            foundation: self.foundation,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Piece {
+    shape: Arc<dyn Shape>,
+    material: &'static Material,
+    mass: f64,
+    /// Placement dans le repère du corps.
+    offset: DVec3,
+    rotation: DQuat,
+    /// `None` seulement pendant la pose.
+    body: Option<BodyId>,
+    /// Appuis lissés, par face.
+    resting: BTreeMap<Face, Patch>,
+    /// Chocs du dernier pas, par face.
+    impacts: BTreeMap<Face, Patch>,
+    cuts: Vec<Cut>,
+    /// Taux de travail de la section la plus sollicitée, et sa coupe.
+    section: Option<(usize, f64)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Joint {
+    part: PartId,
+    support: Support,
+    fixing: Fixing,
+    /// Section, dans le repère de la pièce.
+    center: DVec3,
+    axes: [DVec3; 3],
+    half: [f64; 2],
+    utilization: f64,
+}
+
+#[derive(Debug)]
+struct Assembly {
+    /// Pièces, dans l'ordre des pièces du corps.
+    parts: Vec<PartId>,
+    anchored: bool,
+    /// Position d'un corps ancré, qui n'a pas d'état dans la simulation.
+    origin: DVec3,
+}
+
+/// État mondial d'une pièce.
+#[derive(Debug, Clone, Copy)]
+struct State {
+    position: DVec3,
+    orientation: DQuat,
+    velocity: DVec3,
+    angular: DVec3,
+}
+
+/// Les pièces construites et leurs liaisons, posées sur une [`Simulation`].
+#[derive(Debug)]
+pub struct Structures {
+    pieces: BTreeMap<PartId, Piece>,
+    joints: Vec<Joint>,
+    assemblies: BTreeMap<BodyId, Assembly>,
+    next: u64,
+    gravity: DVec3,
+    restitution: f64,
+    friction: f64,
+}
+
+/// Distance sous laquelle deux surfaces sont en contact à la pose, en m.
+const TOUCHING: f64 = 3e-3;
+/// Durée supposée d'un choc : la force vaut l'impulsion divisée par ce temps.
+const IMPACT_TIME: f64 = 0.01;
+/// Au-delà, les pièces ne se fendent plus.
+const MOST_PARTS: usize = 160;
+/// Part du pas courant dans la force d'appui lissée.
+const SMOOTHING: f64 = 0.25;
+
+/// Inertie d'une pièce autour de son centre, dans le monde.
+fn inertia(piece: &Piece, orientation: DQuat) -> DMat3 {
+    let turn = DMat3::from_quat(orientation);
+    let unit = piece
+        .shape
+        .mass_properties()
+        .map_or(DMat3::ZERO, |solid| solid.inertia);
+    turn * unit * turn.transpose() * piece.mass
+}
+
+/// `m (r² I - r rᵀ)`.
+fn parallel(mass: f64, arm: DVec3) -> DMat3 {
+    let outer = DMat3::from_cols(arm * arm.x, arm * arm.y, arm * arm.z);
+    (DMat3::IDENTITY * arm.length_squared() - outer) * mass
+}
+
+/// Étendue des sommets d'une face dans la base `(u, v)`.
+fn extent(points: &[DVec3], u: DVec3, v: DVec3) -> ([f64; 2], [f64; 2]) {
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for point in points {
+        for (i, axis) in [u, v].into_iter().enumerate() {
+            low[i] = low[i].min(point.dot(axis));
+            high[i] = high[i].max(point.dot(axis));
+        }
+    }
+    (low, high)
+}
+
+/// Sommets de la face tournée vers `towards`, dans le monde.
+fn face(shape: &dyn Shape, position: DVec3, orientation: DQuat, towards: DVec3) -> Vec<DVec3> {
+    shape
+        .feature(orientation.inverse() * towards)
+        .into_iter()
+        .map(|p| position + orientation * p + towards * shape.rounding())
+        .collect()
+}
+
+impl Structures {
+    /// `gravity` est le champ appliqué aux corps de la simulation ; `restitution`
+    /// et `friction` valent pour tous les corps construits.
+    pub fn new(gravity: DVec3, restitution: f64, friction: f64) -> Self {
+        Self {
+            pieces: BTreeMap::new(),
+            joints: Vec::new(),
+            assemblies: BTreeMap::new(),
+            next: 0,
+            gravity,
+            restitution,
+            friction,
+        }
+    }
+
+    fn state(&self, simulation: &Simulation, id: PartId) -> Option<State> {
+        let piece = self.pieces.get(&id)?;
+        let id_body = piece.body?;
+        let assembly = self.assemblies.get(&id_body)?;
+        let (center, turn, velocity, angular) = match simulation.body(id_body) {
+            Some(body) => {
+                let rotation = simulation.rotation(id_body);
+                (
+                    body.position().0,
+                    rotation.map_or(DQuat::IDENTITY, |r| r.orientation),
+                    body.velocity().0,
+                    rotation.map_or(DVec3::ZERO, |r| r.angular_velocity),
+                )
+            }
+            None => (assembly.origin, DQuat::IDENTITY, DVec3::ZERO, DVec3::ZERO),
+        };
+        let arm = turn * piece.offset;
+        Some(State {
+            position: center + arm,
+            orientation: (turn * piece.rotation).normalize(),
+            velocity: velocity + angular.cross(arm),
+            angular,
+        })
+    }
+
+    /// Position et orientation d'une pièce.
+    pub fn pose(&self, simulation: &Simulation, id: PartId) -> Option<(DVec3, DQuat)> {
+        self.state(simulation, id)
+            .map(|state| (state.position, state.orientation))
+    }
+
+    /// Toutes les pièces.
+    pub fn parts(&self) -> impl Iterator<Item = PartId> + '_ {
+        self.pieces.keys().copied()
+    }
+
+    /// Matière d'une pièce.
+    pub fn material(&self, id: PartId) -> Option<&'static Material> {
+        self.pieces.get(&id).map(|piece| piece.material)
+    }
+
+    /// Vrai si la pièce est tenue au sol par un ancrage.
+    pub fn anchored(&self, id: PartId) -> bool {
+        self.pieces
+            .get(&id)
+            .and_then(|piece| self.assemblies.get(&piece.body?))
+            .is_some_and(|assembly| assembly.anchored)
+    }
+
+    /// Pièces qui bougent avec celle-ci, elle comprise.
+    pub fn group(&self, id: PartId) -> Vec<PartId> {
+        self.pieces
+            .get(&id)
+            .and_then(|piece| self.assemblies.get(&piece.body?))
+            .map_or_else(Vec::new, |assembly| assembly.parts.clone())
+    }
+
+    /// Nombre de liaisons.
+    pub fn joints(&self) -> usize {
+        self.joints
+            .iter()
+            .filter(|joint| joint.fixing != Fixing::Resting)
+            .count()
+    }
+
+    /// Plus grand taux de travail des liaisons d'une pièce, entre 0 et 1 et au
+    /// delà quand elle va céder. `None` sans liaison.
+    pub fn stress(&self, id: PartId) -> Option<f64> {
+        self.joints
+            .iter()
+            .filter(|joint| joint.part == id || joint.support == Support::Part(id))
+            .filter(|joint| joint.fixing != Fixing::Resting)
+            .map(|joint| joint.utilization)
+            .reduce(f64::max)
+    }
+
+    /// Taux de travail de la section la plus sollicitée **dans** la pièce.
+    pub fn section_stress(&self, id: PartId) -> Option<f64> {
+        self.pieces.get(&id)?.section.map(|(_, value)| value)
+    }
+
+    /// Appuis que toucherait une forme placée ainsi.
+    pub fn touching(
+        &self,
+        simulation: &Simulation,
+        shape: &dyn Shape,
+        position: DVec3,
+        orientation: DQuat,
+    ) -> Vec<Touch> {
+        let mut found = Vec::new();
+        let mut consider = |support, normal: DVec3, other: Option<(&Piece, State)>| {
+            // `normal` va de la forme vers l'appui.
+            let local = match &other {
+                Some((_, state)) => state.orientation * DVec3::X,
+                None => DVec3::X,
+            };
+            let u = local
+                .reject_from(normal)
+                .try_normalize()
+                .unwrap_or_else(|| normal.any_orthonormal_vector());
+            let v = normal.cross(u);
+            let mine = face(shape, position, orientation, normal);
+            if mine.is_empty() {
+                return;
+            }
+            let (mut low, mut high) = extent(&mine, u, v);
+            let height = mine.iter().map(|p| p.dot(normal)).sum::<f64>() / mine.len() as f64;
+            if let Some((piece, state)) = other {
+                let theirs = face(
+                    piece.shape.as_ref(),
+                    state.position,
+                    state.orientation,
+                    -normal,
+                );
+                let (other_low, other_high) = extent(&theirs, u, v);
+                for i in 0..2 {
+                    low[i] = low[i].max(other_low[i]);
+                    high[i] = high[i].min(other_high[i]);
+                }
+                // Une face contre une face doit se recouvrir ; arête contre
+                // arête ne donne pas de section à fixer.
+                if mine.len() == 2 && theirs.len() == 2 {
+                    return;
+                }
+                let faces = mine.len() >= 3 && theirs.len() >= 3;
+                let least = if faces { 5e-3 } else { -1e-6 };
+                if (0..2).any(|i| high[i] - low[i] < least) {
+                    return;
+                }
+            }
+            let half = [0, 1].map(|i| (0.5 * (high[i] - low[i])).max(5e-3));
+            let middle = [0, 1].map(|i| 0.5 * (high[i] + low[i]));
+            found.push(Touch {
+                support,
+                center: u * middle[0] + v * middle[1] + normal * height,
+                axes: [u, v, normal],
+                half,
+            });
+        };
+
+        let lowest = face(shape, position, orientation, -DVec3::Z)
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::INFINITY, f64::min);
+        if lowest <= TOUCHING {
+            consider(Support::Ground, -DVec3::Z, None);
+        }
+        for (&id, piece) in &self.pieces {
+            let Some(state) = self.state(simulation, id) else {
+                continue;
+            };
+            let Some((distance, from_other)) = shape_gap(
+                (shape, position, orientation),
+                (piece.shape.as_ref(), state.position, state.orientation),
+            ) else {
+                continue;
+            };
+            if distance <= TOUCHING {
+                consider(Support::Part(id), -from_other, Some((piece, state)));
+            }
+        }
+        found
+    }
+
+    /// Fixations possibles pour une pièce de cette matière contre ces appuis.
+    pub fn choices(&self, material: &Material, touches: &[Touch]) -> Vec<Fixing> {
+        Fixing::ALL
+            .into_iter()
+            .filter(|fixing| {
+                *fixing == Fixing::Resting
+                    || touches
+                        .iter()
+                        .any(|touch| fixing.joins(material, self.support_material(touch.support)))
+            })
+            .collect()
+    }
+
+    fn support_material(&self, support: Support) -> Option<&'static Material> {
+        match support {
+            Support::Ground => None,
+            Support::Part(id) => self.material(id),
+        }
+    }
+
+    /// Pose une pièce et la fixe à chacun des appuis qui acceptent la fixation.
+    pub fn add(
+        &mut self,
+        simulation: &mut Simulation,
+        placed: Placed,
+        touches: &[Touch],
+        fixing: Fixing,
+    ) -> Result<PartId, SimulationError> {
+        if !(placed.mass.is_finite() && placed.mass > 0.0) {
+            return Err(SimulationError::InvalidMass(placed.mass));
+        }
+        let id = PartId(self.next);
+        let back = placed.orientation.inverse();
+        // Au sol, un contact non ancré reste noté : c'est un appui qui pousse sans
+        // retenir, nécessaire quand l'ensemble est tenu ailleurs.
+        let joints: Vec<Joint> = touches
+            .iter()
+            .filter_map(|touch| {
+                let other = self.support_material(touch.support);
+                let holds = fixing != Fixing::Resting && fixing.joins(placed.material, other);
+                let fixing = match (touch.support, holds) {
+                    (_, true) => fixing,
+                    (Support::Ground, false) => Fixing::Resting,
+                    (Support::Part(_), false) => return None,
+                };
+                Some(Joint {
+                    part: id,
+                    support: touch.support,
+                    fixing,
+                    center: back * (touch.center - placed.position),
+                    axes: touch.axes.map(|axis| back * axis),
+                    half: touch.half,
+                    utilization: 0.0,
+                })
+            })
+            .collect();
+
+        // États des pièces qui vont être regroupées avec la nouvelle.
+        let mut states = BTreeMap::new();
+        let mut gather = BTreeSet::new();
+        for joint in &joints {
+            if let Support::Part(other) = joint.support {
+                gather.extend(self.group(other));
+            }
+        }
+        for &other in &gather {
+            if let Some(state) = self.state(simulation, other) {
+                states.insert(other, state);
+            }
+        }
+        states.insert(
+            id,
+            State {
+                position: placed.position,
+                orientation: placed.orientation.normalize(),
+                velocity: placed.velocity,
+                angular: DVec3::ZERO,
+            },
+        );
+        self.next += 1;
+        let bodies: BTreeSet<BodyId> = gather.iter().filter_map(|p| self.pieces[p].body).collect();
+        self.pieces.insert(
+            id,
+            Piece {
+                shape: placed.shape,
+                material: placed.material,
+                mass: placed.mass,
+                offset: DVec3::ZERO,
+                rotation: DQuat::IDENTITY,
+                // Donné par le regroupement qui suit.
+                body: None,
+                resting: BTreeMap::new(),
+                impacts: BTreeMap::new(),
+                cuts: cuts(&placed.vertices),
+                section: None,
+            },
+        );
+        self.joints.extend(joints);
+        for body in bodies {
+            simulation.remove_body(body);
+            self.assemblies.remove(&body);
+        }
+        self.rebuild(simulation, states)?;
+        Ok(id)
+    }
+
+    /// Retire une pièce : ce qu'elle tenait se sépare.
+    pub fn remove(
+        &mut self,
+        simulation: &mut Simulation,
+        id: PartId,
+    ) -> Result<bool, SimulationError> {
+        let Some(piece) = self.pieces.get(&id) else {
+            return Ok(false);
+        };
+        let body = piece.body;
+        let mut states = BTreeMap::new();
+        for other in self.group(id) {
+            if other != id
+                && let Some(state) = self.state(simulation, other)
+            {
+                states.insert(other, state);
+            }
+        }
+        self.joints
+            .retain(|joint| joint.part != id && joint.support != Support::Part(id));
+        self.pieces.remove(&id);
+        if let Some(body) = body {
+            simulation.remove_body(body);
+            self.assemblies.remove(&body);
+        }
+        self.rebuild(simulation, states)?;
+        Ok(true)
+    }
+
+    /// Crée un corps par ensemble de pièces reliées, avec leur mouvement.
+    fn rebuild(
+        &mut self,
+        simulation: &mut Simulation,
+        states: BTreeMap<PartId, State>,
+    ) -> Result<(), SimulationError> {
+        let mut left: BTreeSet<PartId> = states.keys().copied().collect();
+        while let Some(&first) = left.iter().next() {
+            // Pièces reliées à la première, de proche en proche.
+            let mut group = vec![first];
+            left.remove(&first);
+            let mut index = 0;
+            while index < group.len() {
+                let current = group[index];
+                for joint in &self.joints {
+                    let Support::Part(other) = joint.support else {
+                        continue;
+                    };
+                    let next = if joint.part == current {
+                        other
+                    } else if other == current {
+                        joint.part
+                    } else {
+                        continue;
+                    };
+                    if left.remove(&next) {
+                        group.push(next);
+                    }
+                }
+                index += 1;
+            }
+            group.sort_unstable();
+            self.create(simulation, &group, &states)?;
+        }
+        Ok(())
+    }
+
+    fn create(
+        &mut self,
+        simulation: &mut Simulation,
+        group: &[PartId],
+        states: &BTreeMap<PartId, State>,
+    ) -> Result<(), SimulationError> {
+        let masses: Vec<f64> = group.iter().map(|id| self.pieces[id].mass).collect();
+        let total: f64 = masses.iter().sum();
+        let mean = |value: fn(&State) -> DVec3| -> DVec3 {
+            group
+                .iter()
+                .zip(&masses)
+                .map(|(id, m)| value(&states[id]) * (m / total))
+                .sum()
+        };
+        let center = mean(|s| s.position);
+        let velocity = mean(|s| s.velocity);
+        let anchored = self.joints.iter().any(|joint| {
+            joint.fixing == Fixing::Anchor && group.binary_search(&joint.part).is_ok()
+        });
+
+        // Vitesse angulaire qui conserve le moment cinétique de l'ensemble.
+        let (mut momentum, mut tensor) = (DVec3::ZERO, DMat3::ZERO);
+        let mut parts = Vec::new();
+        for (id, &mass) in group.iter().zip(&masses) {
+            let state = states[id];
+            let piece = &self.pieces[id];
+            let own = inertia(piece, state.orientation);
+            let arm = state.position - center;
+            momentum += own * state.angular + arm.cross(state.velocity - velocity) * mass;
+            tensor += own + parallel(mass, arm);
+            parts.push(Part {
+                offset: arm,
+                shape: Arc::new(Oriented::new(piece.shape.clone(), state.orientation)?),
+            });
+        }
+        let compound = Compound::with_masses(parts, &masses)?;
+        let collider =
+            Collider::new(Arc::new(compound), self.restitution)?.with_friction(self.friction)?;
+        let body = if anchored {
+            simulation.add_static(Position(center), collider)?
+        } else {
+            let particle = Particle::new(Position(center), Velocity(velocity), Mass(total))?;
+            let body = simulation.add_body(particle, Vec::new())?;
+            simulation.set_collider(body, collider)?;
+            let angular = tensor.inverse() * momentum;
+            if angular.is_finite() && simulation.rotation(body).is_some() {
+                simulation.set_rotation(body, DQuat::IDENTITY, angular)?;
+            }
+            body
+        };
+        for id in group {
+            let state = states[id];
+            let piece = self.pieces.get_mut(id).expect("pièce présente");
+            piece.body = Some(body);
+            piece.offset = state.position - center;
+            piece.rotation = state.orientation;
+        }
+        self.assemblies.insert(
+            body,
+            Assembly {
+                parts: group.to_vec(),
+                anchored,
+                origin: center,
+            },
+        );
+        Ok(())
+    }
+
+    /// Avance la simulation d'un pas, calcule les efforts, rompt les liaisons
+    /// et fend les pièces dépassées.
+    pub fn step(&mut self, simulation: &mut Simulation) -> Result<Report, SimulationError> {
+        simulation.advance()?;
+        self.evaluate(simulation);
+
+        let broken: Vec<Broken> = self
+            .joints
+            .iter()
+            .filter(|joint| joint.utilization > 1.0)
+            .map(|joint| Broken {
+                part: joint.part,
+                support: joint.support,
+                fixing: joint.fixing,
+                utilization: joint.utilization,
+            })
+            .collect();
+        let cracked: Vec<(PartId, usize, f64)> = self
+            .pieces
+            .iter()
+            .filter_map(|(&id, piece)| {
+                let (cut, value) = piece.section?;
+                (value > 1.0 && self.pieces.len() < MOST_PARTS).then_some((id, cut, value))
+            })
+            .collect();
+        let mut report = Report {
+            broken,
+            fractures: Vec::new(),
+        };
+        if report.broken.is_empty() && cracked.is_empty() {
+            return Ok(report);
+        }
+
+        // États des ensembles touchés, avant de défaire leurs corps.
+        let mut states = BTreeMap::new();
+        let mut bodies = BTreeSet::new();
+        let touched = report
+            .broken
+            .iter()
+            .map(|b| b.part)
+            .chain(cracked.iter().map(|c| c.0));
+        for part in touched {
+            if let Some(body) = self.pieces[&part].body
+                && bodies.insert(body)
+            {
+                for id in self.group(part) {
+                    if let Some(state) = self.state(simulation, id) {
+                        states.insert(id, state);
+                    }
+                }
+            }
+        }
+        self.joints.retain(|joint| joint.utilization <= 1.0);
+        for body in bodies {
+            simulation.remove_body(body);
+            self.assemblies.remove(&body);
+        }
+        for (id, cut, value) in cracked {
+            if let Some(fracture) = self.split(id, cut, value, &mut states)? {
+                report.fractures.push(fracture);
+            }
+        }
+        self.rebuild(simulation, states)?;
+        Ok(report)
+    }
+
+    /// Remplace une pièce par ses deux morceaux ; les liaisons suivent le morceau
+    /// qui contient leur centre.
+    fn split(
+        &mut self,
+        id: PartId,
+        cut: usize,
+        value: f64,
+        states: &mut BTreeMap<PartId, State>,
+    ) -> Result<Option<Fracture>, SimulationError> {
+        let (Some(state), Some(piece)) = (states.remove(&id), self.pieces.remove(&id)) else {
+            return Ok(None);
+        };
+        let cut = &piece.cuts[cut];
+        let ids = [PartId(self.next), PartId(self.next + 1)];
+        self.next += 2;
+        let mut fragments = Vec::new();
+        for (side, &new) in cut.sides.iter().zip(&ids) {
+            let shape = Arc::new(ConvexHull::new(side.vertices.clone())?);
+            let volume = shape.volume().unwrap_or(0.0);
+            let arm = state.orientation * side.center;
+            states.insert(
+                new,
+                State {
+                    position: state.position + arm,
+                    velocity: state.velocity + state.angular.cross(arm),
+                    ..state
+                },
+            );
+            fragments.push(Fragment {
+                id: new,
+                vertices: side.vertices.clone(),
+                volume,
+            });
+            self.pieces.insert(
+                new,
+                Piece {
+                    shape,
+                    material: piece.material,
+                    mass: piece.mass * side.share,
+                    offset: DVec3::ZERO,
+                    rotation: DQuat::IDENTITY,
+                    body: None,
+                    resting: BTreeMap::new(),
+                    impacts: BTreeMap::new(),
+                    cuts: cuts(&side.vertices),
+                    section: None,
+                },
+            );
+        }
+
+        for joint in &mut self.joints {
+            if joint.part == id {
+                let index = usize::from(joint.center[cut.axis] > cut.at);
+                joint.part = ids[index];
+                joint.center -= cut.sides[index].center;
+            } else if joint.support == Support::Part(id) {
+                // La section est exprimée dans le repère de l'autre pièce.
+                let Some(other) = states.get(&joint.part) else {
+                    continue;
+                };
+                let world = other.position + other.orientation * joint.center;
+                let local = state.orientation.inverse() * (world - state.position);
+                joint.support = Support::Part(ids[usize::from(local[cut.axis] > cut.at)]);
+            }
+        }
+        let [Some(first), Some(second)] = [0, 1].map(|i| fragments.get(i).cloned()) else {
+            return Ok(None);
+        };
+        Ok(Some(Fracture {
+            part: id,
+            fragments: [first, second],
+            material: piece.material,
+            utilization: value,
+        }))
+    }
+
+    /// Contacts du pas, rangés par pièce et par face, dans le repère de la pièce.
+    fn gather_contacts(&mut self, simulation: &Simulation) {
+        let h = simulation.time().0 / simulation.step().max(1) as f64;
+        let mut resting: BTreeMap<(PartId, Face), Patch> = BTreeMap::new();
+        let mut impacts: BTreeMap<(PartId, Face), Patch> = BTreeMap::new();
+        for contact in simulation.contact_impulses() {
+            let Some(&id) = self
+                .assemblies
+                .get(&contact.body)
+                .and_then(|a| a.parts.get(contact.part))
+            else {
+                continue;
+            };
+            let Some(state) = self.state(simulation, id) else {
+                continue;
+            };
+            let back = state.orientation.inverse();
+            let point = back * (contact.point - state.position);
+            let (table, time) = if contact.impact {
+                (&mut impacts, IMPACT_TIME.max(h))
+            } else {
+                (&mut resting, h)
+            };
+            // Face poussée : celle que désigne la direction de la force. Un coin
+            // touche trois faces, sa seule position ne suffit pas.
+            let push = back * contact.impulse;
+            let axis = (0..3)
+                .max_by(|&a, &b| push[a].abs().total_cmp(&push[b].abs()))
+                .unwrap_or(2);
+            let side = (2 * axis + usize::from(push[axis] < 0.0)) as u8;
+            let face: Face = (side, contact.other.0.index(), contact.other.1);
+            let patch = table.entry((id, face)).or_insert(Patch::EMPTY);
+            patch.foundation = !self.assemblies.contains_key(&contact.other.0);
+            patch.add(point, back * contact.impulse / time);
+        }
+        for (&id, piece) in &mut self.pieces {
+            for patch in piece.resting.values_mut() {
+                patch.force *= 1.0 - SMOOTHING;
+                patch.moment *= 1.0 - SMOOTHING;
+            }
+            let all = (id, (0, 0, 0))..=(id, (u8::MAX, usize::MAX, usize::MAX));
+            for (&(_, face), new) in resting.range(all.clone()) {
+                let patch = piece.resting.entry(face).or_insert(Patch::EMPTY);
+                patch.force += new.force * SMOOTHING;
+                patch.moment += new.moment * SMOOTHING;
+                (patch.low, patch.high) = (new.low, new.high);
+                patch.foundation = new.foundation;
+            }
+            // Un appui disparu s'efface.
+            piece.resting.retain(|_, patch| patch.force.length() > 1e-6);
+            piece.impacts = impacts
+                .range(all)
+                .map(|(&(_, face), &patch)| (face, patch))
+                .collect();
+        }
+    }
+
+    /// Efforts des liaisons et des sections dans l'état courant.
+    fn evaluate(&mut self, simulation: &Simulation) {
+        self.gather_contacts(simulation);
+        let mut results = BTreeMap::new();
+        let mut sections: BTreeMap<PartId, (usize, f64)> = BTreeMap::new();
+        for assembly in self.assemblies.values() {
+            // Les appuis au sol d'un corps libre sont déjà des contacts du moteur.
+            let mut joints: Vec<usize> = (0..self.joints.len())
+                .filter(|&j| {
+                    let joint = &self.joints[j];
+                    assembly.parts.binary_search(&joint.part).is_ok()
+                        && (assembly.anchored || joint.fixing != Fixing::Resting)
+                })
+                .collect();
+            // Sans contact ni liaison (chute libre), rien n'est sollicité.
+            let idle = joints.is_empty()
+                && assembly.parts.iter().all(|id| {
+                    let piece = &self.pieces[id];
+                    piece.resting.is_empty() && piece.impacts.is_empty()
+                });
+            if idle {
+                continue;
+            }
+            let states: Vec<State> = assembly
+                .parts
+                .iter()
+                .filter_map(|&id| self.state(simulation, id))
+                .collect();
+            if states.len() != assembly.parts.len() {
+                continue;
+            }
+            // Poids et contacts.
+            let mut loads: Vec<Load> = assembly
+                .parts
+                .iter()
+                .zip(&states)
+                .map(|(id, state)| {
+                    let piece = &self.pieces[id];
+                    let (mut force, mut moment) = (DVec3::ZERO, DVec3::ZERO);
+                    for patch in piece.resting.values().chain(piece.impacts.values()) {
+                        force += patch.force;
+                        moment += patch.moment;
+                    }
+                    Load {
+                        center: state.position,
+                        force: self.gravity * piece.mass + state.orientation * force,
+                        moment: state.orientation * moment,
+                    }
+                })
+                .collect();
+            // Mouvement d'ensemble : accélération du centre et angulaire.
+            let motion = if assembly.anchored {
+                None
+            } else {
+                self.add_inertia(assembly, &states, &mut loads)
+            };
+            let link = |j: usize| -> Option<Link> {
+                let joint = &self.joints[j];
+                let a = assembly.parts.binary_search(&joint.part).ok()?;
+                let b = match joint.support {
+                    Support::Ground => None,
+                    Support::Part(other) => Some(assembly.parts.binary_search(&other).ok()?),
+                };
+                let turn = states[a].orientation;
+                Some(Link {
+                    a,
+                    b,
+                    center: states[a].position + turn * joint.center,
+                    axes: joint.axes.map(|axis| turn * axis),
+                    half: joint.half,
+                })
+            };
+            // Un appui simple ne tire pas : on retire ceux qui devraient le faire
+            // et on recalcule.
+            let efforts: Vec<Effort> = loop {
+                let links: Vec<Link> = joints.iter().filter_map(|&j| link(j)).collect();
+                let efforts = solve(&loads, &links);
+                let before = joints.len();
+                let lifting: Vec<usize> = joints
+                    .iter()
+                    .zip(&efforts)
+                    .filter(|&(&j, effort)| {
+                        self.joints[j].fixing == Fixing::Resting && effort.normal > 0.0
+                    })
+                    .map(|(&j, _)| j)
+                    .collect();
+                joints.retain(|j| !lifting.contains(j));
+                if joints.len() == before {
+                    break efforts;
+                }
+            };
+            for (&j, effort) in joints.iter().zip(&efforts) {
+                let joint = &self.joints[j];
+                if joint.fixing == Fixing::Resting {
+                    continue;
+                }
+                let strength = joint.fixing.strength(
+                    self.pieces[&joint.part].material,
+                    self.support_material(joint.support),
+                );
+                results.insert(j, utilization(effort, joint.half, &strength));
+            }
+
+            // Sections intérieures de chaque pièce.
+            for (index, (&id, state)) in assembly.parts.iter().zip(&states).enumerate() {
+                let piece = &self.pieces[&id];
+                if piece.cuts.is_empty() {
+                    continue;
+                }
+                let back = state.orientation.inverse();
+                let mut actions: Vec<Spread> = piece
+                    .resting
+                    .values()
+                    .chain(piece.impacts.values())
+                    .map(Patch::spread)
+                    .collect();
+                for (&j, effort) in joints.iter().zip(&efforts) {
+                    let Some(found) = link(j) else {
+                        continue;
+                    };
+                    let sign = if found.a == index {
+                        1.0
+                    } else if found.b == Some(index) {
+                        -1.0
+                    } else {
+                        continue;
+                    };
+                    let point = back * (found.center - state.position);
+                    // Étendue de la section fixée, selon les axes de la pièce.
+                    let reach = (back * found.axes[0]).abs() * self.joints[j].half[0]
+                        + (back * found.axes[1]).abs() * self.joints[j].half[1];
+                    actions.push(Spread {
+                        force: back * effort.force * sign,
+                        couple: back * effort.moment * sign,
+                        point,
+                        low: point - reach,
+                        high: point + reach,
+                        foundation: false,
+                    });
+                }
+                let (linear, angular, spin) = motion.map_or(
+                    (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO),
+                    |(center, linear, angular, spin)| {
+                        let arm = state.position - center;
+                        let here = linear + angular.cross(arm) + spin.cross(spin.cross(arm));
+                        (here, angular, spin)
+                    },
+                );
+                let local = Motion {
+                    field: back * (self.gravity - linear),
+                    angular: back * angular,
+                    spin: back * spin,
+                };
+                if let Some(worst) = weakest(
+                    &piece.cuts,
+                    piece.mass,
+                    &local,
+                    &actions,
+                    &piece.material.strength,
+                ) {
+                    sections.insert(id, worst);
+                }
+            }
+        }
+        for (j, value) in results {
+            self.joints[j].utilization = value;
+        }
+        for (id, piece) in &mut self.pieces {
+            piece.section = sections.get(id).copied();
+        }
+    }
+
+    /// Corps libre : retire à chaque pièce sa masse fois son accélération, celle
+    /// que les charges donnent à l'ensemble (principe de d'Alembert).
+    ///
+    /// Retourne le centre, son accélération, l'accélération angulaire et la
+    /// vitesse angulaire.
+    fn add_inertia(
+        &self,
+        assembly: &Assembly,
+        states: &[State],
+        loads: &mut [Load],
+    ) -> Option<(DVec3, DVec3, DVec3, DVec3)> {
+        let masses: Vec<f64> = assembly
+            .parts
+            .iter()
+            .map(|id| self.pieces[id].mass)
+            .collect();
+        let total: f64 = masses.iter().sum();
+        let center: DVec3 = states
+            .iter()
+            .zip(&masses)
+            .map(|(s, m)| s.position * (m / total))
+            .sum();
+        let mut tensor = DMat3::ZERO;
+        let (mut force, mut moment) = (DVec3::ZERO, DVec3::ZERO);
+        for ((id, state), load) in assembly.parts.iter().zip(states).zip(loads.iter()) {
+            let piece = &self.pieces[id];
+            let arm = state.position - center;
+            tensor += inertia(piece, state.orientation) + parallel(piece.mass, arm);
+            force += load.force;
+            moment += load.moment + arm.cross(load.force);
+        }
+        let spin = states.first().map_or(DVec3::ZERO, |s| s.angular);
+        let linear = force / total;
+        let angular = tensor.inverse() * (moment - spin.cross(tensor * spin));
+        if !angular.is_finite() {
+            return None;
+        }
+        for ((id, state), load) in assembly.parts.iter().zip(states).zip(loads.iter_mut()) {
+            let piece = &self.pieces[id];
+            let arm = state.position - center;
+            let acceleration = linear + angular.cross(arm) + spin.cross(spin.cross(arm));
+            let own = inertia(piece, state.orientation);
+            load.force -= acceleration * piece.mass;
+            load.moment -= own * angular + spin.cross(own * spin);
+        }
+        Some((center, linear, angular, spin))
+    }
+}

@@ -30,5 +30,11 @@
 - Enseignement : résoudre un par un des contacts denses créait de l'énergie ; seul un test qui la mesure l'a montré.
 - Rotation et frottement ajoutés en local ([ADR 0017](../design/adr/0017-rotation-and-friction.md)).
 - Enseignement : la précision d'un rebond dépend surtout de l'intégrateur en vol libre.
+- Première intégration continue réussie depuis `[WIP] core`, sur `0f5ad93` (Linux et Windows).
+- Premier bac à sable 3D ([ADR 0018](../design/adr/0018-engine-then-game.md)), puis construction à la souris avec volume de matière.
+- Verlet devient le défaut ; les contacts ne peuvent plus créer d'énergie.
+- Fixations et rupture des liaisons, 92 matériaux ([ADR 0019](../design/adr/0019-structures.md)), puis rupture dans les pièces.
+- Enseignement : une correction « physique » trop large (bilan d'énergie sur tous les contacts) a figé des corps en l'air ; c'est un essai de l'auteur qui l'a révélé, pas les tests.
+- Enseignement : comparer au vol **exact**, pas à celui de l'intégrateur, sinon son erreur est imputée au contact et immobilise les corps.
 
 Ajouter ici les jalons et enseignements qui restent utiles à la compréhension du projet. Git conserve le détail des changements.

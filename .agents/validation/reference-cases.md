@@ -150,7 +150,8 @@ Voir la [fiche](../knowledge/physics/mechanics/contacts.md).
 - **Formes** — six formes se posent sur un sol à `1e-4 m` ; les 36 paires se heurtent à 100 m/s sans se traverser, quantité de mouvement à `1e-9`, énergie à `1e-4`.
 - **Géométrie** — écarts exacts à `1e-8 m` (pavés, sphère-pavé) ; pour toute paire convexe, séparation le long de la normale à `2e-3 m`.
 - **Tas denses** — 40 corps : aucune création d'énergie, aucune fuite (`1e-4 m`).
-- **Colonne élastique lâchée** — `h = 1 ms`, Verlet, 5000 pas : énergie entre `-2 %` et `+2 %`.
+- **Colonne élastique lâchée** — Verlet, 5 s, `h = 10, 5, 1 ms` : gain au plus `1 %` (observé : `0.36 %` au pic à `1 ms`) ; énergie finale au moins `90 %` (`10` et `5 ms`) et `96 %` (`1 ms`).
+- **Bilan d'énergie** — un excès est retiré en conservant la quantité de mouvement ; un contact passif n'est pas modifié.
 
 ## Rotation
 
@@ -175,3 +176,30 @@ Voir la [fiche](../knowledge/physics/mechanics/rotation.md).
 Vérifier aux points d'entrée concernés qu'une masse nulle ou négative, un pas nul ou négatif et toute composante physique non finie sont refusés. Vérifier qu'un pas dont le résultat est non fini ne publie aucun nouvel état et conserve l'indice précédent.
 
 Sources des valeurs théoriques dans les fiches [chute libre](../knowledge/physics/mechanics/free-fall.md) et [intégration temporelle](../knowledge/physics/numerical-methods/time-integration.md).
+
+## Structures
+
+Voir la [fiche](../knowledge/physics/mechanics/structures.md). Dans `crates/physics-structures`.
+
+- **Statique** — colonne, poutre encastrée (`Σ m g x`), plateau sur deux appuis égaux, groupe libre en traction : `1e-6 N`.
+- **Taux de travail** — traction et flexion calculées à la main (`1e-12`).
+- **Porte-à-faux soudé** — plateau d'acier débordant d'un socle ancré : tient, taux égal à la statique à `5 %`.
+- **Colle** — tient à faible débord ; cède à grand débord, et la pièce tombe.
+- **Ancrage** — s'arrache sous un grand bras de levier.
+- **Chute libre** — taux nul.
+- **Mur au mortier** — cinq briques, 600 pas : aucune rupture, déplacement au plus `1e-3 m`.
+- **Choc** — boulet à 25 m/s sur un mur ancré collé : rupture.
+- **Appui au sol** — rangée de huit briques, une seule ancrée : tient.
+- **Retrait** — la partie tenue se sépare et tombe.
+- **Fixations** — liste selon les matériaux et le sol.
+
+### Casse des pièces
+
+- **Coupes** — les morceaux d'une poutre partagent son volume et gardent huit sommets.
+- **Console sous son poids** — `V = m g x / L`, `M = V x / 2` à `1e-9`.
+- **Poutre sur deux appuis** — contrainte à mi-portée à `15 %` de la statique.
+- **Poutre chargée** — le granite se fend au milieu, l'acier tient.
+- **Dalle à plat** — un poids ne la casse pas.
+- **Chute** — rien en chute libre ; la dalle se brise sur une cale.
+- **Aucune fausse casse** — les quatre scènes et une colonne de huit blocs, plusieurs secondes.
+- **Régression** — un objet simplement posé en déséquilibre ou contre une face tombe jusqu'en bas.

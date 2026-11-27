@@ -441,6 +441,21 @@ fn advance(a: Piece<'_>, b: Piece<'_>, motion: DVec3) -> Option<(f64, f64)> {
     Some((fraction, rate))
 }
 
+/// Écart signé entre deux formes simples placées dans le monde (négatif en cas
+/// de recouvrement) et normale unitaire de la seconde vers la première.
+/// `None` pour deux plans ou un assemblage.
+pub fn shape_gap(
+    a: (&dyn Shape, DVec3, DQuat),
+    b: (&dyn Shape, DVec3, DQuat),
+) -> Option<(f64, DVec3)> {
+    let piece = |(shape, center, rotation)| Piece {
+        shape,
+        center,
+        rotation,
+    };
+    gap(piece(a), piece(b)).map(|gap| (gap.distance, gap.normal))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

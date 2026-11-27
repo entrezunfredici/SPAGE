@@ -18,3 +18,7 @@ Un type `Integrator` propose les trois méthodes et reçoit l'accélération com
 ## Conséquences
 
 Les résultats par défaut sont inchangés. Verlet coûte deux évaluations par pas ; réutiliser la seconde au pas suivant est possible pour les forces ne dépendant que de la position, si des mesures le justifient. Le choix automatique d'une méthode par mode (SimulMax, Optimix) reste à définir.
+
+## Révision du 27 novembre 2026
+
+**Verlet vitesse devient le défaut**, à la demande de l'auteur. Raison : avec Euler semi-implicite, un rebond s'écartait de `14.7 mm` de la solution exacte à `h = 1 ms`, contre `0.012 mm` avec Verlet. Coût : deux évaluations des forces par pas. Les trois méthodes restent disponibles, et les cas de référence propres à Euler semi-implicite le demandent explicitement.

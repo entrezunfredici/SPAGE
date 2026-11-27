@@ -14,7 +14,8 @@ Les corps gardaient leur orientation et ne frottaient pas. La demande : ajouter 
 3. Contacts par points, impulsions successives avec **frottement de Coulomb** et **rebond de Poisson** ([contacts](../../knowledge/physics/mechanics/contacts.md), [rotation](../../knowledge/physics/mechanics/rotation.md)).
 4. La détection continue reste en translation, comme l'architecture précédente.
 5. Les lois peuvent fournir un couple (`ForceModel::torque`).
-6. Rebonds précis : employer **Verlet**. L'erreur venait de l'intégrateur en vol libre, pas du choc. Le défaut de la bibliothèque reste Euler semi-implicite ([ADR 0012](0012-integrators.md)).
+6. Rebonds précis : **Verlet** est le défaut ([ADR 0012](0012-integrators.md), révisé). L'erreur venait de l'intégrateur en vol libre, pas du choc.
+7. Un **bilan d'énergie** par groupe interdit aux contacts d'en créer.
 
 ## Options écartées
 

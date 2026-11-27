@@ -1,0 +1,375 @@
+//! Casse d'une pièce : méthode des coupes de la résistance des matériaux.
+//! Voir `.agents/knowledge/physics/mechanics/structures.md`.
+//!
+//! Des plans de coupe perpendiculaires aux axes de la pièce sont préparés à sa
+//! création. À chaque pas, ce qui agit d'un côté d'un plan (poids et inertie,
+//! appuis, fixations) donne les efforts dans la section.
+
+use engine_core::{ConvexHull, DMat3, DVec2, DVec3, Shape, convex_triangles};
+
+use crate::{Effort, Strength, utilization};
+
+/// Plus mince morceau qu'une coupe peut produire, en m.
+const THINNEST: f64 = 0.05;
+/// Plans essayés par axe : au huitième, au quart… de la longueur.
+const PLANES: u32 = 8;
+
+/// Un morceau obtenu par une coupe, exprimé dans le repère de la pièce.
+#[derive(Debug, Clone)]
+pub(crate) struct Half {
+    /// Sommets relatifs au centre du morceau.
+    pub(crate) vertices: Vec<DVec3>,
+    pub(crate) center: DVec3,
+    /// Part du volume de la pièce.
+    pub(crate) share: f64,
+    /// Inertie par unité de masse autour du centre.
+    pub(crate) inertia: DMat3,
+}
+
+/// Plan de coupe préparé.
+#[derive(Debug, Clone)]
+pub(crate) struct Cut {
+    /// Axe local perpendiculaire au plan.
+    pub(crate) axis: usize,
+    pub(crate) at: f64,
+    /// Centre de la section.
+    pub(crate) middle: DVec3,
+    /// Demi-largeurs d'un rectangle de même aire que la section, selon les deux
+    /// autres axes.
+    pub(crate) half: [f64; 2],
+    /// Côté des coordonnées inférieures, puis supérieures.
+    pub(crate) sides: [Half; 2],
+}
+
+/// Action répartie sur une partie de la pièce, dans son repère.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Spread {
+    pub(crate) force: DVec3,
+    /// Couple libre, en plus de la force appliquée en `point`.
+    pub(crate) couple: DVec3,
+    pub(crate) point: DVec3,
+    /// Étendue sur laquelle l'action est répartie.
+    pub(crate) low: DVec3,
+    pub(crate) high: DVec3,
+    /// Appui continu sur le sol rigide.
+    pub(crate) foundation: bool,
+}
+
+/// Mouvement de la pièce, dans son repère, pour les forces réparties.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Motion {
+    /// `g - a` au centre de la pièce.
+    pub(crate) field: DVec3,
+    pub(crate) angular: DVec3,
+    pub(crate) spin: DVec3,
+}
+
+/// Aire de l'enveloppe convexe de points d'un plan.
+fn area(points: &[DVec2]) -> f64 {
+    // Chaîne monotone.
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    sorted.dedup_by(|a, b| a.distance_squared(*b) < 1e-18);
+    if sorted.len() < 3 {
+        return 0.0;
+    }
+    let mut hull: Vec<DVec2> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        for step in 0..sorted.len() {
+            let next = sorted[if pass == 0 {
+                step
+            } else {
+                sorted.len() - 1 - step
+            }];
+            while hull.len() >= start + 2 {
+                let (a, b) = (hull[hull.len() - 2], hull[hull.len() - 1]);
+                if (b - a).perp_dot(next - a) > 0.0 {
+                    break;
+                }
+                hull.pop();
+            }
+            hull.push(next);
+        }
+        hull.pop();
+    }
+    (1..hull.len().saturating_sub(1))
+        .map(|i| 0.5 * (hull[i] - hull[0]).perp_dot(hull[i + 1] - hull[0]))
+        .sum::<f64>()
+        .abs()
+}
+
+/// Seuls les vrais sommets : sans les points sur une face ou une arête, qui
+/// s'accumuleraient de casse en casse. Un vrai sommet touche au moins trois
+/// faces de directions indépendantes.
+fn corners(points: &[DVec3]) -> Vec<DVec3> {
+    let size = points.iter().map(|p| p.length()).fold(1e-3, f64::max);
+    let faces: Vec<(DVec3, f64)> = convex_triangles(points)
+        .into_iter()
+        .filter_map(|[a, b, c]| {
+            // Un triangle presque aplati aurait une normale sans signification.
+            let cross = (b - a).cross(c - a);
+            let normal = (cross.length() > 1e-9 * size * size).then(|| cross.normalize())?;
+            Some((normal, normal.dot(a)))
+        })
+        .collect();
+    let mut found: Vec<DVec3> = Vec::new();
+    for &point in points {
+        let mut normals: Vec<DVec3> = Vec::new();
+        for &(normal, height) in &faces {
+            if (normal.dot(point) - height).abs() <= 1e-9 * size
+                && !normals.iter().any(|n| n.dot(normal) > 1.0 - 1e-9)
+            {
+                normals.push(normal);
+            }
+        }
+        let corner = normals.len() >= 3;
+        if corner && !found.iter().any(|q| q.distance_squared(point) < 1e-18) {
+            found.push(point);
+        }
+    }
+    found
+}
+
+fn half(points: Vec<DVec3>) -> Option<(ConvexHull, Vec<DVec3>)> {
+    let vertices = corners(&points);
+    let hull = ConvexHull::new(vertices.clone()).ok()?;
+    hull.mass_properties()?;
+    let shift = hull.center_offset();
+    Some((hull, vertices.into_iter().map(|v| v - shift).collect()))
+}
+
+/// Plans de coupe d'un polyèdre convexe donné par ses sommets, relatifs à son
+/// centre de masse.
+pub(crate) fn cuts(vertices: &[DVec3]) -> Vec<Cut> {
+    if vertices.len() < 4 {
+        return Vec::new();
+    }
+    let Some(volume) = ConvexHull::new(vertices.to_vec())
+        .ok()
+        .and_then(|hull| hull.volume())
+    else {
+        return Vec::new();
+    };
+    // Arêtes du maillage de la surface : la section passe par elles.
+    let mut edges: Vec<(DVec3, DVec3)> = Vec::new();
+    for [a, b, c] in convex_triangles(vertices) {
+        for edge in [(a, b), (b, c), (c, a)] {
+            if !edges
+                .iter()
+                .any(|&(x, y)| (x == edge.0 && y == edge.1) || (x == edge.1 && y == edge.0))
+            {
+                edges.push(edge);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for axis in 0..3 {
+        let low = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::INFINITY, f64::min);
+        let high = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::NEG_INFINITY, f64::max);
+        for step in 1..PLANES {
+            let at = low + (high - low) * f64::from(step) / f64::from(PLANES);
+            if at - low < THINNEST - 1e-9 || high - at < THINNEST - 1e-9 {
+                continue;
+            }
+            let section: Vec<DVec3> = edges
+                .iter()
+                .filter(|(a, b)| (a[axis] - at) * (b[axis] - at) <= 0.0 && a[axis] != b[axis])
+                .map(|&(a, b)| a + (b - a) * ((at - a[axis]) / (b[axis] - a[axis])))
+                .collect();
+            if section.len() < 3 {
+                continue;
+            }
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let range = |k: usize| {
+                section
+                    .iter()
+                    .map(|p| p[k])
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
+                        (a.min(x), b.max(x))
+                    })
+            };
+            let ((u0, u1), (v0, v1)) = (range(u), range(v));
+            let flat: Vec<DVec2> = section.iter().map(|p| DVec2::new(p[u], p[v])).collect();
+            let (width, height) = (u1 - u0, v1 - v0);
+            if width <= 0.0 || height <= 0.0 {
+                continue;
+            }
+            let fill = (area(&flat) / (width * height)).clamp(0.0, 1.0).sqrt();
+            let mut middle = DVec3::ZERO;
+            middle[axis] = at;
+            middle[u] = 0.5 * (u0 + u1);
+            middle[v] = 0.5 * (v0 + v1);
+
+            let side = |keep: &dyn Fn(f64) -> bool| -> Option<Half> {
+                let mut points: Vec<DVec3> =
+                    vertices.iter().copied().filter(|p| keep(p[axis])).collect();
+                for &p in &section {
+                    if !points.iter().any(|q| q.distance_squared(p) < 1e-18) {
+                        points.push(p);
+                    }
+                }
+                let (hull, local) = half(points)?;
+                let solid = hull.mass_properties()?;
+                Some(Half {
+                    vertices: local,
+                    center: hull.center_offset(),
+                    share: solid.volume / volume,
+                    inertia: solid.inertia,
+                })
+            };
+            let (Some(below), Some(above)) = (side(&|x| x < at), side(&|x| x > at)) else {
+                continue;
+            };
+            found.push(Cut {
+                axis,
+                at,
+                middle,
+                half: [0.5 * width * fill, 0.5 * height * fill],
+                sides: [below, above],
+            });
+        }
+    }
+    found
+}
+
+/// Efforts dans la section d'une coupe : résultante de ce qui agit du côté des
+/// coordonnées supérieures.
+pub(crate) fn section(cut: &Cut, mass: f64, motion: &Motion, actions: &[Spread]) -> Effort {
+    let axis = cut.axis;
+    // Une section posée à plat de part et d'autre sur un sol rigide ne peut ni
+    // fléchir ni être cisaillée : le sol réagit là où la charge pousse.
+    let carried = actions
+        .iter()
+        .any(|a| a.foundation && a.low[axis] < cut.at - 1e-3 && a.high[axis] > cut.at + 1e-3);
+    let (mut force, mut moment) = (DVec3::ZERO, DVec3::ZERO);
+    for action in actions {
+        let (low, high) = (action.low[axis], action.high[axis]);
+        let (share, point) = if high - low > 1e-6 {
+            let share = ((high - cut.at) / (high - low)).clamp(0.0, 1.0);
+            let mut point = action.point;
+            if share < 1.0 {
+                point[axis] = 0.5 * (cut.at.max(low) + high);
+            }
+            (share, point)
+        } else {
+            (
+                f64::from(u8::from(action.point[axis] > cut.at)),
+                action.point,
+            )
+        };
+        if share == 0.0 {
+            continue;
+        }
+        force += action.force * share;
+        moment += (point - cut.middle).cross(action.force * share) + action.couple * share;
+    }
+
+    // Poids et inertie du morceau : le champ `g - a` varie linéairement.
+    let part = &cut.sides[1];
+    let own_mass = mass * part.share;
+    let at = part.center;
+    let field = motion.field - motion.angular.cross(at) - motion.spin.cross(motion.spin.cross(at));
+    let body = field * own_mass;
+    let tensor = part.inertia * own_mass;
+    force += body;
+    moment += (at - cut.middle).cross(body)
+        - (tensor * motion.angular + motion.spin.cross(tensor * motion.spin));
+
+    let mut normal = DVec3::ZERO;
+    normal[axis] = 1.0;
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let tension = force.dot(normal);
+    let hold = if carried { 0.0 } else { 1.0 };
+    Effort {
+        normal: tension,
+        shear: hold * (force - normal * tension).length(),
+        bending: [hold * moment[u], hold * moment[v]],
+        torsion: hold * moment[axis],
+        force,
+        moment,
+    }
+}
+
+/// Coupe la plus sollicitée et son taux de travail.
+pub(crate) fn weakest(
+    cuts: &[Cut],
+    mass: f64,
+    motion: &Motion,
+    actions: &[Spread],
+    strength: &Strength,
+) -> Option<(usize, f64)> {
+    cuts.iter()
+        .enumerate()
+        .map(|(index, cut)| {
+            let effort = section(cut, mass, motion, actions);
+            (index, utilization(&effort, cut.half, strength))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G: f64 = 9.81;
+
+    fn block(half: DVec3) -> Vec<DVec3> {
+        (0..8)
+            .map(|i| {
+                let sign = |bit: u8| if i & bit == 0 { -1.0 } else { 1.0 };
+                half * DVec3::new(sign(1), sign(2), sign(4))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cuts_of_a_beam_split_its_volume() {
+        // Poutre de 1,6 × 0,2 × 0,1 m.
+        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)));
+        let along: Vec<&Cut> = cuts.iter().filter(|c| c.axis == 0).collect();
+        assert_eq!(along.len(), 7);
+        for cut in along {
+            let [below, above] = &cut.sides;
+            assert!((below.share + above.share - 1.0).abs() <= 1e-9);
+            assert!((above.share - (0.8 - cut.at) / 1.6).abs() <= 1e-9);
+            assert!((cut.half[0] - 0.1).abs() <= 1e-9 && (cut.half[1] - 0.05).abs() <= 1e-9);
+        }
+        // Les morceaux d'un pavé restent des pavés à huit sommets.
+        for c in &cuts {
+            for s in &c.sides {
+                assert_eq!(s.vertices.len(), 8, "{} {} {:?}", c.axis, c.at, s.vertices);
+            }
+        }
+        // 10 cm d'épaisseur : une seule coupe laisse au moins 5 cm de chaque côté.
+        assert_eq!(cuts.iter().filter(|c| c.axis == 2).count(), 1);
+    }
+
+    #[test]
+    fn a_cantilever_under_its_own_weight_matches_statics() {
+        // Encastrée en x = -0,8 : à la section x, M = ρ A g (0,8 - x)² / 2.
+        let (mass, length) = (80.0, 1.6);
+        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)));
+        let motion = Motion {
+            field: DVec3::new(0.0, 0.0, -G),
+            angular: DVec3::ZERO,
+            spin: DVec3::ZERO,
+        };
+        for cut in cuts.iter().filter(|c| c.axis == 0) {
+            let effort = section(cut, mass, &motion, &[]);
+            let beyond = 0.8 - cut.at;
+            let weight = mass * G * beyond / length;
+            assert!((effort.shear - weight).abs() <= 1e-9);
+            let bending = effort.bending[0].hypot(effort.bending[1]);
+            assert!((bending - weight * beyond / 2.0).abs() <= 1e-9, "{bending}");
+            assert!(effort.normal.abs() <= 1e-9);
+        }
+    }
+}

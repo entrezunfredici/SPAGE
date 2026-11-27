@@ -36,7 +36,6 @@ Scénarios :
   drop-race       trois corps lâchés de 30 m : sans traînée, traînée
                   quadratique, balle de ping-pong (colonne `body` en plus)
   bounce          balle de 20 cm lâchée à 1 m sur un sol, restitution 0.8
-                  (intégrateur verlet par défaut)
   stack           trois cubes de 20 cm lâchés en colonne sur un sol
                   (colonne `body` en plus)
   tumble          pavé lancé en tournant sur un sol avec frottement
@@ -46,7 +45,7 @@ Options :
   --dt <s>         pas de temps fixe
   --steps <n>      nombre de pas
   --mass <kg>      masse (un seul corps ; défaut propre au scénario)
-  --integrator <m> euler, semi-implicit ou verlet (défaut propre au scénario)
+  --integrator <m> euler, semi-implicit ou verlet (défaut)
   --out <fichier>  fichier CSV, écrasé s'il existe (sortie standard par défaut)
   -h, --help       cette aide
 ";
@@ -221,8 +220,7 @@ fn scenario(name: &str) -> Option<Config> {
             mass: 1.0,
             time_step: 0.001,
             steps: 2000,
-            // Verlet : mille fois plus précis que semi-implicite sur les rebonds.
-            integrator: Integrator::VelocityVerlet,
+            integrator: Integrator::default(),
             out: None,
             others: Vec::new(),
             bounce: Some((0.1, 0.8)),

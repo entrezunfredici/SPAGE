@@ -9,11 +9,12 @@ pub enum Integrator {
     /// `r₁ = r₀ + h v₀`, `v₁ = v₀ + h a₀`. Fait croître l'énergie des
     /// oscillateurs ; sert de point de comparaison.
     ExplicitEuler,
-    /// Euler symplectique : `v₁ = v₀ + h a₀`, `r₁ = r₀ + h v₁`.
-    #[default]
+    /// Euler symplectique : `v₁ = v₀ + h a₀`, `r₁ = r₀ + h v₁`. Une seule
+    /// évaluation des forces.
     SemiImplicitEuler,
     /// Verlet vitesse, ordre deux. Pour une force dépendant de la vitesse, la
     /// seconde évaluation utilise la vitesse prédite `v₀ + h a₀`.
+    #[default]
     VelocityVerlet,
 }
 

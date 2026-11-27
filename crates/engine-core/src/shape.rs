@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
 use crate::SimulationError;
 use crate::mass::{self, MassProperties};
@@ -353,7 +353,32 @@ impl Compound {
     /// Il faut au moins une pièce, à une position finie. Si toutes les pièces
     /// ont un volume, elles sont **recentrées** sur le centre de masse commun
     /// (densité uniforme, pièces sans recouvrement).
-    pub fn new(mut parts: Vec<Part>) -> Result<Self, SimulationError> {
+    pub fn new(parts: Vec<Part>) -> Result<Self, SimulationError> {
+        let volumes = parts
+            .iter()
+            .map(|part| part.shape.volume())
+            .collect::<Option<Vec<f64>>>();
+        Self::weighted(parts, volumes.as_deref())
+    }
+
+    /// Assemblage de matières différentes : `masses` donne la masse de chaque
+    /// pièce, dont chacune doit avoir des propriétés de masse.
+    pub fn with_masses(parts: Vec<Part>, masses: &[f64]) -> Result<Self, SimulationError> {
+        if masses.len() != parts.len() || !masses.iter().all(|m| m.is_finite() && *m > 0.0) {
+            return Err(SimulationError::NonFiniteInput("masses des pièces"));
+        }
+        if parts
+            .iter()
+            .any(|part| part.shape.mass_properties().is_none())
+        {
+            return Err(SimulationError::IncompatibleModel(
+                "une pièce n'a pas de propriétés de masse",
+            ));
+        }
+        Self::weighted(parts, Some(masses))
+    }
+
+    fn weighted(mut parts: Vec<Part>, weights: Option<&[f64]>) -> Result<Self, SimulationError> {
         if parts.is_empty() || !parts.iter().all(|part| part.offset.is_finite()) {
             return Err(SimulationError::NonFiniteInput("pièces de l'assemblage"));
         }
@@ -363,16 +388,17 @@ impl Compound {
             .collect();
         let mut properties = None;
         let mut shift = DVec3::ZERO;
-        if let Some(solids) = solids {
-            let volume: f64 = solids.iter().map(|s| s.volume).sum();
-            for (part, solid) in parts.iter().zip(&solids) {
-                shift += part.offset * (solid.volume / volume);
+        if let (Some(solids), Some(weights)) = (solids, weights) {
+            let total: f64 = weights.iter().sum();
+            for (part, weight) in parts.iter().zip(weights) {
+                shift += part.offset * (weight / total);
             }
             let mut inertia = DMat3::ZERO;
-            for (part, solid) in parts.iter_mut().zip(&solids) {
+            for ((part, solid), weight) in parts.iter_mut().zip(&solids).zip(weights) {
                 part.offset -= shift;
-                inertia += mass::shifted(solid.inertia, part.offset) * (solid.volume / volume);
+                inertia += mass::shifted(solid.inertia, part.offset) * (weight / total);
             }
+            let volume = solids.iter().map(|s| s.volume).sum();
             properties = Some(MassProperties { volume, inertia });
         }
         Ok(Self {
@@ -395,6 +421,64 @@ impl Shape for Compound {
 
     fn mass_properties(&self) -> Option<MassProperties> {
         self.properties
+    }
+}
+
+/// Forme convexe tournée autour de son centre : permet des pièces orientées
+/// dans un assemblage, et des corps fixes inclinés.
+#[derive(Debug, Clone)]
+pub struct Oriented {
+    shape: Arc<dyn Shape>,
+    rotation: DQuat,
+}
+
+impl Oriented {
+    /// La forme doit être simple (ni assemblage, ni plan) et la rotation finie.
+    pub fn new(shape: Arc<dyn Shape>, rotation: DQuat) -> Result<Self, SimulationError> {
+        if !rotation.is_finite() || rotation.length_squared() == 0.0 {
+            return Err(SimulationError::NonFiniteInput("orientation"));
+        }
+        if shape.support(DVec3::X).is_none() {
+            return Err(SimulationError::IncompatibleModel(
+                "seule une forme convexe peut être orientée",
+            ));
+        }
+        Ok(Self {
+            shape,
+            rotation: rotation.normalize(),
+        })
+    }
+}
+
+impl Shape for Oriented {
+    fn support(&self, direction: DVec3) -> Option<DVec3> {
+        let local = self.rotation.inverse() * direction;
+        self.shape.support(local).map(|point| self.rotation * point)
+    }
+
+    fn rounding(&self) -> f64 {
+        self.shape.rounding()
+    }
+
+    // Une rotation autour du centre ne change pas une sphère.
+    fn sphere_radius(&self) -> Option<f64> {
+        self.shape.sphere_radius()
+    }
+
+    fn mass_properties(&self) -> Option<MassProperties> {
+        let turn = DMat3::from_quat(self.rotation);
+        self.shape.mass_properties().map(|solid| MassProperties {
+            volume: solid.volume,
+            inertia: turn * solid.inertia * turn.transpose(),
+        })
+    }
+
+    fn feature(&self, direction: DVec3) -> Vec<DVec3> {
+        self.shape
+            .feature(self.rotation.inverse() * direction)
+            .into_iter()
+            .map(|point| self.rotation * point)
+            .collect()
     }
 }
 

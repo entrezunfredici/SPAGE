@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    BodyState, Cuboid, DVec3, ForceModel, Particle, Shape, Simulation, SimulationError, Sphere,
+    BodyState, Cuboid, DVec3, ForceModel, Integrator, Particle, Shape, Simulation, SimulationError,
+    Sphere,
 };
 use physics_dynamics::{Buoyancy, Density, DynamicViscosity, Fluid, SphereDrag, UniformGravity};
 
@@ -34,7 +35,10 @@ fn run(
     steps: u64,
 ) -> Simulation {
     let start = Particle::new(Position(DVec3::ZERO), Velocity(DVec3::ZERO), Mass(mass)).unwrap();
-    let mut simulation = Simulation::new(start, forces, Time(time_step)).unwrap();
+    // Valeurs de référence calculées pour Euler semi-implicite.
+    let mut simulation = Simulation::new(start, forces, Time(time_step))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
     let id = simulation.bodies().next().unwrap();
     simulation.set_shape(id, shape).unwrap();
     for _ in 0..steps {

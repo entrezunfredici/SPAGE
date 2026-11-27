@@ -29,6 +29,10 @@ struct Form {
 pub struct BodyId(usize);
 
 impl BodyId {
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+
     /// Rang de création du corps, à partir de 0.
     pub fn index(self) -> usize {
         self.0

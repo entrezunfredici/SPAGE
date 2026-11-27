@@ -11,34 +11,39 @@ Exception : une équation, une hypothèse physique ou une tolérance qui change 
 
 ## Jalon en cours : V0.3 — premières collisions
 
-Pas encore commencé. Critère de sortie : voir la [feuille de route](roadmap.md).
+En cours. Critère de sortie : voir la [feuille de route](roadmap.md).
 
 - [x] ADR : représentation de plusieurs corps ([ADR 0014](../design/adr/0014-body-representation.md) accepté, révisable)
-- [ ] Plusieurs corps simulés ensemble
+- [x] Moteur actuel passé sur l'ECS, résultats identiques au bit près
+- [x] Plusieurs corps simulés ensemble, champs communs, pas tout ou rien
+- [ ] Contrat de forme ouvert (sphère et plan d'abord)
 - [ ] Empêcher les associations de modèles incompatibles
 - [ ] Contacts sphère-plan et sphère-sphère
 - [ ] Chocs élastiques et inélastiques vérifiés par les bilans
 - [ ] Scénarios de collision dans le CLI
 
-**Prochaine étape :** plusieurs corps simulés ensemble, selon les ADR 0014 et [0015](../design/adr/0015-ecs-and-open-shapes.md), après confirmation de la bibliothèque ECS. Objectif de démonstration : un mur frappé qui se brise, atteint à la V0.5.
+**Prochaine étape :** le contrat de forme ouvert (sphère et plan), avec les corps statiques et les associations de modèles refusées. Objectif de démonstration : un mur frappé qui se brise (V0.5).
 
 ## Ce qui existe
 
 | Élément | État constaté |
 | --- | --- |
 | Outils | Rust 1.100.0, fixé par `rust-toolchain.toml`, avec rustfmt et Clippy |
-| Workspace | `crates/engine-core`, `crates/physics-dynamics` et `apps/simulation-cli`, dépendance `glam` 0.34.3 |
+| Workspace | `crates/engine-core`, `crates/physics-dynamics` et `apps/simulation-cli`, dépendances `glam` 0.34.3 et `hecs` 0.11.2 |
 | Moteur | Particule, gravité uniforme, ressort linéaire, traînées (quadratique et sphère), poussée d'Archimède, flottaison d'une sphère, masse ajoutée, trois intégrateurs à pas fixe (Euler semi-implicite par défaut), validation des entrées et des pas |
-| CLI | Scénarios `free-motion`, `free-fall`, `projectile`, `oscillator`, `quadratic-drag`, `sphere-drag`, `water-sink`, `float`, export CSV. Conditions initiales fixées par scénario ; `--dt`, `--steps`, `--mass`, `--integrator` et `--out` réglables |
+| CLI | Scénarios `free-motion`, `free-fall`, `projectile`, `oscillator`, `quadratic-drag`, `sphere-drag`, `water-sink`, `float`, `drop-race` (trois corps), export CSV. Conditions initiales fixées par scénario ; `--dt`, `--steps`, `--mass`, `--integrator` et `--out` réglables |
 | Jalons terminés | V0.0, V0.1 et V0.2 (V0.2 en local seulement) |
 
 ## Dernières vérifications
 
-- 27 novembre 2026, local (Windows), après la traînée : formatage, Clippy et 51 tests réussis, dont 2 exemples de documentation. Pas encore vérifié en intégration continue.
+- 27 novembre 2026, local (Windows), après la traînée : formatage, Clippy et 58 tests réussis ; après les corps multiples, exports à un corps toujours identiques ; après le passage à l'ECS, 24 exports CSV (8 scénarios, 3 intégrateurs) identiques à ceux d'avant, dont 2 exemples de documentation. Pas encore vérifié en intégration continue.
 - Intégration continue : exécution réussie sur le commit `[WIP] core` (`6b775a7`), qui contient `engine-core`.
 - Aucun benchmark.
 
 ## Notes en cours
+
+- Une erreur de pas ne dit pas quel corps a échoué ; à corriger avant les scènes à nombreux corps.
+- Retrait de corps non implémenté (prévu avec la rupture).
 
 - Formes : le responsable du projet y reviendra ; rien n'est décidé ni écrit.
 - Flottaison à amortir : probablement surtout par rayonnement de vagues (à confirmer). Piste P1 : Hulme (1982) ; validation : Kramer et al. (2021). La simulation du fluide est planifiée ([ADR 0011](../design/adr/0011-fluid-simulation.md)).

@@ -203,3 +203,28 @@ fn integrator_option() {
         Some(2)
     );
 }
+
+#[test]
+fn several_bodies_export() {
+    let output = cli(&["drop-race"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "step,body,time_s,x_m,y_m,z_m,vx_m_per_s,vy_m_per_s,vz_m_per_s"
+    );
+    let rows: Vec<Vec<f64>> = lines
+        .map(|line| line.split(',').map(|v| v.parse().unwrap()).collect())
+        .collect();
+    assert_eq!(rows.len(), 201 * 3);
+
+    // Altitudes à T = 2 s, identiques à celles des scénarios à un corps.
+    let expected = [10.2819, 16.86248384471859, 17.545459572964255];
+    for (row, (body, z)) in rows[rows.len() - 3..].iter().zip((0..).zip(expected)) {
+        assert_eq!(row[0], 200.0);
+        assert_eq!(row[1], f64::from(body));
+        assert!((row[5] - z).abs() <= 1e-9, "corps {body} : z = {}", row[5]);
+    }
+    assert_eq!(cli(&["drop-race", "--mass", "2"]).status.code(), Some(2));
+}

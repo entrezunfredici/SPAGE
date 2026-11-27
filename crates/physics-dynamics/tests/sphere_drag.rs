@@ -42,7 +42,7 @@ fn fall(z0: f64, mass: f64, diameter: f64, time_step: f64, steps: u64) -> Partic
     for _ in 0..steps {
         simulation.advance().unwrap();
     }
-    *simulation.particle()
+    simulation.particle()
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn refuses_to_extrapolate_beyond_its_range() {
         Err(SimulationError::OutOfValidity(1, _))
     ));
     assert_eq!(simulation.step(), 0);
-    assert_eq!(simulation.particle(), &too_fast);
+    assert_eq!(simulation.particle(), too_fast);
 }
 
 #[test]

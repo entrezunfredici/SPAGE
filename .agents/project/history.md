@@ -24,5 +24,7 @@
 - Principes de la matière transformable et des formes acceptés. Démonstration visée : un mur frappé qui se brise (V0.5). Représentation des corps proposée ([ADR 0014](../design/adr/0014-body-representation.md)).
 
 - Monde en ECS et formes ouvertes ([ADR 0015](../design/adr/0015-ecs-and-open-shapes.md)).
+- Moteur passé sur l'ECS `hecs` sans changement de résultats ([ADR 0015](../design/adr/0015-ecs-and-open-shapes.md)).
+- Plusieurs corps dans un même monde, champs communs et modèles propres, sans interaction entre corps.
 
 Ajouter ici les jalons et enseignements qui restent utiles à la compréhension du projet. Git conserve le détail des changements.

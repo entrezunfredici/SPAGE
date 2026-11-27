@@ -168,5 +168,5 @@ fn failed_step_keeps_the_previous_state() {
 
     assert_eq!(simulation.advance(), Err(SimulationError::NonFiniteStep(1)));
     assert_eq!(simulation.step(), 0);
-    assert_eq!(simulation.particle(), &start);
+    assert_eq!(simulation.particle(), start);
 }

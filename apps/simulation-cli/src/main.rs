@@ -30,10 +30,13 @@ Scénarios :
   float           sphère de 10 cm à demi-densité, lâchée 2 cm au-dessus de
                   son équilibre (sans amortissement)
 
+  drop-race       trois corps lâchés de 30 m : sans traînée, traînée
+                  quadratique, balle de ping-pong (colonne `body` en plus)
+
 Options :
   --dt <s>         pas de temps fixe
   --steps <n>      nombre de pas
-  --mass <kg>      masse (défaut propre au scénario, 1 sauf sphères)
+  --mass <kg>      masse (un seul corps ; défaut propre au scénario)
   --integrator <m> euler, semi-implicit (défaut) ou verlet
   --out <fichier>  fichier CSV, écrasé s'il existe (sortie standard par défaut)
   -h, --help       cette aide
@@ -52,12 +55,23 @@ enum Forces {
     Spring,
     GravityAndQuadraticDrag,
     GravityAndSphereDrag,
+    SphereDragOnly,
+    QuadraticDragOnly,
     SinkingInWater,
     Floating,
 }
 
 fn gravity() -> Result<Box<dyn ForceModel>, SimulationError> {
     Ok(Box::new(UniformGravity::new(Acceleration(GRAVITY))?))
+}
+
+/// Traînée dans l'air d'une balle de 4 cm.
+fn ping_pong_drag() -> Result<Box<dyn ForceModel>, SimulationError> {
+    let air = Fluid {
+        density: Density(1.2),
+        viscosity: DynamicViscosity(1.8e-5),
+    };
+    Ok(Box::new(SphereDrag::new(air, Diameter(0.04))?))
 }
 
 impl Forces {
@@ -69,12 +83,10 @@ impl Forces {
                 gravity()?,
                 Box::new(QuadraticDrag::new(QuadraticDragCoefficient(0.1))?),
             ],
-            Self::GravityAndSphereDrag => {
-                let air = Fluid {
-                    density: Density(1.2),
-                    viscosity: DynamicViscosity(1.8e-5),
-                };
-                vec![gravity()?, Box::new(SphereDrag::new(air, Diameter(0.04))?)]
+            Self::GravityAndSphereDrag => vec![gravity()?, ping_pong_drag()?],
+            Self::SphereDragOnly => vec![ping_pong_drag()?],
+            Self::QuadraticDragOnly => {
+                vec![Box::new(QuadraticDrag::new(QuadraticDragCoefficient(0.1))?)]
             }
             Self::SinkingInWater => {
                 let water = Fluid {
@@ -117,10 +129,29 @@ struct Config {
     steps: u64,
     integrator: Integrator,
     out: Option<PathBuf>,
+    /// Corps ajoutés au premier : masse et lois propres, mêmes conditions
+    /// initiales. La gravité est alors un champ commun.
+    others: Vec<(f64, Forces)>,
 }
 
 /// Conditions initiales des cas de référence.
 fn scenario(name: &str) -> Option<Config> {
+    if name == "drop-race" {
+        return Some(Config {
+            position: DVec3::new(0.0, 0.0, 30.0),
+            velocity: DVec3::ZERO,
+            forces: Forces::None,
+            mass: 1.0,
+            time_step: 0.01,
+            steps: 200,
+            integrator: Integrator::default(),
+            out: None,
+            others: vec![
+                (1.0, Forces::QuadraticDragOnly),
+                (0.0027, Forces::SphereDragOnly),
+            ],
+        });
+    }
     let (position, velocity, forces, time_step, steps) = match name {
         "free-motion" => (
             DVec3::new(1.0, -2.0, 3.0),
@@ -190,6 +221,7 @@ fn scenario(name: &str) -> Option<Config> {
         steps,
         integrator: Integrator::default(),
         out: None,
+        others: Vec::new(),
     })
 }
 
@@ -215,6 +247,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Config>, Strin
         match option.as_str() {
             "--dt" => config.time_step = value.parse().map_err(|_| invalid())?,
             "--steps" => config.steps = value.parse().map_err(|_| invalid())?,
+            "--mass" if !config.others.is_empty() => {
+                return Err("--mass ne s'applique qu'aux scénarios à un seul corps".into());
+            }
             "--mass" => config.mass = value.parse().map_err(|_| invalid())?,
             "--integrator" => {
                 config.integrator = match value.as_str() {
@@ -230,22 +265,31 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Config>, Strin
     Ok(Some(config))
 }
 
-fn write_row(output: &mut dyn Write, simulation: &Simulation) -> io::Result<()> {
-    let r = simulation.particle().position().0;
-    let v = simulation.particle().velocity().0;
-    // `{}` écrit assez de chiffres pour relire exactement chaque `f64`.
-    writeln!(
-        output,
-        "{},{},{},{},{},{},{},{}",
-        simulation.step(),
-        simulation.time().0,
-        r.x,
-        r.y,
-        r.z,
-        v.x,
-        v.y,
-        v.z
-    )
+/// Écrit l'état de chaque corps. La colonne `body` n'existe qu'à plusieurs corps.
+fn write_rows(output: &mut dyn Write, simulation: &Simulation, several: bool) -> io::Result<()> {
+    for id in simulation.bodies() {
+        let Some(particle) = simulation.body(id) else {
+            continue;
+        };
+        let (r, v) = (particle.position().0, particle.velocity().0);
+        write!(output, "{},", simulation.step())?;
+        if several {
+            write!(output, "{},", id.index())?;
+        }
+        // `{}` écrit assez de chiffres pour relire exactement chaque `f64`.
+        writeln!(
+            output,
+            "{},{},{},{},{},{},{}",
+            simulation.time().0,
+            r.x,
+            r.y,
+            r.z,
+            v.x,
+            v.y,
+            v.z
+        )?;
+    }
+    Ok(())
 }
 
 fn run(config: Config) -> Result<(), Box<dyn Error>> {
@@ -258,6 +302,18 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mut simulation =
         Simulation::new(particle, config.forces.models()?, Time(config.time_step))?
             .with_integrator(config.integrator);
+    let several = !config.others.is_empty();
+    if several {
+        simulation.add_field(gravity()?);
+    }
+    for &(mass, forces) in &config.others {
+        let body = Particle::new(
+            Position(config.position),
+            Velocity(config.velocity),
+            Mass(mass),
+        )?;
+        simulation.add_body(body, forces.models()?);
+    }
 
     let mut output: Box<dyn Write> = match &config.out {
         Some(path) => {
@@ -269,11 +325,15 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         None => Box::new(BufWriter::new(io::stdout().lock())),
     };
 
-    writeln!(output, "{HEADER}")?;
-    write_row(&mut output, &simulation)?;
+    if several {
+        writeln!(output, "{}", HEADER.replacen("step,", "step,body,", 1))?;
+    } else {
+        writeln!(output, "{HEADER}")?;
+    }
+    write_rows(&mut output, &simulation, several)?;
     for _ in 0..config.steps {
         simulation.advance()?;
-        write_row(&mut output, &simulation)?;
+        write_rows(&mut output, &simulation, several)?;
     }
     output.flush()?;
     Ok(())

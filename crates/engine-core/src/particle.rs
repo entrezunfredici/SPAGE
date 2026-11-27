@@ -35,6 +35,16 @@ impl Particle {
         })
     }
 
+    /// Reconstruit une particule à partir de valeurs déjà validées par
+    /// [`Particle::new`] puis conservées sans modification.
+    pub(crate) fn from_validated(position: Position, velocity: Velocity, mass: Mass) -> Self {
+        Self {
+            position,
+            velocity,
+            mass,
+        }
+    }
+
     /// Position courante.
     pub fn position(&self) -> Position {
         self.position

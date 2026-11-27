@@ -10,6 +10,7 @@ mod integrator;
 mod particle;
 pub mod quantities;
 mod simulation;
+mod world;
 
 pub use error::SimulationError;
 pub use force::ForceModel;
@@ -17,3 +18,4 @@ pub use glam::DVec3;
 pub use integrator::Integrator;
 pub use particle::Particle;
 pub use simulation::Simulation;
+pub use world::BodyId;

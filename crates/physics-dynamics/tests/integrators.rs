@@ -171,5 +171,5 @@ fn validity_is_checked_at_every_evaluation() {
         Err(SimulationError::OutOfValidity(1, _))
     ));
     assert_eq!(simulation.step(), 0);
-    assert_eq!(simulation.particle(), &start);
+    assert_eq!(simulation.particle(), start);
 }

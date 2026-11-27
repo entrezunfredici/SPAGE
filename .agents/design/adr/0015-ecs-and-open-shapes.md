@@ -1,6 +1,6 @@
 # ADR 0015 — ECS et formes ouvertes
 
-- **Statut** — accepté ; choix de la bibliothèque ECS à confirmer ; rien n'est implémenté
+- **Statut** — accepté. `hecs` retenu et en place ; formes ouvertes et corps multiples non implémentés
 - **Date** — 27 novembre 2026
 - **Remplace** — dans l'[ADR 0014](0014-body-representation.md), la liste de corps et la liste fermée de formes
 
@@ -25,7 +25,7 @@ Les autres points de l'ADR 0014 restent : corps statiques, compatibilité des mo
 - Le compilateur ne peut plus signaler une paire de contact oubliée. Prévoir : une méthode **générique pour les formes convexes**, des méthodes exactes pour les paires simples (sphère-sphère, sphère-plan), la décomposition des formes creuses, et un **refus explicite** à la construction d'une paire non gérée.
 - Un plan, infini, reste un cas particulier.
 
-## Bibliothèque ECS — à confirmer
+## Bibliothèque ECS
 
 | Option | Version vue le 27 novembre 2026 | Remarque |
 | --- | --- | --- |
@@ -34,4 +34,4 @@ Les autres points de l'ADR 0014 restent : corps statiques, compatibilité des mo
 | `shipyard` | 0.11.5, MIT ou Apache-2.0 | Non étudiée au-delà de sa fiche |
 | Écrit par le projet | — | Maîtrise totale, du travail avant la première collision |
 
-**Proposition : `hecs`.** Vérifier avant adoption que l'ordre de parcours permet des résultats reproductibles ; à défaut, ordonner par un identifiant propre au projet. Isoler la bibliothèque dans `engine-core` pour pouvoir la remplacer. Les solveurs d'éléments finis et de particules garderont leurs propres tableaux.
+**Retenu : `hecs` 0.11.2**, avec une possibilité de repli. Seul le module `world.rs` d'`engine-core` le connaît ; aucun de ses types n'est public. L'ordre des corps est tenu par le projet, avec des identifiants propres, et ne dépend pas de l'ordre de parcours de l'ECS. Les solveurs d'éléments finis et de particules garderont leurs propres tableaux.

@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std", "f64"] }
+hecs = { version = "0.11.2", default-features = false, features = ["std"] }
 engine-core = { path = "crates/engine-core" }
 physics-dynamics = { path = "crates/physics-dynamics" }
 

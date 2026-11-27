@@ -1,6 +1,6 @@
 # Cas de référence de la V0.1
 
-Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur et la traînée sont automatisés dans `crates/physics-dynamics/tests/`, fichiers `harmonic_oscillator.rs`, `drag.rs`, `sphere_drag.rs`, `buoyancy.rs`, `flotation.rs` et `integrators.rs`.
+Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur et la traînée sont automatisés dans `crates/physics-dynamics/tests/`, fichiers `harmonic_oscillator.rs`, `drag.rs`, `sphere_drag.rs`, `buoyancy.rs`, `flotation.rs`, `integrators.rs` et `multi_body.rs`.
 
 ## Conditions communes
 
@@ -124,6 +124,15 @@ Voir la [fiche](../knowledge/physics/numerical-methods/time-integration.md). Ord
 - **Chute libre** (`h = 0.01 s`, `T = 2 s`) — écart en `z` : `+0.0981`, `-0.0981`, `0 m` (`1e-10`).
 - **Verlet avec traînée quadratique** (chute ci-dessus) — écarts à `h = 0.01 s` : `+1.3974e-5 m` et `+6.054e-5 m/s` ; rapports dans `[3.9, 4.1]`.
 - **Validité** — avec Verlet, un état prédit hors domaine fait refuser le pas.
+
+## Plusieurs corps
+
+- **Indépendance** — trois corps (ressort, traînée quadratique, projectile) sous gravité commune, 200 pas, pour les trois intégrateurs : état **exactement** égal à celui du corps simulé seul.
+- **Champ** — il agit aussi sur un corps ajouté après lui ; des masses différentes tombent de même.
+- **Tout ou rien** — un corps hors domaine fait refuser le pas ; aucun corps ni le compteur ne changent.
+- **Reproductibilité** — deux exécutions identiques de 500 pas donnent les mêmes valeurs, au bit près.
+- **Énergie** — l'énergie totale est la somme sur les corps.
+- **Export `drop-race`** — 603 lignes de données ; à `T = 2 s`, `z = 10.2819`, `16.8624838` et `17.5454596 m` à `1e-9` près.
 
 ## Entrées invalides
 

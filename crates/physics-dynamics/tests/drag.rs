@@ -28,7 +28,7 @@ fn run(
     for _ in 0..steps {
         simulation.advance().unwrap();
     }
-    *simulation.particle()
+    simulation.particle()
 }
 
 /// Compare les erreurs aux valeurs attendues puis vérifie l'ordre un.

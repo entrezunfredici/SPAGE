@@ -14,6 +14,6 @@ mod simulation;
 pub use error::SimulationError;
 pub use force::ForceModel;
 pub use glam::DVec3;
-pub use integrator::semi_implicit_euler;
+pub use integrator::Integrator;
 pub use particle::Particle;
 pub use simulation::Simulation;

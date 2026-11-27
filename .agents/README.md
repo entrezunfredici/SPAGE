@@ -9,6 +9,7 @@ Cette documentation guide la réalisation et la validation du premier moteur phy
 | Les changements dans les consignes | [Journal des consignes](CHANGELOG_AGENTS.md) |
 | Le code Rust et ses dépendances | [Règles Rust](rules/rust.md), [frontières des couches](rules/architecture.md), [architecture V0.1](design/architecture.md) |
 | Le temps et l'ordre d'un pas | [Boucle de simulation](design/simulation-loop.md), [intégration temporelle](knowledge/physics/numerical-methods/time-integration.md) |
+| Les échelles et les formes | [Réflexion en cours](design/scales-and-shapes.md) |
 | La recherche et les sources | [Règles de recherche](rules/research.md) |
 | Les modèles mécaniques | [Lois de Newton](knowledge/physics/mechanics/newton-laws.md), [chute libre et projectile](knowledge/physics/mechanics/free-fall.md), [oscillateur harmonique](knowledge/physics/mechanics/harmonic-oscillator.md), [traînée](knowledge/physics/mechanics/drag.md), [poussée d'Archimède et flottaison](knowledge/physics/mechanics/buoyancy.md) |
 | Les tests et la précision | [Règles de test](rules/testing.md), [précision numérique](rules/numerical-accuracy.md), [cas de référence](validation/reference-cases.md) |

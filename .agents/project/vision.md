@@ -12,6 +12,8 @@ Le moteur visera deux modes réalistes. **SimulMax** calcule tout et reste la r�
 
 Pour les fluides, SimulMax résoudra l'écoulement et son interaction avec les objets ; Optimix choisira parmi plusieurs paliers de modèles ([ADR 0011](../design/adr/0011-fluid-simulation.md)).
 
+La matière est transformable : les objets se déforment, cassent, fondent ou se corrodent, les constructions sont libres et les planètes peuvent être creusées ([ADR 0013](../design/adr/0013-transformable-matter.md)).
+
 Le monde visé est **inventé et généré de façon procédurale**, avec des planètes régies par des lois réalistes ([ADR 0008](../design/adr/0008-procedural-world.md)).
 
 Voir la [feuille de route locale](roadmap.md) et la [présentation générale](../../README.md).

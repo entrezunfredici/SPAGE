@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
-use engine_core::{DVec3, ForceModel, Particle, Simulation, SimulationError};
+use engine_core::{DVec3, ForceModel, Integrator, Particle, Simulation, SimulationError};
 use physics_dynamics::{
     Buoyancy, Density, Diameter, DynamicViscosity, FloatingSphere, Fluid, LinearSpring,
     QuadraticDrag, QuadraticDragCoefficient, SphereDrag, Stiffness, SurfaceHeight, UniformGravity,
@@ -34,6 +34,7 @@ Options :
   --dt <s>         pas de temps fixe
   --steps <n>      nombre de pas
   --mass <kg>      masse (défaut propre au scénario, 1 sauf sphères)
+  --integrator <m> euler, semi-implicit (défaut) ou verlet
   --out <fichier>  fichier CSV, écrasé s'il existe (sortie standard par défaut)
   -h, --help       cette aide
 ";
@@ -114,6 +115,7 @@ struct Config {
     mass: f64,
     time_step: f64,
     steps: u64,
+    integrator: Integrator,
     out: Option<PathBuf>,
 }
 
@@ -186,6 +188,7 @@ fn scenario(name: &str) -> Option<Config> {
         mass,
         time_step,
         steps,
+        integrator: Integrator::default(),
         out: None,
     })
 }
@@ -202,7 +205,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Config>, Strin
         if option == "-h" || option == "--help" {
             return Ok(None);
         }
-        if !["--dt", "--steps", "--mass", "--out"].contains(&option.as_str()) {
+        if !["--dt", "--steps", "--mass", "--integrator", "--out"].contains(&option.as_str()) {
             return Err(format!("option inconnue : {option}"));
         }
         let value = args
@@ -213,6 +216,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Config>, Strin
             "--dt" => config.time_step = value.parse().map_err(|_| invalid())?,
             "--steps" => config.steps = value.parse().map_err(|_| invalid())?,
             "--mass" => config.mass = value.parse().map_err(|_| invalid())?,
+            "--integrator" => {
+                config.integrator = match value.as_str() {
+                    "euler" => Integrator::ExplicitEuler,
+                    "semi-implicit" => Integrator::SemiImplicitEuler,
+                    "verlet" => Integrator::VelocityVerlet,
+                    _ => return Err(invalid()),
+                }
+            }
             _ => config.out = Some(PathBuf::from(value)),
         }
     }
@@ -245,7 +256,8 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Mass(config.mass),
     )?;
     let mut simulation =
-        Simulation::new(particle, config.forces.models()?, Time(config.time_step))?;
+        Simulation::new(particle, config.forces.models()?, Time(config.time_step))?
+            .with_integrator(config.integrator);
 
     let mut output: Box<dyn Write> = match &config.out {
         Some(path) => {

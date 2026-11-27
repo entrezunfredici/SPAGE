@@ -7,8 +7,8 @@ La simulation démarre à l'état `S₀` au temps `t₀ = 0 s`. La V0.1 utilise 
 ## Ordre d'un pas
 
 1. Lire l'état courant, vérifier le domaine de validité de chaque modèle, additionner les forces des modèles actifs au début du pas et diviser par la masse augmentée des masses ajoutées pour obtenir l'accélération.
-2. Calculer la nouvelle vitesse à partir de l'accélération.
-3. Calculer la nouvelle position avec cette vitesse, selon la méthode d'[Euler semi-implicite](../knowledge/physics/numerical-methods/time-integration.md).
+2. Avancer la vitesse et la position selon la [méthode choisie](../knowledge/physics/numerical-methods/time-integration.md), Euler semi-implicite par défaut.
+3. Si la méthode demande une autre évaluation, répéter le point 1 sur l'état intermédiaire.
 4. Valider le résultat et avancer ensemble l'état et le compteur. Si le calcul échoue, le noyau conserve le dernier état complet et renvoie une erreur.
 5. Laisser le CLI lire et écrire l'état produit. Une erreur d'écriture doit être signalée par le CLI. Si un pas échoue en cours d'exécution, le CLI renvoie une erreur et le fichier produit est incomplet.
 

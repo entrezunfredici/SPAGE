@@ -1,5 +1,5 @@
-use crate::quantities::{Energy, Force, Mass, Time};
-use crate::{ForceModel, Particle, SimulationError, semi_implicit_euler};
+use crate::quantities::{Acceleration, Energy, Force, Mass, Time};
+use crate::{ForceModel, Integrator, Particle, SimulationError};
 
 /// Possède l'état courant, compte les pas et les valide.
 #[derive(Debug)]
@@ -7,6 +7,7 @@ pub struct Simulation {
     particle: Particle,
     forces: Vec<Box<dyn ForceModel>>,
     time_step: Time,
+    integrator: Integrator,
     step: u64,
 }
 
@@ -25,8 +26,15 @@ impl Simulation {
             particle,
             forces,
             time_step,
+            integrator: Integrator::default(),
             step: 0,
         })
+    }
+
+    /// Choisit la méthode d'intégration (Euler semi-implicite par défaut).
+    pub fn with_integrator(mut self, integrator: Integrator) -> Self {
+        self.integrator = integrator;
+        self
     }
 
     /// Avance d'un pas. En cas d'erreur, l'état et le compteur sont inchangés.
@@ -35,43 +43,60 @@ impl Simulation {
             .step
             .checked_add(1)
             .ok_or(SimulationError::StepCountOverflow)?;
-
-        // Aucune force n'est évaluée hors du domaine de son modèle.
-        for model in &self.forces {
-            model
-                .check_validity(&self.particle)
-                .map_err(|limit| SimulationError::OutOfValidity(step, limit))?;
-        }
-
-        let time = self.time();
-        let total: Force = self
-            .forces
-            .iter()
-            .map(|model| model.force(&self.particle, time))
-            .sum();
-        let mass = self.particle.mass();
-        let (position, velocity) = semi_implicit_euler(
-            self.particle.position(),
-            self.particle.velocity(),
-            total / self.inertia(),
-            self.time_step,
-        );
-
         if !(step as f64 * self.time_step.0).is_finite() {
             return Err(SimulationError::NonFiniteStep(step));
         }
+
+        let mass = self.particle.mass();
+        let (position, velocity) = self.integrator.step(
+            self.particle.position(),
+            self.particle.velocity(),
+            self.time(),
+            self.time_step,
+            |position, velocity, time| {
+                let state = Particle::new(position, velocity, mass)
+                    .map_err(|_| SimulationError::NonFiniteStep(step))?;
+                self.acceleration(&state, time, step)
+            },
+        )?;
+
         self.particle = Particle::new(position, velocity, mass)
             .map_err(|_| SimulationError::NonFiniteStep(step))?;
         self.step = step;
         Ok(())
     }
 
-    /// Masse de la particule augmentée des masses ajoutées par les modèles.
-    pub fn inertia(&self) -> Mass {
+    /// `ΣF / (m + Σ m_a)` pour un état, après contrôle des domaines de validité.
+    fn acceleration(
+        &self,
+        state: &Particle,
+        time: Time,
+        step: u64,
+    ) -> Result<Acceleration, SimulationError> {
+        // Aucune force n'est évaluée hors du domaine de son modèle.
+        for model in &self.forces {
+            model
+                .check_validity(state)
+                .map_err(|limit| SimulationError::OutOfValidity(step, limit))?;
+        }
+        let total: Force = self
+            .forces
+            .iter()
+            .map(|model| model.force(state, time))
+            .sum();
+        Ok(total / self.inertia_of(state))
+    }
+
+    fn inertia_of(&self, state: &Particle) -> Mass {
         self.forces
             .iter()
-            .map(|model| model.added_mass(&self.particle))
-            .fold(self.particle.mass(), |total, added| total + added)
+            .map(|model| model.added_mass(state))
+            .fold(state.mass(), |total, added| total + added)
+    }
+
+    /// Masse de la particule augmentée des masses ajoutées par les modèles.
+    pub fn inertia(&self) -> Mass {
+        self.inertia_of(&self.particle)
     }
 
     /// Particule dans l'état courant.

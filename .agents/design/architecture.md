@@ -12,8 +12,8 @@ Les dépendances vont de `simulation-cli` vers `physics-dynamics` et `engine-cor
 
 Le **noyau** désigne la partie qui possède l'état courant, compte le temps et valide les pas : `Simulation`, dans `engine-core`.
 
-À chaque pas, le noyau vérifie que chaque modèle est dans son domaine de validité ([ADR 0009](adr/0009-drag-and-validity.md)), additionne leurs forces et leurs masses ajoutées ([ADR 0010](adr/0010-added-mass.md)), puis l'intégrateur Euler semi-implicite avance la particule. Les vecteurs viennent de `glam` ([ADR 0004](adr/0004-math-library.md)). L'export est un CSV avec les unités dans l'en-tête.
+À chaque pas, le noyau vérifie que chaque modèle est dans son domaine de validité ([ADR 0009](adr/0009-drag-and-validity.md)), additionne leurs forces et leurs masses ajoutées ([ADR 0010](adr/0010-added-mass.md)), puis l'intégrateur choisi avance la particule, Euler semi-implicite par défaut ([ADR 0012](adr/0012-integrators.md)). Les vecteurs viennent de `glam` ([ADR 0004](adr/0004-math-library.md)). L'export est un CSV avec les unités dans l'en-tête.
 
-Limites : une seule particule, et un intégrateur qui reçoit une accélération déjà évaluée.
+Limites : une seule particule et un pas fixe.
 
 Voir la [boucle de simulation](simulation-loop.md), les [frontières des couches](../rules/architecture.md) et la [décision headless](adr/0002-headless-first.md).

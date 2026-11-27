@@ -13,6 +13,10 @@
 | [ADR 0009 — Loi de traînée et domaines de validité](design/adr/0009-drag-and-validity.md) | Acceptée |
 | [ADR 0010 — Un modèle peut ajouter de l'inertie](design/adr/0010-added-mass.md) | Acceptée |
 | [ADR 0011 — Simulation des fluides](design/adr/0011-fluid-simulation.md) | Acceptée |
+| [ADR 0012 — Choix de l'intégrateur](design/adr/0012-integrators.md) | Acceptée |
+| [ADR 0013 — Matière transformable](design/adr/0013-transformable-matter.md) | Acceptée |
+| [ADR 0014 — Représentation des corps](design/adr/0014-body-representation.md) | Remplacée en partie par l'ADR 0015 |
+| [ADR 0015 — ECS et formes ouvertes](design/adr/0015-ecs-and-open-shapes.md) | Acceptée, bibliothèque à confirmer |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

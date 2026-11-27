@@ -67,6 +67,7 @@ spage/
 │   ├── design/
 │   │   ├── architecture.md           # Architecture actuelle
 │   │   ├── simulation-loop.md        # Gestion du temps et ordre des systèmes
+│   │   ├── scales-and-shapes.md      # Réflexion sur les échelles et les formes
 │   │   └── adr/
 │   │       ├── 0001-rust.md
 │   │       ├── 0002-headless-first.md
@@ -78,7 +79,11 @@ spage/
 │   │       ├── 0008-procedural-world.md
 │   │       ├── 0009-drag-and-validity.md
 │   │       ├── 0010-added-mass.md
-│   │       └── 0011-fluid-simulation.md
+│   │       ├── 0011-fluid-simulation.md
+│   │       ├── 0012-integrators.md
+│   │       ├── 0013-transformable-matter.md
+│   │       ├── 0014-body-representation.md
+│   │       └── 0015-ecs-and-open-shapes.md
 │   ├── workflows/
 │   │   ├── implement-feature.md      # Processus de réalisation d'une fonctionnalité
 │   │   └── add-physics-model.md      # Ajout et validation d'un nouveau modèle

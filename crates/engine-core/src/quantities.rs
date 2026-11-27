@@ -85,6 +85,13 @@ impl Add<Displacement> for Position {
     }
 }
 
+impl Add for Acceleration {
+    type Output = Acceleration;
+    fn add(self, other: Acceleration) -> Acceleration {
+        Acceleration(self.0 + other.0)
+    }
+}
+
 impl Add for Velocity {
     type Output = Velocity;
     fn add(self, other: Velocity) -> Velocity {

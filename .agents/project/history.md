@@ -17,5 +17,12 @@
 - Traînée choisie selon le nombre de Reynolds, avec contrôle du domaine de validité ([ADR 0009](../design/adr/0009-drag-and-validity.md)).
 - Flottaison d'une sphère et masse ajoutée ([ADR 0010](../design/adr/0010-added-mass.md)). Règle de recherche de sources académiques.
 - Fluides : écoulement résolu en SimulMax, paliers de modèles en Optimix ([ADR 0011](../design/adr/0011-fluid-simulation.md)).
+- V0.2 terminée en local : comparaison d'intégrateurs et choix par simulation ([ADR 0012](../design/adr/0012-integrators.md)).
+- Besoins de matière transformable, de construction libre et de planètes modifiables ([ADR 0013](../design/adr/0013-transformable-matter.md)).
+
+- Système retenu pour la matière : éléments finis et température, particules près de la fusion, grains, liaisons et rupture ([ADR 0013](../design/adr/0013-transformable-matter.md)).
+- Principes de la matière transformable et des formes acceptés. Démonstration visée : un mur frappé qui se brise (V0.5). Représentation des corps proposée ([ADR 0014](../design/adr/0014-body-representation.md)).
+
+- Monde en ECS et formes ouvertes ([ADR 0015](../design/adr/0015-ecs-and-open-shapes.md)).
 
 Ajouter ici les jalons et enseignements qui restent utiles à la compréhension du projet. Git conserve le détail des changements.

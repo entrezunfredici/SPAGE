@@ -175,7 +175,7 @@ Une fonctionnalité n'est considérée comme terminée que si :
 
 ## 9. État actuel
 
-**V0.1 headless implémentée** : une particule sous gravité uniforme ou sans force, à pas fixe, avec export CSV. La V0.2 est en cours : moteur central et ressort. Les autres modules décrits ci-dessus restent une cible. Le détail est dans [l'état actuel](.agents/project/current-state.md).
+**V0.1 headless implémentée** : une particule sous gravité uniforme ou sans force, à pas fixe, avec export CSV. La V0.2 est terminée : ressort, traînées, poussée, flottaison et choix entre trois intégrateurs. Les autres modules décrits ci-dessus restent une cible. Le détail est dans [l'état actuel](.agents/project/current-state.md).
 
 ```sh
 cargo test --workspace

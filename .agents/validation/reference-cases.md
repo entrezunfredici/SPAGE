@@ -1,6 +1,6 @@
 # Cas de référence de la V0.1
 
-Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur et la traînée sont automatisés dans `crates/physics-dynamics/tests/`, fichiers `harmonic_oscillator.rs`, `drag.rs`, `sphere_drag.rs`, `buoyancy.rs` et `flotation.rs`.
+Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur et la traînée sont automatisés dans `crates/physics-dynamics/tests/`, fichiers `harmonic_oscillator.rs`, `drag.rs`, `sphere_drag.rs`, `buoyancy.rs`, `flotation.rs` et `integrators.rs`.
 
 ## Conditions communes
 
@@ -114,6 +114,16 @@ Bulle `d = 0.1 mm`, `ρ = 1.2 kg/m³`, dans l'eau (`μ = 1e-3 Pa·s`), avec grav
 - **Vitesse limite** — avec `SphereDrag`, `h = 1e-5 s`, `1000` pas : `0.004972481712 m/s` à `1e-9` en relatif.
 
 Références calculées en Python le 27 novembre 2026.
+
+## Comparaison d'intégrateurs
+
+Voir la [fiche](../knowledge/physics/numerical-methods/time-integration.md). Ordre des valeurs : Euler explicite, semi-implicite, Verlet.
+
+- **Oscillateur, quart de période** — erreur `e` à `h = 0.01 s` : `0.050528077`, `0.031693788`, `0.000557224 m` (`1e-8`). Rapports quand `h` est divisé par deux : 2, 2 et 4, à 2.5 % près.
+- **Oscillateur, 10 périodes** (`h = 0.01 s`) — énergie finale / initiale : `51.4221741`, `0.999350254`, `0.999999894`.
+- **Chute libre** (`h = 0.01 s`, `T = 2 s`) — écart en `z` : `+0.0981`, `-0.0981`, `0 m` (`1e-10`).
+- **Verlet avec traînée quadratique** (chute ci-dessus) — écarts à `h = 0.01 s` : `+1.3974e-5 m` et `+6.054e-5 m/s` ; rapports dans `[3.9, 4.1]`.
+- **Validité** — avec Verlet, un état prédit hors domaine fait refuser le pas.
 
 ## Entrées invalides
 

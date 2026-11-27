@@ -175,3 +175,31 @@ fn float_scenario() {
         .unwrap();
     assert!((z + 0.008968709379012728).abs() <= 1e-9, "z = {z}");
 }
+
+#[test]
+fn integrator_option() {
+    // Chute libre à T = 2 s : écart de +0.0981, -0.0981 et 0 m selon la méthode.
+    for (name, expected_z) in [
+        ("euler", 10.4781),
+        ("semi-implicit", 10.2819),
+        ("verlet", 10.38),
+    ] {
+        let output = cli(&["free-fall", "--integrator", name]);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let z: f64 = text
+            .lines()
+            .last()
+            .unwrap()
+            .split(',')
+            .nth(4)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((z - expected_z).abs() <= 1e-10, "{name} : z = {z}");
+    }
+    assert_eq!(
+        cli(&["free-fall", "--integrator", "rk4"]).status.code(),
+        Some(2)
+    );
+}

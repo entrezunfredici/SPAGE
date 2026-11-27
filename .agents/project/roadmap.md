@@ -11,7 +11,7 @@ L'ambition long terme est maintenue. Chaque jalon livre quelque chose d'exécuta
 | V0.2 Forces dépendant de l'état | Ressort, traînée, comparaison d'intégrateurs | Oscillateur harmonique : convergence, stabilité et énergie vérifiées. Cas de référence pour la traînée |
 | V0.3 Premières collisions | Plusieurs corps, sphères et plans, rebonds | Chocs élastiques et inélastiques comparés aux bilans attendus ; comportement aux grandes vitesses documenté |
 | V0.4 Corps rigides et référentiels | Orientation, inertie, moments, référentiels accélérés ou en rotation | Rotation libre : bilans du moment cinétique et de l'énergie. Forces fictives comparées au calcul en référentiel inertiel |
-| V0.5 Contacts et contraintes | Frottement, empilements, articulations | Pile de boîtes stable sur une durée fixée ; plan incliné et pendule comparés à des références |
+| V0.5 Contacts et contraintes | Frottement, empilements, articulations, liaisons qui cèdent | Pile de boîtes stable sur une durée fixée ; plan incliné et pendule comparés à des références ; démonstration du mur frappé qui se brise aux liaisons |
 
 Avant la V0.3, la représentation des corps doit tenir compte des référentiels et des niveaux de détail ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). Jusqu'au mode Optimix, tout est simulé : c'est SimulMax.
 
@@ -38,6 +38,18 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | F3 Couplage | Action réciproque entre fluide et corps | Oscillation d'une sphère flottante comparée aux mesures de Kramer et al. (2021) |
 | F4 Paliers Optimix | Choix du niveau de modèle et raccords | Écart avec SimulMax sous un seuil fixé ; gain mesuré |
 
+## Matière transformable
+
+Système retenu dans l'[ADR 0013](../design/adr/0013-transformable-matter.md). Ces jalons suivent la V0.5.
+
+| Jalon | Livrable | Critère de sortie |
+| --- | --- | --- |
+| M0 Étude | Sources lues et prototypes comparés | Système confirmé ou révisé, avec ses cas de validation |
+| M1 Solides et chaleur | Éléments finis en tétraèdres couplés à la température | Poutre et conduction comparées aux solutions analytiques ; dilatation ; bilan d'énergie |
+| M2 Rupture | Rupture dans la matière, après les liaisons | Cas publié ; conservation de la masse et de la quantité de mouvement |
+| M3 Fusion | Passage aux particules sur grille près de la fusion | Chaleur latente comptée ; masse et énergie conservées au changement de méthode |
+| M4 Granulats | Grains, puis représentation continue des grandes masses | Angle de talus comparé à des mesures ; coût mesuré selon le nombre de grains |
+
 ## Rendu et interaction
 
 | Jalon | Livrable | Critère de sortie |
@@ -51,8 +63,9 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 
 | Chantier | Première étape envisageable |
 | --- | --- |
-| Matériaux et déformations | Élasticité linéaire |
-| Thermodynamique | Conduction avec solution analytique |
+| Thermodynamique | Au-delà de la chaleur dans les solides (M1) : gaz, rayonnement, convection |
+| Chimie et dégradation | Corrosion d'un matériau avec conservation de la masse |
+| Construction et terrain | Pièces assemblées, puis formes libres et planètes modifiables |
 | Couplage multiphysique | Échange entre deux solveurs déjà validés |
 | Électromagnétisme | Charge dans des champs uniformes |
 | Relativité | Modèles relativistes spécialisés, après le jalon G1 |
@@ -62,6 +75,6 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 
 ## Prochaine action
 
-Les jalons V0.0 et V0.1 sont terminés. Le jalon en cours est la V0.2. Voir l'[état actuel](current-state.md).
+Les jalons V0.0 à V0.2 sont terminés (V0.2 vérifiée en local, pas encore en intégration continue). Le prochain jalon est la V0.3. Voir l'[état actuel](current-state.md).
 
 Les étapes détaillées sont dans la [boucle de simulation](../design/simulation-loop.md) et les [cas de référence](../validation/reference-cases.md). La présentation des phases figure dans le [README](../../README.md).

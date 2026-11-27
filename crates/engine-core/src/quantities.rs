@@ -57,6 +57,13 @@ pub struct Acceleration(pub DVec3);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Force(pub DVec3);
 
+impl Add for Mass {
+    type Output = Mass;
+    fn add(self, other: Mass) -> Mass {
+        Mass(self.0 + other.0)
+    }
+}
+
 impl Add for Energy {
     type Output = Energy;
     fn add(self, other: Energy) -> Energy {

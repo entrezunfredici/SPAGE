@@ -48,7 +48,7 @@ Une simulation crédible à l'écran n'est pas forcément scientifiquement corre
 
 ### Deux modes de simulation (prévus)
 
-**SimulMax** calculera tout, avec la meilleure fidélité que permettent les modèles. **Optimix** ne calculera que l'essentiel, en jugeant la distance et l'influence des objets : il restera proche de SimulMax, avec un écart borné et mesuré. Voir l'[ADR 0007](.agents/design/adr/0007-reference-frames-and-simulation-modes.md).
+**SimulMax** calculera tout, avec la meilleure fidélité que permettent les modèles. **Optimix** ne calculera que l'essentiel, en jugeant la distance et l'influence des objets : il restera proche de SimulMax, avec un écart borné et mesuré. Voir l'[ADR 0007](.agents/design/adr/0007-reference-frames-and-simulation-modes.md). Pour les fluides, SimulMax résoudra l'écoulement et Optimix procédera par paliers de modèles ([ADR 0011](.agents/design/adr/0011-fluid-simulation.md)).
 
 ### Performance fondée sur les mesures
 

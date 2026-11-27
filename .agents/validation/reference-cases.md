@@ -1,6 +1,6 @@
 # Cas de référence de la V0.1
 
-Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur est automatisé dans `crates/physics-dynamics/tests/harmonic_oscillator.rs`.
+Les chiffres ci-dessous sont calculés à partir de solutions analytiques et de la mise à jour d'Euler semi-implicite. Les seuils s'appliquent aux scénarios indiqués. Les cas de translation et d'entrées invalides sont automatisés dans `crates/physics-dynamics/tests/` et `apps/simulation-cli/tests/`. L'oscillateur et la traînée sont automatisés dans `crates/physics-dynamics/tests/`, fichiers `harmonic_oscillator.rs`, `drag.rs`, `sphere_drag.rs`, `buoyancy.rs` et `flotation.rs`.
 
 ## Conditions communes
 
@@ -51,6 +51,69 @@ Chaque erreur est attendue à `1e-6 m` près, et le rapport entre deux erreurs s
 - **Grandeur conservée** — sur le même essai, `E - ½ h k x v` varie de moins de `1e-10` en relatif.
 
 Ces valeurs viennent d'un calcul indépendant en Python (flottants double précision) du 26 novembre 2026, fait avant l'implémentation dans le moteur.
+
+## Traînée
+
+Voir la [fiche](../knowledge/physics/mechanics/drag.md). Traînée quadratique, `m = 1 kg`, `c = 0.1 kg/m`. Les écarts sont signés (`numérique - exact`), en position (m) et en vitesse (m/s), sur l'axe du mouvement.
+
+- **Chute** — `z₀ = 30 m`, au repos, `T = 2 s`. Exact : `z ≈ 16.933886 m`, `v_z ≈ -9.534646 m/s`.
+- **Freinage** — sans gravité, `v₀ = 20 m/s`, `T = 1 s`. Exact : `x = 10 ln 3 m`, `v = 20/3 m/s`.
+
+| Cas | `h = 0.02 s` | `h = 0.01 s` | `h = 0.005 s` |
+| --- | --- | --- | --- |
+| Chute : position / vitesse | -0.142807 / -0.018730 | -0.071402 / -0.009380 | -0.035701 / -0.004694 |
+| Freinage : position / vitesse | -0.256221 / -0.098735 | -0.127427 / -0.049094 | -0.063546 / -0.024480 |
+
+Chaque écart est attendu à `1e-6` près et le rapport entre deux écarts successifs dans `[1.95, 2.05]`. Valeurs calculées en Python le 27 novembre 2026, avant l'implémentation.
+
+- **Direction** — pour `v = (3, -4, 12) m/s` : `F = -1.3 v`, à `1e-12 N` près.
+- **Stabilité** — `h = 1 s`, `v₀ = 1 m/s`, sans gravité, 4 pas, avec `c` choisi pour le rapport voulu : `|v| < 0.1` si `h c |v₀| / m = 1.5`, `|v| > 1e3` s'il vaut `2.5`.
+
+## Traînée d'une sphère
+
+Voir la [fiche](../knowledge/physics/mechanics/drag.md). Fluide d'essai : `ρ = 1.2 kg/m³`, `μ = 1.8e-5 Pa·s` (ordre de grandeur de l'air).
+
+- **Coefficient** — à `Re = 1e-6, 0.1, 1, 200, 1e4, 2e5`, `C_D` suit la corrélation à `1e-9` en relatif. À `Re = 200`, la valeur `0.7905400398000133` est celle publiée par la bibliothèque `fluids`.
+- **Stokes** — `d = 1 µm`, `v = 1 µm/s` : force égale à `-3π μ d v` à `1e-5` en relatif. Force nulle au repos.
+- **Vitesse limite** (`1e-9` en relatif), sous `g = 9.81 m/s²` :
+
+| Objet | Masse | Diamètre | Vitesse limite (m/s) | `Re` |
+| --- | --- | --- | ---: | ---: |
+| Gouttelette d'eau | sphère à 1000 kg/m³ | 10 µm | 0.003020910 | 0.002 |
+| Goutte d'eau | sphère à 1000 kg/m³ | 1 mm | 3.914167 | 261 |
+| Balle de ping-pong | 2.7 g | 4 cm | 8.917788 | 23 800 |
+
+- **Transitoire** — balle de ping-pong depuis 30 m, `T = 2 s`. Référence numérique (RK4 à 40 000 pas) : `z = 17.611658 m`, `v_z = -8.724579 m/s`. Écart en `z` à `h = 0.01 s` : `-0.066198 m` ; rapports d'écarts dans `[1.95, 2.05]` pour `h = 0.02, 0.01, 0.005 s`.
+- **Hors domaine** — `d = 0.1 m` à `40 m/s` (`Re > 2e5`) : le pas est refusé et l'état conservé.
+
+Références calculées en Python le 27 novembre 2026, avant l'implémentation.
+
+## Poussée d'Archimède
+
+Voir la [fiche](../knowledge/physics/mechanics/buoyancy.md). `ρ_f = 1000 kg/m³`, `g = 9.81 m/s²`, départ au repos à l'origine.
+
+- **Équilibre** — `m = 1 kg`, `V = 1 L`, 100 pas de 0.01 s : position et vitesse nulles à `1e-12` près.
+- **Montée** — `m = 0.5 kg`, `V = 1 L`, `h = 0.01 s`, `T = 1 s` : `v_z = 9.81 m/s`, `z = 4.95405 m` (valeur d'Euler semi-implicite), à `1e-10` près.
+- **Énergie potentielle** — `V = 1 L`, `z = 2 m` : `U = -19.62 J` à `1e-12` près.
+- **Sédimentation** (`μ = 1e-3 Pa·s`, bille à 2650 kg/m³ avec `SphereDrag`) — vitesse limite à `1e-9` en relatif : `0.007956496 m/s` pour `d = 0.1 mm`, `0.734080119 m/s` pour `d = 1 cm`. Calcul Python indépendant du 27 novembre 2026.
+
+## Flottaison
+
+Voir la [fiche](../knowledge/physics/mechanics/buoyancy.md). Eau `ρ_f = 1000 kg/m³`, `g = 9.81 m/s²`, sphère `R = 0.05 m`, surface `z = 0`.
+
+- **Volume immergé** — nul pour un centre à `z ≥ R`, moitié à `z = 0`, entier à `z ≤ -R` (`1e-12` en relatif) ; immergée, même force que `Buoyancy`.
+- **Équilibre** — densité relative 0.5 : `z = 0` ; 0.25 : `z = 2R sin 10° = 0.017364817766693 m`. Reste en place à `1e-12 m` près sur 1000 pas de 1 ms.
+- **Petite oscillation** — densité 0.5, `z₀ = 1e-4 m`, 80 000 pas par période `2π/√(3g/2R)` : `z/z₀ = 0, -1, 0, 1` aux quarts de période, à `1e-4` près.
+- **Grande oscillation** — lâchée à `z = 0.08 m` (hors de l'eau), `h = 1e-4 s`, `20 000` pas : écart d'énergie inférieur à `1e-3` de l'énergie d'oscillation.
+
+## Masse ajoutée
+
+Bulle `d = 0.1 mm`, `ρ = 1.2 kg/m³`, dans l'eau (`μ = 1e-3 Pa·s`), avec gravité et poussée.
+
+- **Départ** — premier pas de `1e-7 s` sans traînée : `a = 19.549537111 m/s²` à `1e-9` en relatif.
+- **Vitesse limite** — avec `SphereDrag`, `h = 1e-5 s`, `1000` pas : `0.004972481712 m/s` à `1e-9` en relatif.
+
+Références calculées en Python le 27 novembre 2026.
 
 ## Entrées invalides
 

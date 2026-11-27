@@ -105,3 +105,73 @@ fn oscillator_scenario() {
         last[5]
     );
 }
+
+#[test]
+fn drag_scenario() {
+    let output = cli(&["quadratic-drag"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 202);
+    let z: f64 = text
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .nth(4)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Altitude à T = 2 s : solution exacte plus écart attendu à h = 0.01 s.
+    assert!((z - 16.86248384471859).abs() <= 1e-9, "z = {z}");
+}
+
+#[test]
+fn sphere_drag_scenario() {
+    let output = cli(&["sphere-drag"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let z: f64 = text
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .nth(4)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((z - 17.545459572964255).abs() <= 1e-9, "z = {z}");
+}
+
+#[test]
+fn water_sink_scenario() {
+    let output = cli(&["water-sink"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let z: f64 = text
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .nth(4)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((z + 0.6739980294517574).abs() <= 1e-9, "z = {z}");
+}
+
+#[test]
+fn float_scenario() {
+    let output = cli(&["float"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let z: f64 = text
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .nth(4)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((z + 0.008968709379012728).abs() <= 1e-9, "z = {z}");
+}

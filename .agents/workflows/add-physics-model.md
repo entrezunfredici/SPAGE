@@ -1,5 +1,6 @@
 # Ajouter un modèle physique
 
+0. Se renseigner auprès de sources académiques selon les [règles de recherche](../rules/research.md).
 1. Fixer le phénomène, le référentiel, les unités SI, les échelles pertinentes, les hypothèses et le domaine de validité. Définir les conditions initiales et aux limites.
 2. Documenter les équations et chaque symbole dans une fiche sous `knowledge/physics/`. Lier les sources et identifier le module qui portera le modèle.
 3. Choisir la représentation numérique, l'ordre des opérations et le pas ou son contrôle. Identifier les risques d'instabilité, les quantités dont la conservation est applicable et les erreurs d'entrée à gérer.

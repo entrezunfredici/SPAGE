@@ -9,7 +9,11 @@ use std::process::ExitCode;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{DVec3, ForceModel, Particle, Simulation, SimulationError};
-use physics_dynamics::{LinearSpring, Stiffness, UniformGravity};
+use physics_dynamics::{
+    Buoyancy, Density, Diameter, DynamicViscosity, FloatingSphere, Fluid, LinearSpring,
+    QuadraticDrag, QuadraticDragCoefficient, SphereDrag, Stiffness, SurfaceHeight, UniformGravity,
+    Volume,
+};
 
 const USAGE: &str = "\
 Usage : simulation-cli <scénario> [options]
@@ -19,17 +23,25 @@ Scénarios :
   free-fall     chute sans vitesse initiale depuis 30 m
   projectile    lancer sans traînée
   oscillator    ressort de période 1 s pour 1 kg, depuis x = 1 m
+  quadratic-drag  chute depuis 30 m, traînée quadratique c = 0.1 kg/m
+  sphere-drag     balle de ping-pong dans l'air depuis 30 m (2.7 g, 4 cm),
+                  traînée selon le nombre de Reynolds
+  water-sink      bille de 1 cm (2650 kg/m³) coulant dans l'eau
+  float           sphère de 10 cm à demi-densité, lâchée 2 cm au-dessus de
+                  son équilibre (sans amortissement)
 
 Options :
   --dt <s>         pas de temps fixe
   --steps <n>      nombre de pas
-  --mass <kg>      masse (1 par défaut)
+  --mass <kg>      masse (défaut propre au scénario, 1 sauf sphères)
   --out <fichier>  fichier CSV, écrasé s'il existe (sortie standard par défaut)
   -h, --help       cette aide
 ";
 
 const HEADER: &str = "step,time_s,x_m,y_m,z_m,vx_m_per_s,vy_m_per_s,vz_m_per_s";
 const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+/// Volume d'une bille de 1 cm de diamètre, en m³.
+const BEAD_VOLUME: f64 = std::f64::consts::PI / 6.0 * 1e-6;
 
 /// Lois actives d'un scénario.
 #[derive(Clone, Copy)]
@@ -37,13 +49,56 @@ enum Forces {
     None,
     Gravity,
     Spring,
+    GravityAndQuadraticDrag,
+    GravityAndSphereDrag,
+    SinkingInWater,
+    Floating,
+}
+
+fn gravity() -> Result<Box<dyn ForceModel>, SimulationError> {
+    Ok(Box::new(UniformGravity::new(Acceleration(GRAVITY))?))
 }
 
 impl Forces {
     fn models(self) -> Result<Vec<Box<dyn ForceModel>>, SimulationError> {
         Ok(match self {
             Self::None => Vec::new(),
-            Self::Gravity => vec![Box::new(UniformGravity::new(Acceleration(GRAVITY))?)],
+            Self::Gravity => vec![gravity()?],
+            Self::GravityAndQuadraticDrag => vec![
+                gravity()?,
+                Box::new(QuadraticDrag::new(QuadraticDragCoefficient(0.1))?),
+            ],
+            Self::GravityAndSphereDrag => {
+                let air = Fluid {
+                    density: Density(1.2),
+                    viscosity: DynamicViscosity(1.8e-5),
+                };
+                vec![gravity()?, Box::new(SphereDrag::new(air, Diameter(0.04))?)]
+            }
+            Self::SinkingInWater => {
+                let water = Fluid {
+                    density: Density(1000.0),
+                    viscosity: DynamicViscosity(1.0e-3),
+                };
+                vec![
+                    gravity()?,
+                    Box::new(Buoyancy::new(
+                        water.density,
+                        Volume(BEAD_VOLUME),
+                        Acceleration(GRAVITY),
+                    )?),
+                    Box::new(SphereDrag::new(water, Diameter(0.01))?),
+                ]
+            }
+            Self::Floating => vec![
+                gravity()?,
+                Box::new(FloatingSphere::new(
+                    Density(1000.0),
+                    Diameter(0.1),
+                    SurfaceHeight(0.0),
+                    Acceleration(GRAVITY),
+                )?),
+            ],
             Self::Spring => vec![Box::new(LinearSpring::new(
                 Position(DVec3::ZERO),
                 Stiffness(TAU * TAU),
@@ -87,13 +142,48 @@ fn scenario(name: &str) -> Option<Config> {
             100,
         ),
         "oscillator" => (DVec3::X, DVec3::ZERO, Forces::Spring, 0.01, 100),
+        "quadratic-drag" => (
+            DVec3::new(0.0, 0.0, 30.0),
+            DVec3::ZERO,
+            Forces::GravityAndQuadraticDrag,
+            0.01,
+            200,
+        ),
+        "sphere-drag" => (
+            DVec3::new(0.0, 0.0, 30.0),
+            DVec3::ZERO,
+            Forces::GravityAndSphereDrag,
+            0.01,
+            200,
+        ),
+        "water-sink" => (
+            DVec3::ZERO,
+            DVec3::ZERO,
+            Forces::SinkingInWater,
+            0.001,
+            1000,
+        ),
+        "float" => (
+            DVec3::new(0.0, 0.0, 0.02),
+            DVec3::ZERO,
+            Forces::Floating,
+            0.001,
+            1000,
+        ),
         _ => return None,
+    };
+    let mass = match forces {
+        Forces::GravityAndSphereDrag => 0.0027,
+        Forces::SinkingInWater => 2650.0 * BEAD_VOLUME,
+        // Moitié de la masse d'eau d'une sphère de 10 cm.
+        Forces::Floating => 500.0 * std::f64::consts::PI / 6.0 * 1e-3,
+        _ => 1.0,
     };
     Some(Config {
         position,
         velocity,
         forces,
-        mass: 1.0,
+        mass,
         time_step,
         steps,
         out: None,

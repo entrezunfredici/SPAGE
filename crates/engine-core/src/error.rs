@@ -15,6 +15,8 @@ pub enum SimulationError {
     NonFiniteStep(u64),
     /// Le compteur de pas ne peut plus avancer.
     StepCountOverflow,
+    /// Un modèle sort de son domaine de validité au pas visant l'indice donné.
+    OutOfValidity(u64, &'static str),
 }
 
 impl fmt::Display for SimulationError {
@@ -34,6 +36,9 @@ impl fmt::Display for SimulationError {
                 write!(f, "le pas {step} produirait une valeur non finie")
             }
             Self::StepCountOverflow => write!(f, "compteur de pas saturé"),
+            Self::OutOfValidity(step, limit) => {
+                write!(f, "pas {step} hors du domaine de validité : {limit}")
+            }
         }
     }
 }

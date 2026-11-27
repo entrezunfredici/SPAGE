@@ -1,4 +1,4 @@
-use crate::quantities::{Energy, Force, Time};
+use crate::quantities::{Energy, Force, Mass, Time};
 use crate::{ForceModel, Particle, SimulationError, semi_implicit_euler};
 
 /// Possède l'état courant, compte les pas et les valide.
@@ -36,6 +36,13 @@ impl Simulation {
             .checked_add(1)
             .ok_or(SimulationError::StepCountOverflow)?;
 
+        // Aucune force n'est évaluée hors du domaine de son modèle.
+        for model in &self.forces {
+            model
+                .check_validity(&self.particle)
+                .map_err(|limit| SimulationError::OutOfValidity(step, limit))?;
+        }
+
         let time = self.time();
         let total: Force = self
             .forces
@@ -46,7 +53,7 @@ impl Simulation {
         let (position, velocity) = semi_implicit_euler(
             self.particle.position(),
             self.particle.velocity(),
-            total / mass,
+            total / self.inertia(),
             self.time_step,
         );
 
@@ -57,6 +64,14 @@ impl Simulation {
             .map_err(|_| SimulationError::NonFiniteStep(step))?;
         self.step = step;
         Ok(())
+    }
+
+    /// Masse de la particule augmentée des masses ajoutées par les modèles.
+    pub fn inertia(&self) -> Mass {
+        self.forces
+            .iter()
+            .map(|model| model.added_mass(&self.particle))
+            .fold(self.particle.mass(), |total, added| total + added)
     }
 
     /// Particule dans l'état courant.
@@ -74,14 +89,14 @@ impl Simulation {
         Time(self.step as f64 * self.time_step.0)
     }
 
-    /// Énergie cinétique plus les énergies potentielles que les modèles actifs
-    /// définissent. Ce n'est un bilan complet que si tous en définissent une.
+    /// Énergie cinétique (masses ajoutées comprises) plus les énergies
+    /// potentielles que les modèles actifs définissent. Ce n'est un bilan complet que si tous en définissent une.
     pub fn mechanical_energy(&self) -> Energy {
+        let speed_squared = self.particle.velocity().0.length_squared();
+        let kinetic = Energy(0.5 * self.inertia().0 * speed_squared);
         self.forces
             .iter()
             .filter_map(|model| model.potential_energy(&self.particle))
-            .fold(self.particle.kinetic_energy(), |total, energy| {
-                total + energy
-            })
+            .fold(kinetic, |total, energy| total + energy)
     }
 }

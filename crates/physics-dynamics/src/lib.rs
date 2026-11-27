@@ -1,10 +1,19 @@
-//! Lois de la dynamique de translation : gravité uniforme et ressort linéaire.
+//! Lois de la dynamique de translation : gravité uniforme, ressort linéaire,
+//! traînées, poussée d'Archimède, flottaison et masse ajoutée.
 //!
 //! Chaque loi implémente [`engine_core::ForceModel`]. Les grandeurs propres à ce
 //! domaine sont déclarées ici.
 
+mod added_mass;
+mod buoyancy;
+mod drag;
 mod gravity;
+mod sphere_drag;
 mod spring;
 
+pub use added_mass::SphereAddedMass;
+pub use buoyancy::{Buoyancy, FloatingSphere, SurfaceHeight, Volume};
+pub use drag::{QuadraticDrag, QuadraticDragCoefficient};
 pub use gravity::UniformGravity;
+pub use sphere_drag::{Density, Diameter, DynamicViscosity, Fluid, MAX_REYNOLDS, SphereDrag};
 pub use spring::{LinearSpring, Stiffness};

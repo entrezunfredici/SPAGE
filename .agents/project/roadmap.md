@@ -26,6 +26,18 @@ Ces jalons sont headless : la zone observée est une donnée du scénario. Ils p
 
 G1 demande la V0.3. Les autres domaines définiront leur propre critère d'influence quand ils existeront.
 
+## Fluides
+
+Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces jalons sont headless et demandent la V0.4 pour le couplage avec des objets. Les cas de référence précis sont à fixer à partir des sources avant chaque jalon.
+
+| Jalon | Livrable | Critère de sortie |
+| --- | --- | --- |
+| F0 Étude | Comparaison des méthodes à partir des sources, ADR de choix | Méthode choisie avec ses limites et ses cas de validation |
+| F1 Écoulement | Solveur d'un fluide sans surface libre | Solutions analytiques et cas de référence publiés ; convergence en maillage et en temps |
+| F2 Surface libre | Vagues et surface déformable | Cas publié avec mesures ; conservation de la masse |
+| F3 Couplage | Action réciproque entre fluide et corps | Oscillation d'une sphère flottante comparée aux mesures de Kramer et al. (2021) |
+| F4 Paliers Optimix | Choix du niveau de modèle et raccords | Écart avec SimulMax sous un seuil fixé ; gain mesuré |
+
 ## Rendu et interaction
 
 | Jalon | Livrable | Critère de sortie |
@@ -41,10 +53,10 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | --- | --- |
 | Matériaux et déformations | Élasticité linéaire |
 | Thermodynamique | Conduction avec solution analytique |
-| Fluides | Un écoulement simple de référence |
 | Couplage multiphysique | Échange entre deux solveurs déjà validés |
 | Électromagnétisme | Charge dans des champs uniformes |
 | Relativité | Modèles relativistes spécialisés, après le jalon G1 |
+| Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |
 | Rendu avancé | Matériaux, éclairage, lancer de rayons |
 | Moteur de jeu | Ressources, gameplay, éditeur |
 

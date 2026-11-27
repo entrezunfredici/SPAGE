@@ -16,13 +16,19 @@ En cours. Critère de sortie : voir la [feuille de route](roadmap.md).
 - [x] Moteur central et grandeurs typées
 - [x] Calculer la force à partir de l'état (gravité, ressort)
 - [x] Oscillateur harmonique : convergence au quart de période, énergie, grandeur conservée
-- [ ] Fiche et cas de référence pour la traînée
-- [ ] Traînée implémentée et vérifiée
+- [x] Fiche et cas de référence pour la traînée
+- [x] Traînée quadratique à coefficient constant
+- [x] Traînée d'une sphère selon le nombre de Reynolds, avec domaine de validité
+- [x] Poussée d'Archimède (corps entièrement immergé)
+- [x] Flottaison d'une sphère (surface calme, sans amortissement)
+- [x] Masse ajoutée d'une sphère entièrement immergée
 - [ ] Comparaison d'intégrateurs
 - [x] Scénario `oscillator` dans le CLI
-- [ ] Scénario de traînée dans le CLI
+- [x] Scénarios `quadratic-drag` et `sphere-drag` dans le CLI
 
-**Prochaine étape :** la fiche de la traînée et ses cas de référence.
+**Prochaine étape :** la comparaison d'intégrateurs, dernière case avant de clore la V0.2.
+
+**À faire à la clôture (étape macro) :** mettre à jour le README, la feuille de route et l'historique.
 
 ## Ce qui existe
 
@@ -30,17 +36,20 @@ En cours. Critère de sortie : voir la [feuille de route](roadmap.md).
 | --- | --- |
 | Outils | Rust 1.100.0, fixé par `rust-toolchain.toml`, avec rustfmt et Clippy |
 | Workspace | `crates/engine-core`, `crates/physics-dynamics` et `apps/simulation-cli`, dépendance `glam` 0.34.3 |
-| Moteur | Particule, gravité uniforme, ressort linéaire, Euler semi-implicite à pas fixe, validation des entrées et des pas |
-| CLI | Scénarios `free-motion`, `free-fall`, `projectile`, `oscillator`, export CSV. Conditions initiales fixées par scénario ; `--dt`, `--steps`, `--mass` et `--out` réglables |
+| Moteur | Particule, gravité uniforme, ressort linéaire, traînées (quadratique et sphère), poussée d'Archimède, flottaison d'une sphère, masse ajoutée, Euler semi-implicite à pas fixe, validation des entrées et des pas |
+| CLI | Scénarios `free-motion`, `free-fall`, `projectile`, `oscillator`, `quadratic-drag`, `sphere-drag`, `water-sink`, `float`, export CSV. Conditions initiales fixées par scénario ; `--dt`, `--steps`, `--mass` et `--out` réglables |
 | Jalons terminés | V0.0 et V0.1 |
 
 ## Dernières vérifications
 
-- 26 novembre 2026, local (Windows), après la création d'`engine-core` : formatage, Clippy et 17 tests réussis, dont 2 exemples de documentation.
-- Intégration continue : dernière exécution vérifiée sur le commit `init`, antérieur à `engine-core`.
+- 27 novembre 2026, local (Windows), après la traînée : formatage, Clippy et 44 tests réussis, dont 2 exemples de documentation. Pas encore vérifié en intégration continue.
+- Intégration continue : exécution réussie sur le commit `[WIP] core` (`6b775a7`), qui contient `engine-core`.
 - Aucun benchmark.
 
 ## Notes en cours
+
+- Formes : le responsable du projet y reviendra ; rien n'est décidé ni écrit.
+- Flottaison à amortir : probablement surtout par rayonnement de vagues (à confirmer). Piste P1 : Hulme (1982) ; validation : Kramer et al. (2021). La simulation du fluide est planifiée ([ADR 0011](../design/adr/0011-fluid-simulation.md)).
 
 - L'intégrateur reçoit une accélération déjà calculée ; une méthode comme Verlet devra la réévaluer en cours de pas.
 - Avant la V0.3, décider par un ADR comment représenter plusieurs corps, groupables par référentiel, avec un niveau de détail ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)).

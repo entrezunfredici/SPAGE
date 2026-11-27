@@ -52,13 +52,16 @@ spage/
 │   │   ├── architecture.md           # Frontières et dépendances entre modules
 │   │   ├── testing.md                # Stratégie de tests et critères d'acceptation
 │   │   ├── numerical-accuracy.md     # Unités, tolérances, convergence, stabilité
-│   │   └── performance.md            # Benchmark, profiling, allocations
+│   │   ├── performance.md            # Benchmark, profiling, allocations
+│   │   └── research.md               # Recherche et citation de sources académiques
 │   ├── knowledge/
 │   │   └── physics/
 │   │       ├── mechanics/
 │   │       │   ├── newton-laws.md
 │   │       │   ├── free-fall.md
-│   │       │   └── harmonic-oscillator.md
+│   │       │   ├── harmonic-oscillator.md
+│   │       │   ├── drag.md
+│   │       │   └── buoyancy.md
 │   │       └── numerical-methods/
 │   │           └── time-integration.md
 │   ├── design/
@@ -71,7 +74,11 @@ spage/
 │   │       ├── 0004-math-library.md
 │   │       ├── 0005-rendering-and-light.md
 │   │       ├── 0006-central-engine.md
-│   │       └── 0007-reference-frames-and-simulation-modes.md
+│   │       ├── 0007-reference-frames-and-simulation-modes.md
+│   │       ├── 0008-procedural-world.md
+│   │       ├── 0009-drag-and-validity.md
+│   │       ├── 0010-added-mass.md
+│   │       └── 0011-fluid-simulation.md
 │   ├── workflows/
 │   │   ├── implement-feature.md      # Processus de réalisation d'une fonctionnalité
 │   │   └── add-physics-model.md      # Ajout et validation d'un nouveau modèle
@@ -149,6 +156,7 @@ apps/
 8. **Pas de code `unsafe` sans décision explicite**, audit du contrat de sûreté et tests adaptés.
 9. **Éviter les dépendances circulaires.** Les couches de plus haut niveau utilisent les couches fondamentales, pas l'inverse.
 10. **Documenter au bon niveau.** Étape micro : seulement `current-state.md`. Étape macro (jalon terminé ou décision durable) : aussi la documentation générale. Une équation, une hypothèse physique ou une tolérance modifiée est corrigée immédiatement. Définitions dans [`current-state.md`](.agents/project/current-state.md).
+11. **Se renseigner auprès de sources académiques et les citer**, y compris pour ce que ces règles ne couvrent pas. Voir [`research.md`](.agents/rules/research.md).
 
 ## 5. Ordre de travail recommandé pour chaque tâche
 

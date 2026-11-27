@@ -10,4 +10,8 @@ L'ambition d'ensemble est volontairement très grande et elle est maintenue. Le 
 
 Le moteur visera deux modes réalistes. **SimulMax** calcule tout et reste la référence la plus fidèle. **Optimix** ne calcule que l'essentiel, selon la distance et l'influence des objets, avec un écart borné et mesuré par rapport à SimulMax ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)).
 
+Pour les fluides, SimulMax résoudra l'écoulement et son interaction avec les objets ; Optimix choisira parmi plusieurs paliers de modèles ([ADR 0011](../design/adr/0011-fluid-simulation.md)).
+
+Le monde visé est **inventé et généré de façon procédurale**, avec des planètes régies par des lois réalistes ([ADR 0008](../design/adr/0008-procedural-world.md)).
+
 Voir la [feuille de route locale](roadmap.md) et la [présentation générale](../../README.md).

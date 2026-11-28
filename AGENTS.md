@@ -64,6 +64,8 @@ spage/
 │   │       │   ├── buoyancy.md
 │   │       │   ├── contacts.md
 │   │       │   ├── rotation.md
+│   │       │   ├── reference-frames.md
+│   │       │   ├── sleeping.md
 │   │       │   └── structures.md
 │   │       └── numerical-methods/
 │   │           └── time-integration.md

@@ -36,5 +36,7 @@
 - Fixations et rupture des liaisons, 92 matériaux ([ADR 0019](../design/adr/0019-structures.md)), puis rupture dans les pièces.
 - Enseignement : une correction « physique » trop large (bilan d'énergie sur tous les contacts) a figé des corps en l'air ; c'est un essai de l'auteur qui l'a révélé, pas les tests.
 - Enseignement : comparer au vol **exact**, pas à celui de l'intégrateur, sinon son erreur est imputée au contact et immobilise les corps.
+- V0.4 terminée en local : référentiel accéléré ou en rotation, forces fictives comparées au calcul inertiel.
+- Enseignement : au premier relevé, le lag à la casse venait de la résolution des contacts, pas de la fracture elle-même ; mesurer a évité d'optimiser la mauvaise partie.
 
 Ajouter ici les jalons et enseignements qui restent utiles à la compréhension du projet. Git conserve le détail des changements.

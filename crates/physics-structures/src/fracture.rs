@@ -298,19 +298,35 @@ pub(crate) fn section(cut: &Cut, mass: f64, motion: &Motion, actions: &[Spread])
     }
 }
 
-/// Coupe la plus sollicitée et son taux de travail.
+/// Taux de travail à atteindre pour que la fissure puisse **aussi** payer sa
+/// surface ; jamais sous 1.
+///
+/// L'énergie élastique d'une pièce en flexion, `σ² V / (6 E)`, doit atteindre
+/// `G A`, avec `G = K² / E`. Pour `σ = u f_t`, cela donne `u² ≥ 6 l A / V`, où
+/// `l = (K / f_t)²` : la raideur `E` disparaît.
+/// `volume / aire` est la longueur de la pièce en travers de la coupe : plus
+/// elle est courte, plus il faut forcer.
+pub(crate) fn energy_threshold(cut: &Cut, volume: f64, length: f64) -> f64 {
+    let area = 4.0 * cut.half[0] * cut.half[1];
+    (6.0 * length * area / volume).sqrt().max(1.0)
+}
+
+/// Coupe la plus proche de céder et son taux : au-delà de 1, la résistance est
+/// dépassée **et** l'énergie suffit.
 pub(crate) fn weakest(
     cuts: &[Cut],
     mass: f64,
     motion: &Motion,
     actions: &[Spread],
     strength: &Strength,
+    (volume, length): (f64, f64),
 ) -> Option<(usize, f64)> {
     cuts.iter()
         .enumerate()
         .map(|(index, cut)| {
             let effort = section(cut, mass, motion, actions);
-            (index, utilization(&effort, cut.half, strength))
+            let stress = utilization(&effort, cut.half, strength);
+            (index, stress / energy_threshold(cut, volume, length))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
@@ -350,6 +366,21 @@ mod tests {
         }
         // 10 cm d'épaisseur : une seule coupe laisse au moins 5 cm de chaque côté.
         assert_eq!(cuts.iter().filter(|c| c.axis == 2).count(), 1);
+    }
+
+    #[test]
+    fn a_shorter_piece_needs_more_stress_to_crack() {
+        // Pavés de section 0,2 × 0,1 m, coupés au milieu de leur longueur ;
+        // longueur caractéristique 0,1 m : seuil √(0,6 / L), au moins 1.
+        for (length, expected) in [(2.4, 1.0), (0.6, 1.0), (0.3, 2.0_f64.sqrt()), (0.15, 2.0)] {
+            let cuts = cuts(&block(DVec3::new(length / 2.0, 0.1, 0.05)));
+            let middle = cuts
+                .iter()
+                .find(|c| c.axis == 0 && c.at.abs() <= 1e-9)
+                .unwrap();
+            let found = energy_threshold(middle, length * 0.02, 0.1);
+            assert!((found - expected).abs() <= 1e-9, "{length} : {found}");
+        }
     }
 
     #[test]

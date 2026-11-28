@@ -1,6 +1,6 @@
 # ADR 0007 — Référentiels et modes de simulation
 
-- **Statut** — principe accepté, conception détaillée à faire ; rien n'est implémenté
+- **Statut** — principe accepté ; référentiel implémenté (V0.4), modes à concevoir
 - **Date** — 26 novembre 2026
 
 ## Contexte
@@ -47,3 +47,7 @@ Le découpage en chunks n'est pas retenu comme décision. Un découpage spatial 
 ## Conséquences
 
 La représentation de plusieurs corps (avant la V0.3) doit permettre de les regrouper par référentiel et de leur attribuer un niveau de détail, sans implémenter ces mécanismes d'avance.
+
+## Mise en œuvre des référentiels (28 novembre 2026)
+
+Une simulation s'exprime dans **un** repère au mouvement imposé ([fiche](../../knowledge/physics/mechanics/reference-frames.md)). Plusieurs référentiels dans un même monde et le passage d'un corps de l'un à l'autre restent à concevoir.

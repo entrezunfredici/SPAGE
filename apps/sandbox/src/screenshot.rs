@@ -9,14 +9,14 @@ use crate::build::{Brush, Mode};
 use crate::camera::Camera;
 use crate::hud;
 use crate::render::{Frame, Renderer};
-use crate::scene::Scene;
+use crate::scene::View;
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 540;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 pub fn save(
-    scene: &Scene,
+    scene: &View,
     camera: &Camera,
     brush: &Brush,
     help: bool,
@@ -75,7 +75,7 @@ pub fn save(
         quads: &quads,
         size: (WIDTH, HEIGHT),
     };
-    renderer.draw(&queue, &mut encoder, &view, &frame);
+    renderer.draw(&device, &queue, &mut encoder, &view, &frame);
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {

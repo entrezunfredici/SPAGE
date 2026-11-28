@@ -3,7 +3,7 @@
 
 use glam::{DVec2, DVec3};
 
-use crate::geometry::{self, Piece};
+use crate::geometry::{Gap, Piece};
 use crate::mass::convex_polygon;
 
 #[derive(Debug, Clone, Copy)]
@@ -133,8 +133,8 @@ fn face_normal(face: &[DVec3], towards: DVec3) -> DVec3 {
 }
 
 /// `None` si les pièces sont plus éloignées que `margin`, ou sont deux plans.
-pub(crate) fn manifold(a: Piece<'_>, b: Piece<'_>, margin: f64) -> Option<Manifold> {
-    let gap = geometry::gap(a, b)?;
+/// `gap` est l'écart entre ces deux pièces ([`crate::geometry::gap`]).
+pub(crate) fn manifold(gap: Gap, a: Piece<'_>, b: Piece<'_>, margin: f64) -> Option<Manifold> {
     if gap.distance > margin {
         return None;
     }

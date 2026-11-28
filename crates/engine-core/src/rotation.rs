@@ -40,6 +40,28 @@ impl Spin {
         }
     }
 
+    /// Avance d'un pas dans un repère en rotation, `momentum` valant `I ω`
+    /// pour la vitesse angulaire `ω` **relative au repère**.
+    ///
+    /// La rotation est calculée dans le repère inertiel aligné avec le repère
+    /// au début du pas, puis ramenée dans les axes de la fin : `start` et `end`
+    /// sont la vitesse angulaire du repère au début et à la fin du pas,
+    /// `change` le passage d'axes.
+    pub(crate) fn turn_in_frame(
+        &mut self,
+        time_step: f64,
+        (start, end): (DVec3, DVec3),
+        change: DQuat,
+    ) {
+        let inverse = self.inverse_inertia;
+        let inertia = |orientation| world_inverse(orientation, inverse).inverse();
+        // Moment cinétique absolu.
+        self.momentum += inertia(self.orientation) * start;
+        self.turn(time_step);
+        self.orientation = (change * self.orientation).normalize();
+        self.momentum = change * self.momentum - inertia(self.orientation) * end;
+    }
+
     /// Avance l'orientation à moment cinétique constant.
     ///
     /// Corps d'inertie isotrope : la vitesse angulaire est constante, la

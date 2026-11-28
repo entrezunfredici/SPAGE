@@ -3,7 +3,7 @@
 use physics_structures::{Family, Fixing};
 
 use crate::build::{Brush, Form, Mode};
-use crate::scene::Scene;
+use crate::scene::View;
 
 /// Rectangle en pixels, origine en haut à gauche.
 #[derive(Debug, Clone, Copy)]
@@ -129,7 +129,7 @@ pub struct Status<'a> {
     pub stress: bool,
 }
 
-pub fn lines(scene: &Scene, status: &Status<'_>) -> Vec<String> {
+pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
     let brush = status.brush;
     let volume = brush.model().map_or(0.0, |m| m.volume);
     let size = brush.size;
@@ -196,7 +196,8 @@ pub fn lines(scene: &Scene, status: &Status<'_>) -> Vec<String> {
                 "CLIC DROIT: POSER   CLIC GAUCHE: RETIRER   CLIC MOLETTE: PIPETTE",
                 "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
-                "ZQSD ESPACE MAJ: BOUGER   1 2 3 4: SCENES",
+                "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
+                "1 2 3 4: SCENES",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
             ]
             .map(String::from),
@@ -231,7 +232,7 @@ mod tests {
     use physics_structures::MATERIALS;
 
     use super::*;
-    use crate::scene::Kind;
+    use crate::scene::{Kind, Scene};
 
     #[test]
     fn every_character_of_the_display_has_a_glyph() {
@@ -248,7 +249,7 @@ mod tests {
                 help: true,
                 stress: true,
             };
-            for line in lines(&scene, &status) {
+            for line in lines(&scene.view(), &status) {
                 for c in line.chars() {
                     assert!(c == ' ' || glyph(c) != [0; 7], "{c:?} dans {line}");
                 }

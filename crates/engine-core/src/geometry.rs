@@ -11,6 +11,8 @@ pub(crate) struct Piece<'a> {
     pub(crate) shape: &'a dyn Shape,
     pub(crate) center: DVec3,
     pub(crate) rotation: DQuat,
+    /// [`extent`] de la forme, calculé une seule fois par l'appelant.
+    pub(crate) size: f64,
 }
 
 impl Piece<'_> {
@@ -80,11 +82,15 @@ impl Bounds {
     }
 }
 
-/// Longueur de référence d'une paire, pour des tolérances sans échelle fixe.
-pub(crate) fn scale(a: &dyn Shape, b: &dyn Shape) -> f64 {
-    let size = Bounds::of(a, DQuat::IDENTITY)
-        .size()
-        .min(Bounds::of(b, DQuat::IDENTITY).size());
+/// Demi-plus-grand côté d'une forme dans son repère ; infini pour un plan.
+pub(crate) fn extent(shape: &dyn Shape) -> f64 {
+    Bounds::of(shape, DQuat::IDENTITY).size()
+}
+
+/// Longueur de référence d'une paire, pour des tolérances sans échelle fixe, à
+/// partir des [`extent`] des deux formes.
+pub(crate) fn scale(a: f64, b: f64) -> f64 {
+    let size = a.min(b);
     if size.is_finite() && size > 0.0 {
         size
     } else {
@@ -119,7 +125,7 @@ fn convex_gap(a: Piece<'_>, b: Piece<'_>) -> Option<Gap> {
     b.shape.support(DVec3::X)?;
     // Support de la différence de Minkowski A - B.
     let support = |direction: DVec3| offset + a.support(direction) - b.support(-direction);
-    let size = scale(a.shape, b.shape);
+    let size = scale(a.size, b.size);
     let radii = a.shape.rounding() + b.shape.rounding();
     Some(match gjk(&support, offset, size) {
         Ok(closest) => Gap {
@@ -417,7 +423,7 @@ fn spheres(d: DVec3, radii: f64, motion: DVec3) -> Option<(f64, f64)> {
 /// est une fonction convexe du chemin parcouru ; avancer de `distance / vitesse
 /// de rapprochement` ne dépasse donc jamais le premier contact.
 fn advance(a: Piece<'_>, b: Piece<'_>, motion: DVec3) -> Option<(f64, f64)> {
-    let tolerance = 1e-9 * scale(a.shape, b.shape);
+    let tolerance = 1e-9 * scale(a.size, b.size);
     let mut fraction = 0.0;
     let mut rate = 0.0;
     for _ in 0..64 {
@@ -452,6 +458,7 @@ pub fn shape_gap(
         shape,
         center,
         rotation,
+        size: extent(shape),
     };
     gap(piece(a), piece(b)).map(|gap| (gap.distance, gap.normal))
 }
@@ -477,6 +484,7 @@ mod tests {
             shape,
             center,
             rotation: DQuat::IDENTITY,
+            size: extent(shape),
         }
     }
 

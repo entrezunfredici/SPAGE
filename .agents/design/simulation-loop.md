@@ -6,7 +6,7 @@ La simulation démarre à l'état `S₀` au temps `t₀ = 0 s`. La V0.1 utilise 
 
 ## Ordre d'un pas
 
-1. Lire l'état courant, vérifier le domaine de validité de chaque modèle, additionner les forces des modèles actifs au début du pas et diviser par la masse augmentée des masses ajoutées pour obtenir l'accélération.
+1. Lire l'état courant, vérifier le domaine de validité de chaque modèle, additionner les forces des modèles actifs au début du pas et diviser par la masse augmentée des masses ajoutées pour obtenir l'accélération. Dans un [référentiel non inertiel](../knowledge/physics/mechanics/reference-frames.md), ajouter les accélérations fictives.
 2. Avancer la vitesse et la position selon la [méthode choisie](../knowledge/physics/numerical-methods/time-integration.md), Verlet vitesse par défaut.
 3. Si la méthode demande une autre évaluation, répéter le point 1 sur l'état intermédiaire.
 4. Ajouter les couples au moment cinétique, appliquer les contacts (appuis, chocs, groupes serrés), faire tourner les corps puis écarter les recouvrements ([détail](../knowledge/physics/mechanics/contacts.md)). Valider le résultat de **tous** les corps, puis avancer ensemble leurs états et le compteur. Si le calcul échoue, le noyau conserve le dernier état complet et renvoie une erreur.

@@ -2,6 +2,7 @@
 //! Il ne fait que lire la scène ; la simulation ignore son existence.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 
@@ -11,7 +12,9 @@ use crate::mesh::{self, Vertex};
 use crate::scene::Drawn;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const MAX_INSTANCES: u64 = 256;
+/// Places réservées au départ pour les instances ; la mémoire grandit ensuite
+/// avec le nombre de corps.
+const FIRST_INSTANCES: u64 = 256;
 /// Rectangles du texte à l'écran.
 const MAX_QUADS: u64 = 12_000;
 const SKY: wgpu::Color = wgpu::Color {
@@ -118,6 +121,16 @@ fn buffer(
     });
     queue.write_buffer(&buffer, 0, data);
     buffer
+}
+
+/// Tampon pour `count` instances.
+fn instance_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("instances"),
+        size: count * size_of::<Instance>() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 impl Renderer {
@@ -254,12 +267,7 @@ impl Renderer {
                 count: vertices.len() as u32,
             })
             .collect();
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: MAX_INSTANCES * size_of::<Instance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let instances = instance_buffer(device, FIRST_INSTANCES);
         Self {
             pipeline,
             globals,
@@ -279,11 +287,12 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        fragments: &BTreeMap<u64, Vec<Vertex>>,
+        fragments: &BTreeMap<u64, Arc<[Vertex]>>,
     ) {
         self.fragments
             .retain(|number, _| fragments.contains_key(number));
         for (&number, vertices) in fragments {
+            let vertices: &[Vertex] = vertices;
             if !vertices.is_empty() {
                 self.fragments.entry(number).or_insert_with(|| Geometry {
                     buffer: buffer(
@@ -304,7 +313,8 @@ impl Renderer {
 
     /// Dessine le sol, les corps, l'aperçu, puis le texte par-dessus.
     pub fn draw(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
@@ -345,7 +355,10 @@ impl Renderer {
         let ground = instances.len() as u32;
         instances.push(instance(Mat4::IDENTITY, [0.42, 0.47, 0.36], CHECKER));
         ranges.push((ground, ground + 1));
-        instances.truncate(MAX_INSTANCES as usize);
+        let needed = instances.len() as u64;
+        if needed * size_of::<Instance>() as u64 > self.instances.size() {
+            self.instances = instance_buffer(device, needed.next_power_of_two());
+        }
         queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&instances));
 
         // Pixels vers coordonnées de l'écran, `y` vers le bas.
@@ -381,10 +394,8 @@ impl Renderer {
                 }
             }
             for (geometry, index) in pieces {
-                if index < MAX_INSTANCES as u32 {
-                    pass.set_vertex_buffer(0, geometry.buffer.slice(..));
-                    pass.draw(0..geometry.count, index..index + 1);
-                }
+                pass.set_vertex_buffer(0, geometry.buffer.slice(..));
+                pass.draw(0..geometry.count, index..index + 1);
             }
         }
         if !text.is_empty() {

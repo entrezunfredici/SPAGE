@@ -55,6 +55,34 @@ pub struct Material {
 }
 
 impl Material {
+    /// Ténacité `K_Ic` en Pa·√m, et vrai si elle est **estimée**. Voir la
+    /// fiche pour les valeurs lues.
+    pub fn fracture_toughness(&self) -> (f64, bool) {
+        let (megapascals, estimated) = match self.name {
+            // Milieu de l'intervalle 0,2 à 1,4.
+            "BETON" => (0.8, false),
+            "ACIER" => (50.0, false),
+            "ALUMINIUM" => (21.0, false),
+            "ALLIAGE TITANE" => (95.0, false),
+            "ALU 6061" | "ALU 2014" => (27.0, true),
+            _ => match self.family {
+                // Rupture en travers des fibres.
+                Family::Wood => (5.0, true),
+                Family::Stone => (1.0, true),
+                Family::Alloy => (40.0, true),
+                Family::Metal => (30.0, true),
+            },
+        };
+        (megapascals * 1e6, estimated)
+    }
+
+    /// Longueur caractéristique `(K_Ic / f_t)²`, en m : une pièce nettement
+    /// plus petite n'emmagasine pas assez d'énergie pour se fendre à sa
+    /// résistance.
+    pub fn characteristic_length(&self) -> f64 {
+        (self.fracture_toughness().0 / self.strength.tension).powi(2)
+    }
+
     /// Matériau de ce nom.
     pub fn named(name: &str) -> Option<&'static Material> {
         MATERIALS.iter().find(|material| material.name == name)

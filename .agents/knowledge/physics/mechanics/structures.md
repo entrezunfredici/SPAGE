@@ -17,7 +17,33 @@
 - appuis, répartis sur leur étendue, un appui distinct par face et par objet touché ;
 - efforts des fixations, répartis sur leur section.
 
-Le taux de travail est celui des formules ci-dessous, avec la **résistance du matériau** et une section rectangulaire de même aire que la coupe. Au-delà de 1, la pièce **se fend sur ce plan** en deux morceaux qui conservent masse et mouvement ; les fixations suivent le morceau qui les contient. Une section posée à plat sur le sol de part et d'autre ne fléchit pas.
+Le taux de travail est celui des formules ci-dessous, avec la **résistance du matériau** et une section rectangulaire de même aire que la coupe. Quand il dépasse le **seuil d'énergie** (ci-après, 1 pour une grande pièce), la pièce **se fend sur ce plan** en deux morceaux qui conservent masse et mouvement ; les fixations suivent le morceau qui les contient. Une section posée à plat sur le sol de part et d'autre ne fléchit pas.
+
+## Énergie d'une fissure
+
+Dépasser la résistance ne suffit pas : il faut aussi de quoi créer la nouvelle surface (critère de Griffith). Sans cela, les morceaux se refendaient à toutes les tailles.
+
+| Symbole | Grandeur | Unité SI |
+| --- | --- | --- |
+| `K` | Ténacité `K_Ic` | Pa·√m |
+| `E` | Module de Young | Pa |
+| `G = K²/E` | Énergie par unité de surface fissurée (contrainte plane) | J/m² |
+| `V` | Volume de la pièce | m³ |
+| `A` | Aire de la coupe | m² |
+| `l = (K/f_t)²` | Longueur caractéristique | m |
+
+```text
+énergie élastique emmagasinée   U = σ² V / (6 E)      (flexion uniforme)
+condition                       U ≥ G A
+avec σ = u f_t                  u ≥ √(6 l A / V)
+seuil de rupture                max(1, √(6 l A / V))
+```
+
+`V/A` est la longueur de la pièce en travers de la coupe. Le seuil dépasse 1 sous `6 l` : environ `0,49 m` pour le béton, `1,4 m` pour le calcaire, `26 cm` pour le granite, `9 cm` pour le pin et l'acier. **Les petits morceaux résistent donc davantage**, dans le sens de l'effet d'échelle.
+
+Ténacités lues : béton `0,2 à 1,4` (milieu retenu), acier `50` (nuance 4340), aluminium `14 à 28`, alliage de titane `84 à 107` MPa·√m. **Toutes les autres sont estimées** : pierres et brique `1`, bois en travers du fil `5`, alliages d'aluminium `27`, autres alliages `40`, autres métaux `30`.
+
+Limites : la répartition réelle de la contrainte n'est pas toujours une flexion uniforme (le facteur `6` varie) ; l'énergie n'est pas retirée du mouvement, la découpe n'en créant pas ; les métaux très mous (plomb, étain) deviennent presque incassables faute de modèle de pliage.
 
 ## Taux de travail d'une section rectangulaire
 
@@ -71,8 +97,9 @@ Chaque liaison est limitée par le plus faible des matériaux joints.
 - **Pas une règle de construction réelle** : valeurs indicatives, sans coefficient de sécurité, fatigue, concentration de contraintes ni flambement.
 - Cassures **planes**, perpendiculaires aux axes de la pièce, une par pas et par pièce : pas de fissures obliques, d'éclats ni de plasticité (un métal ductile casse comme une pierre, au lieu de plier).
 - Les sphères ne se fendent pas. L'écrasement local sous un contact n'est pas calculé.
+- **Aucune déformation** : ni élastique, ni permanente. Pas de propagation d'onde de choc, de vitesse de déformation ni de défauts aléatoires.
 - Une section non rectangulaire (cylindre, prisme) est approchée.
-- Au plus 160 pièces peuvent exister par fragmentation.
+- Le nombre de pièces n'est pas limité ; une coupe laisse au moins `5 cm` d'épaisseur de chaque côté, ce qui borne la fragmentation d'une pièce.
 - Efforts exacts pour une structure en arbre ; avec des boucles ou plusieurs appuis, répartition approchée.
 - Force d'un choc = impulsion divisée par **10 ms** (hypothèse) ; forces d'appui lissées sur quelques pas.
 - Section d'un contact : recouvrement des faces, mesuré par un rectangle. Arête contre arête : pas de liaison. Contact ponctuel : section de 1 cm².
@@ -88,5 +115,9 @@ Consultées le 28 novembre 2026.
 - [Engineering ToolBox — compression et traction](https://www.engineeringtoolbox.com/compression-tension-strength-d_1352.html), [pierres](https://www.engineeringtoolbox.com/stone-masonry-strength-d_1833.html), [bois](https://www.engineeringtoolbox.com/timber-mechanical-properties-d_1789.html).
 - Wikipédia : [résistance à la traction](https://en.wikipedia.org/wiki/Ultimate_tensile_strength), [densités des éléments](https://en.wikipedia.org/wiki/Densities_of_the_elements_(data_page)), [cisaillement](https://en.wikipedia.org/wiki/Shear_strength), [boulons et vis](https://en.wikipedia.org/wiki/Screw#Mechanical_classifications), [mortier](https://en.wikipedia.org/wiki/Mortar_(masonry)), [soudage à l'électrode](https://en.wikipedia.org/wiki/Shielded_metal_arc_welding), [colle à bois](https://en.wikipedia.org/wiki/Wood_glue).
 - [Annexe nationale chypriote de l'EN 1996-1-1](https://moi.gov.cy/MOI/moiup/moi.nsf/All/05FE06BB537676ACC22585A100430DF8/$file/Cyprus_National_Annex_To_CYS_EN_1996-1-1_2005A1_2012_.pdf), non lue directement.
+
+- Wikipédia : [ténacité](https://en.wikipedia.org/wiki/Fracture_toughness) (tableau des `K_Ic`), [mécanique de la rupture](https://en.wikipedia.org/wiki/Fracture_mechanics) (`G = K²/E` en contrainte plane).
+
+La condition d'énergie combine ces relations avec l'énergie élastique d'une poutre, appliquée sans source consultée ; ce n'est pas un modèle publié tel quel.
 
 La méthode des raideurs et les formules de section sont des résultats classiques de résistance des matériaux, appliqués sans source consultée et vérifiés par des cas de statique.

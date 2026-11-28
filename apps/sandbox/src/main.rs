@@ -5,6 +5,8 @@ mod build;
 mod camera;
 mod hud;
 mod mesh;
+mod physics;
+mod player;
 mod ray;
 mod render;
 mod scene;
@@ -29,6 +31,8 @@ Commandes dans la fenêtre :
   clic molette    reprendre les réglages de la pièce visée
   molette         régler ; Tab maintenu : choisir le réglage
   X G F           efforts en couleur, grille, lancer une boule
+  Ctrl gauche     courir, pour percuter
+  V               corps physique (pousse) ou caméra libre (traverse)
   1 2 3 4         scènes mur, tour, formes, chantier
   Retour / P / H  recommencer / pause / aide
   Échap           libérer la souris, puis quitter
@@ -91,7 +95,13 @@ fn main() -> ExitCode {
             for _ in 0..(seconds / TIME_STEP).round() as u64 {
                 scene.step()?;
             }
-            screenshot::save(&scene, &Camera::new(), &Brush::default(), true, &path)
+            screenshot::save(
+                &scene.view(),
+                &Camera::new(),
+                &Brush::default(),
+                true,
+                &path,
+            )
         }),
         None => app::run(kind, frames),
     };

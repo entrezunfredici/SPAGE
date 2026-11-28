@@ -4,13 +4,15 @@ use glam::{DMat3, DQuat, DVec3};
 
 use crate::balance::{self, Motion};
 use crate::contact::{self, Cache, ContactImpulse, Effort, Log};
+use crate::memo::Gaps;
 use crate::quantities::{Acceleration, Energy, Force, Mass, Position, Time, Velocity};
 use crate::rotation::{Spin, world_inverse};
+use crate::sleep::{Awake, Mover, Placed, Sleeping};
 use crate::solver::Solid;
 use crate::world::World;
 use crate::{
-    BodyId, BodyState, Collider, ContactReport, ForceModel, Integrator, Medium, Particle, Rotation,
-    Shape, SimulationError,
+    BodyId, BodyState, Collider, ContactReport, ForceModel, Integrator, Medium, Particle,
+    ReferenceFrame, Rotation, Shape, SimulationError,
 };
 
 type Models = Vec<Box<dyn ForceModel>>;
@@ -35,13 +37,41 @@ pub struct Simulation {
     fields: Models,
     time_step: Time,
     integrator: Integrator,
+    frame: ReferenceFrame,
     step: u64,
     effort: Effort,
-    /// Impulsions des contacts au repos du dernier pas.
-    resting: Cache,
+    /// Impulsions de contact reprises au pas suivant.
+    cache: Cache,
+    /// Écarts entre pièces déjà calculés.
+    gaps: Gaps,
     report: ContactReport,
     /// Impulsions de contact du dernier pas.
     impulses: Vec<ContactImpulse>,
+    /// Corps endormis ; `None` tant que le sommeil n'est pas demandé.
+    sleep: Option<Sleeping>,
+}
+
+/// Corps endormi pris comme obstacle fixe pendant un pas.
+type Obstacle = (BodyId, DVec3, DQuat, Collider);
+
+/// Corps éveillés qui heurtent, avec le déplacement proposé.
+fn movers(world: &World, next: &[Next]) -> Vec<Mover> {
+    next.iter()
+        .filter_map(|body| {
+            let current = world.particle(body.id)?;
+            Some(Mover {
+                body: Placed {
+                    id: body.id,
+                    collider: world.collider(body.id)?,
+                    position: current.position().0,
+                    orientation: world
+                        .spin(body.id)
+                        .map_or(DQuat::IDENTITY, |s| s.orientation),
+                },
+                end: body.particle.position().0,
+            })
+        })
+        .collect()
 }
 
 /// Refuse une association de modèles et de forme impossible.
@@ -88,11 +118,14 @@ impl Simulation {
             fields: Vec::new(),
             time_step,
             integrator: Integrator::default(),
+            frame: ReferenceFrame::default(),
             step: 0,
             effort: Effort::default(),
-            resting: Cache::new(),
+            cache: Cache::default(),
+            gaps: Gaps::default(),
             report: ContactReport::default(),
             impulses: Vec::new(),
+            sleep: None,
         })
     }
 
@@ -100,6 +133,63 @@ impl Simulation {
     pub fn with_integrator(mut self, integrator: Integrator) -> Self {
         self.integrator = integrator;
         self
+    }
+
+    /// Exprime la simulation dans un repère accéléré ou en rotation (inertiel
+    /// par défaut). Positions, vitesses, orientations et vitesses angulaires
+    /// sont relatives à ce repère, et chaque corps mobile subit les forces
+    /// fictives. L'énergie mécanique est celle vue du repère : elle ne se
+    /// conserve pas en général.
+    ///
+    /// Les modèles à masse ajoutée ou à milieu déclaré sont alors refusés au
+    /// pas suivant : leur forme dans un tel repère n'est pas établie.
+    pub fn set_reference_frame(&mut self, frame: ReferenceFrame) {
+        self.frame = frame;
+        self.wake_all();
+    }
+
+    /// Laisse les groupes de corps immobiles **s'endormir** : ils ne sont plus
+    /// calculés jusqu'à ce que quelque chose les atteigne ou leur retire un
+    /// appui. Désactivé par défaut : c'est une approximation, qui suppose des
+    /// champs constants dans le temps. Les corps portant leurs propres modèles
+    /// et les repères non inertiels n'endorment rien.
+    pub fn use_sleeping(&mut self) {
+        self.sleep.get_or_insert_with(Sleeping::default);
+    }
+
+    /// Vrai si le corps dort.
+    pub fn is_asleep(&self, id: BodyId) -> bool {
+        self.sleep.as_ref().is_some_and(|s| s.is_asleep(id))
+    }
+
+    /// Nombre de corps endormis.
+    pub fn sleeping_bodies(&self) -> usize {
+        self.sleep.as_ref().map_or(0, Sleeping::count)
+    }
+
+    /// Donne une impulsion (N·s) au centre d'un corps mobile entre deux pas, et
+    /// le réveille.
+    pub fn apply_impulse(&mut self, id: BodyId, impulse: DVec3) -> Result<(), SimulationError> {
+        let Some(particle) = self.world.particle(id) else {
+            return Err(SimulationError::IncompatibleModel("corps mobile inconnu"));
+        };
+        let velocity = particle.velocity().0 + impulse / particle.mass().0;
+        let pushed = Particle::new(particle.position(), Velocity(velocity), particle.mass())?;
+        self.wake(id);
+        self.world.set_particle(id, pushed);
+        Ok(())
+    }
+
+    fn wake(&mut self, id: BodyId) {
+        if let Some(sleep) = &mut self.sleep {
+            sleep.wake(id, &mut self.cache);
+        }
+    }
+
+    fn wake_all(&mut self) {
+        if let Some(sleep) = &mut self.sleep {
+            sleep.wake_all(&mut self.cache);
+        }
     }
 
     /// Contacts **interactifs** : au plus `iterations` pour les appuis, et des
@@ -174,6 +264,7 @@ impl Simulation {
         if !angular_velocity.is_finite() {
             return Err(SimulationError::NonFiniteInput("vitesse angulaire"));
         }
+        self.wake(id);
         spin.orientation = orientation.normalize();
         let inertia = world_inverse(spin.orientation, spin.inverse_inertia).inverse();
         spin.momentum = inertia * angular_velocity;
@@ -219,6 +310,7 @@ impl Simulation {
             }
         });
         let spin = spin.filter(|s| s.inverse_inertia.is_finite());
+        self.wake(id);
         self.world.set_shape(id, shape, contact);
         self.world.set_spin(id, spin);
         Ok(())
@@ -235,12 +327,16 @@ impl Simulation {
             )?;
         }
         self.fields.push(field);
+        self.wake_all();
         Ok(())
     }
 
     /// Retire un corps, mobile ou fixe, entre deux pas. Retourne `false` s'il
     /// est inconnu. La conservation de la masse est à la charge de l'appelant.
     pub fn remove_body(&mut self, id: BodyId) -> bool {
+        if let Some(sleep) = &mut self.sleep {
+            sleep.remove(id, &mut self.cache);
+        }
         let removed = self.world.despawn(id);
         if removed {
             self.loads[id.index()].clear();
@@ -261,26 +357,133 @@ impl Simulation {
             return Err(SimulationError::StepCountOverflow);
         }
 
+        let mut gaps = std::mem::take(&mut self.gaps);
+        let done = self.advance_with(step, &mut gaps);
+        self.gaps = gaps;
+        done
+    }
+
+    fn advance_with(&mut self, step: u64, gaps: &mut Gaps) -> Result<(), SimulationError> {
         // Calculer tous les nouveaux états avant d'en écrire un seul.
         let mut next = self
             .world
             .dynamic_ids()
             .into_iter()
+            .filter(|&id| !self.is_asleep(id))
             .map(|id| self.next_state(id, step))
             .collect::<Result<Vec<_>, SimulationError>>()?;
+        // Avec le sommeil, la mémoire des écarts sert avant la résolution.
+        if self.sleep.is_some() {
+            gaps.next_step(self.step_colliders());
+        }
+        // Réveiller ce qui va être atteint, avant de résoudre.
+        let mut obstacles = Vec::new();
+        let mut woken = Vec::new();
+        if let Some(sleep) = &mut self.sleep
+            && sleep.count() > 0
+        {
+            let movers = movers(&self.world, &next);
+            woken = sleep.disturb(&movers, &mut self.cache, gaps);
+        }
+        if !woken.is_empty() {
+            for id in woken {
+                next.push(self.next_state(id, step)?);
+            }
+            next.sort_by_key(|body| body.id);
+        }
+        if let Some(sleep) = &self.sleep
+            && sleep.count() > 0
+        {
+            obstacles = sleep.obstacles(&movers(&self.world, &next));
+        }
+
         let mut report = self.report;
         let mut log = Log::default();
-        let resting = self.resolve_contacts(&mut next, step, &mut report, &mut log)?;
-        for body in next {
+        let cache =
+            self.resolve_contacts(&mut next, &obstacles, step, gaps, &mut report, &mut log)?;
+        for body in &next {
             self.world.set_particle(body.id, body.particle);
             if body.spin.is_some() {
                 self.world.set_spin(body.id, body.spin);
             }
         }
-        self.resting = resting;
+        self.cache = cache;
         self.report = report;
-        self.impulses = log.impulses;
         self.step = step;
+
+        let mut impulses = log.impulses;
+        let kept: Vec<ContactImpulse> = self
+            .sleep
+            .iter()
+            .flat_map(|sleep| sleep.impulses())
+            .collect();
+        self.settle(&next, &impulses, gaps)?;
+        impulses.extend(kept);
+        self.impulses = impulses;
+        Ok(())
+    }
+
+    /// Formes des corps éveillés et fixes, retenues par la mémoire des écarts.
+    fn step_colliders(&self) -> Vec<Collider> {
+        self.world
+            .dynamic_ids()
+            .into_iter()
+            .filter_map(|id| self.world.collider(id))
+            .chain(self.world.static_bodies().into_iter().map(|s| s.2))
+            .collect()
+    }
+
+    /// Endort les groupes devenus immobiles et annule leur vitesse résiduelle.
+    fn settle(
+        &mut self,
+        next: &[Next],
+        impulses: &[ContactImpulse],
+        gaps: &mut Gaps,
+    ) -> Result<(), SimulationError> {
+        if self.sleep.is_none() {
+            return Ok(());
+        }
+        let may_sleep = self.frame.is_inertial();
+        let awake: Vec<Awake> = next
+            .iter()
+            .filter_map(|body| {
+                Some(Awake {
+                    body: Placed {
+                        id: body.id,
+                        collider: self.world.collider(body.id)?,
+                        position: body.particle.position().0,
+                        orientation: body.spin.map_or(DQuat::IDENTITY, |s| s.orientation),
+                    },
+                    velocity: body.particle.velocity().0,
+                    angular: body.spin.map_or(DVec3::ZERO, |s| s.angular_velocity()),
+                    may_sleep: may_sleep && self.loads[body.id.index()].is_empty(),
+                })
+            })
+            .collect();
+        let fixed: Vec<Placed> = self
+            .world
+            .static_bodies()
+            .into_iter()
+            .map(|(id, position, collider)| Placed {
+                id,
+                collider,
+                position: position.0,
+                orientation: DQuat::IDENTITY,
+            })
+            .collect();
+        let h = self.time_step.0;
+        let Some(sleep) = &mut self.sleep else {
+            return Ok(());
+        };
+        for id in sleep.settle(&awake, &fixed, impulses, h, &mut self.cache, gaps) {
+            let particle = self.state(id);
+            let still = Particle::new(particle.position(), Velocity(DVec3::ZERO), particle.mass())?;
+            self.world.set_particle(id, still);
+            if let Some(mut spin) = self.world.spin(id) {
+                spin.momentum = DVec3::ZERO;
+                self.world.set_spin(id, Some(spin));
+            }
+        }
         Ok(())
     }
 
@@ -288,7 +491,9 @@ impl Simulation {
     fn resolve_contacts(
         &self,
         next: &mut [Next],
+        obstacles: &[Obstacle],
         step: u64,
+        gaps: &mut Gaps,
         report: &mut ContactReport,
         log: &mut Log,
     ) -> Result<Cache, SimulationError> {
@@ -323,6 +528,20 @@ impl Simulation {
             owners.push(index);
         }
 
+        // Façon de faire tourner un corps pendant ce pas.
+        let time = self.time();
+        let frame = (!self.frame.is_inertial()).then(|| {
+            let ends = (
+                self.frame.angular_velocity(time),
+                self.frame.angular_velocity(Time(time.0 + h)),
+            );
+            (ends, self.frame.axes_change(time, h))
+        });
+        let turn = |spin: &mut Spin| match frame {
+            Some((ends, change)) => spin.turn_in_frame(h, ends, change),
+            None => spin.turn(h),
+        };
+
         // Vol libre de chaque corps mobile, référence du bilan d'énergie.
         let rotation_energy =
             |spin: Option<Spin>| spin.map_or(0.0, |s| 0.5 * s.angular_velocity().dot(s.momentum));
@@ -337,8 +556,13 @@ impl Simulation {
                 free_position: solid.start + (solid.previous + solid.velocity) * (0.5 * h),
                 free_velocity: solid.velocity,
                 // Mesurée à l'orientation de départ, conservée en vol libre.
+                // Dans un repère en rotation, l'énergie relative change aussi
+                // sans contact : il faut alors faire tourner le corps.
                 free_rotation: rotation_energy(next[index].spin.map(|mut s| {
                     s.orientation = solid.orientation;
+                    if frame.is_some() {
+                        turn(&mut s);
+                    }
                     s
                 })),
                 position: solid.end,
@@ -346,7 +570,7 @@ impl Simulation {
                 rotation: 0.0,
             })
             .collect();
-        let mut resting = Cache::new();
+        let mut cache = Cache::default();
         if !solids.is_empty() {
             for (id, position, collider) in self.world.static_bodies() {
                 solids.push(Solid {
@@ -365,14 +589,38 @@ impl Simulation {
             }
         }
 
+        if self.sleep.is_none() {
+            gaps.next_step(solids.iter().map(|s| s.collider.clone()).collect());
+        }
+
+        // Les dormeurs proches : un décor fixe, à leur orientation.
+        if !solids.is_empty() {
+            for (id, position, orientation, collider) in obstacles {
+                solids.push(Solid {
+                    id: id.index(),
+                    start: *position,
+                    end: *position,
+                    previous: DVec3::ZERO,
+                    velocity: DVec3::ZERO,
+                    orientation: *orientation,
+                    previous_angular: DVec3::ZERO,
+                    angular: DVec3::ZERO,
+                    inverse_mass: 0.0,
+                    inverse_inertia: DMat3::ZERO,
+                    collider: collider.clone(),
+                });
+            }
+        }
+
         // Moment cinétique avant les contacts, pour ne reporter que leur effet.
         let before: Vec<DVec3> = solids.iter().map(|s| s.angular).collect();
         if !solids.is_empty() {
-            resting = contact::solve(
+            cache = contact::solve(
                 &mut solids,
                 h,
                 self.effort.iterations,
-                &self.resting,
+                &self.cache,
+                gaps,
                 report,
                 log,
             );
@@ -387,7 +635,7 @@ impl Simulation {
 
         for body in next.iter_mut() {
             if let Some(spin) = &mut body.spin {
-                spin.turn(h);
+                turn(spin);
             }
         }
 
@@ -397,7 +645,7 @@ impl Simulation {
                     solid.orientation = spin.orientation;
                 }
             }
-            if !contact::separate(&mut solids, self.effort) {
+            if !contact::separate(&mut solids, self.effort, gaps) {
                 report.unconverged_steps += 1;
             }
         }
@@ -431,7 +679,7 @@ impl Simulation {
             )
             .map_err(|_| SimulationError::NonFiniteStep(step, body.id))?;
         }
-        Ok(resting)
+        Ok(cache)
     }
 
     fn next_state(&self, id: BodyId, step: u64) -> Result<Next, SimulationError> {
@@ -507,7 +755,22 @@ impl Simulation {
                 .map_err(|limit| SimulationError::OutOfValidity(step, id, limit))?;
         }
         let total: Force = self.models(id).map(|model| model.force(state, time)).sum();
-        Ok(total / self.inertia_of(id, state))
+        let acceleration = total / self.inertia_of(id, state);
+        if self.frame.is_inertial() {
+            return Ok(acceleration);
+        }
+        let fluid =
+            |model: &dyn ForceModel| model.medium().is_some() || model.added_mass(state).0 != 0.0;
+        if self.models(id).any(fluid) {
+            return Err(SimulationError::IncompatibleModel(
+                "modèle de fluide dans un référentiel non inertiel",
+            ));
+        }
+        let particle = state.particle;
+        Ok(acceleration
+            + self
+                .frame
+                .fictitious_acceleration(particle.position(), particle.velocity(), time))
     }
 
     fn inertia_of(&self, id: BodyId, state: &BodyState<'_>) -> Mass {

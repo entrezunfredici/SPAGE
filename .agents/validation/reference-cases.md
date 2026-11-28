@@ -203,3 +203,32 @@ Voir la [fiche](../knowledge/physics/mechanics/structures.md). Dans `crates/phys
 - **Chute** — rien en chute libre ; la dalle se brise sur une cale.
 - **Aucune fausse casse** — les quatre scènes et une colonne de huit blocs, plusieurs secondes.
 - **Régression** — un objet simplement posé en déséquilibre ou contre une face tombe jusqu'en bas.
+
+## Référentiels
+
+Voir la [fiche](../knowledge/physics/mechanics/reference-frames.md). Dans `crates/physics-dynamics/tests/reference_frames.rs`. Le calcul avec forces fictives est comparé au mouvement inertiel exact changé de repère, à `T = 2 s`.
+
+- **Origine accélérée** — chute et lancer : `1e-10`.
+- **Rotation uniforme, mise en rotation, bout d'un bras tournant** — `h = 5, 2.5, 1.25 ms` : erreurs de position et de vitesse divisées par 3,5 à 4,5 à chaque raffinement ; au pas le plus fin, position `1e-4 m` et vitesse `2e-4 m/s`. Le seuil de vitesse, d'abord fixé à `1e-4`, a été relevé après mesure (`1.4e-4` avec le bras de 4 m).
+- **Rotation libre d'un pavé** vue d'un repère qui accélère en tournant — égale au calcul inertiel : orientation `1e-12`, vitesse angulaire `1e-9`.
+- **Rebonds élastiques** sur un sol sans frottement, repère à `1.5 rad/s` — position à `2e-3 m` du calcul inertiel.
+- **Plateau tournant** (`μ = 0.5`) — à `Ω² r < μ g`, déplacement au plus `1e-3 m` en 2 s ; au-delà, l'objet part vers l'extérieur.
+- **Refus** — modèle à masse ajoutée dans un repère non inertiel ; repère non fini.
+
+## Mise en sommeil
+
+Voir la [fiche](../knowledge/physics/mechanics/sleeping.md). Dans `crates/physics-dynamics/tests/sleeping.rs`, chaque cas comparé au calcul sans sommeil, cubes de `10 kg`, `h = 1/120 s`.
+
+- **Pile de trois** — endormie, immobile, à `2e-3 m` du calcul complet ; le sol reçoit toujours les trois poids à `2 %`.
+- **Choc à `12 m/s`** — la pile se réveille avant ; quantité de mouvement horizontale à `5 %` de l'élan initial du calcul complet.
+- **Appui retiré** — réveil et chute.
+- **Impulsion** — réveil ; glissement `v² / (2 μ g)` à `3 cm`, puis nouveau sommeil.
+- **Centre au ras d'une arête** — ne dort pas.
+
+## Énergie d'une fissure
+
+Voir la [fiche](../knowledge/physics/mechanics/structures.md). Dans `crates/physics-structures/src/fracture.rs` : section de `0,2 × 0,1 m`, longueur caractéristique `0,1 m` ; seuil `max(1, √(0,6 / L))` à `1e-9` pour des pièces de `2,4`, `0,6`, `0,3` et `0,15 m`.
+
+## Groupes serrés
+
+Dans `crates/engine-core/src/solver.rs` : piles indépendantes résolues sur les seuls contacts utiles ; sans frottement, approche en trop au plus `1e-3 m/s` ; avec frottement, pas moins bien que 4000 passages complets ; cône de frottement respecté ; résultat reproductible.

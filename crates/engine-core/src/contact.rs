@@ -13,7 +13,8 @@ use glam::{DQuat, DVec3};
 
 use crate::geometry::{self, Bounds, Piece};
 use crate::manifold::manifold;
-use crate::solver::{Constraint, ITERATIONS, Solid, iterate, rebound};
+use crate::memo::Gaps;
+use crate::solver::{Constraint, ITERATIONS, Solid, iterate, iterate_useful, rebound};
 use crate::{BodyId, Shape, SimulationError};
 
 /// Ce qui permet à un corps d'en toucher un autre.
@@ -172,6 +173,10 @@ struct Item<'a> {
     /// Position de la pièce dans le repère du corps.
     offset: DVec3,
     shape: &'a dyn Shape,
+    /// Taille de la forme et boîte relative à la position du corps, à
+    /// l'orientation du pas : calculées une fois, relues partout.
+    size: f64,
+    bounds: Bounds,
 }
 
 impl<'a> Item<'a> {
@@ -181,13 +186,8 @@ impl<'a> Item<'a> {
             shape: self.shape,
             center: position + orientation * self.offset,
             rotation: orientation,
+            size: self.size,
         }
-    }
-
-    /// Boîte relative à la position du corps.
-    fn bounds(&self, orientation: DQuat) -> Bounds {
-        let shift = orientation * self.offset;
-        Bounds::of(self.shape, orientation).swept(shift, shift, 0.0)
     }
 }
 
@@ -195,15 +195,19 @@ fn flatten<'a>(
     body: usize,
     offset: DVec3,
     shape: &'a dyn Shape,
+    orientation: DQuat,
     part: &mut usize,
     items: &mut Vec<Item<'a>>,
 ) {
     if shape.parts().is_empty() {
+        let shift = orientation * offset;
         items.push(Item {
             body,
             part: *part,
             offset,
             shape,
+            size: geometry::extent(shape),
+            bounds: Bounds::of(shape, orientation).swept(shift, shift, 0.0),
         });
         *part += 1;
     }
@@ -212,10 +216,95 @@ fn flatten<'a>(
             body,
             offset + child.offset,
             child.shape.as_ref(),
+            orientation,
             part,
             items,
         );
     }
+}
+
+/// Pièces simples d'un seul corps.
+fn alone(shape: &dyn Shape, orientation: DQuat) -> Vec<Item<'_>> {
+    let mut items = Vec::new();
+    flatten(0, DVec3::ZERO, shape, orientation, &mut 0, &mut items);
+    items
+}
+
+/// Boîte d'un corps placé ainsi.
+pub(crate) fn body_bounds(shape: &dyn Shape, position: DVec3, orientation: DQuat) -> Bounds {
+    let mut boxes = alone(shape, orientation)
+        .into_iter()
+        .map(|item| item.bounds.swept(position, position, 0.0));
+    let first = boxes.next().unwrap_or(Bounds {
+        min: position,
+        max: position,
+    });
+    boxes.fold(first, |all, one| Bounds {
+        min: all.min.min(one.min),
+        max: all.max.max(one.max),
+    })
+}
+
+/// Rayon d'un corps autour de son centre.
+pub(crate) fn body_radius(shape: &dyn Shape) -> f64 {
+    radius(&alone(shape, DQuat::IDENTITY), 0)
+}
+
+/// Vrai si une pièce de l'un est à moins de `margin` d'une pièce de l'autre.
+pub(crate) fn near(
+    a: (&dyn Shape, DVec3, DQuat),
+    b: (&dyn Shape, DVec3, DQuat),
+    margin: f64,
+    gaps: &mut Gaps,
+) -> bool {
+    let others = alone(b.0, b.2);
+    alone(a.0, a.2).iter().any(|p| {
+        let around = p.bounds.swept(a.1, a.1, margin);
+        others.iter().any(|q| {
+            around.overlaps(&q.bounds.swept(b.1, b.1, 0.0))
+                && gaps
+                    .gap(p.at(a.1, a.2), q.at(b.1, b.2))
+                    .is_some_and(|gap| gap.distance <= margin)
+        })
+    })
+}
+
+/// Points où `b` touche `a` à moins de `margin`. Tous les points géométriques,
+/// chargés ou non.
+pub(crate) fn touching_points(
+    a: (&dyn Shape, DVec3, DQuat),
+    b: (&dyn Shape, DVec3, DQuat),
+    margin: f64,
+    gaps: &mut Gaps,
+) -> Vec<DVec3> {
+    let others = alone(b.0, b.2);
+    let mut found = Vec::new();
+    for p in alone(a.0, a.2) {
+        let around = p.bounds.swept(a.1, a.1, margin);
+        for q in &others {
+            if !around.overlaps(&q.bounds.swept(b.1, b.1, 0.0)) {
+                continue;
+            }
+            let (on_a, on_b) = (p.at(a.1, a.2), q.at(b.1, b.2));
+            if let Some(contact) = gaps
+                .gap(on_a, on_b)
+                .and_then(|gap| manifold(gap, on_a, on_b, margin))
+            {
+                found.extend(contact.points.iter().map(|point| point.position));
+            }
+        }
+    }
+    found
+}
+
+/// Pièces simples de tous les corps, à leur orientation actuelle.
+fn pieces<'a>(solids: &[Solid], colliders: &'a [Collider]) -> Vec<Item<'a>> {
+    let mut items = Vec::new();
+    for (body, (collider, solid)) in colliders.iter().zip(solids).enumerate() {
+        let (shape, turn) = (collider.shape(), solid.orientation);
+        flatten(body, DVec3::ZERO, shape, turn, &mut 0, &mut items);
+    }
+    items
 }
 
 /// Paires dont les boîtes se touchent (tri puis balayage sur `x`), triées pour
@@ -245,7 +334,7 @@ fn radius(items: &[Item<'_>], body: usize) -> f64 {
     items
         .iter()
         .filter(|item| item.body == body)
-        .map(|item| item.offset.length() + Bounds::of(item.shape, DQuat::IDENTITY).size())
+        .map(|item| item.offset.length() + item.size)
         .filter(|size| size.is_finite())
         .fold(0.0, f64::max)
 }
@@ -278,23 +367,74 @@ impl Default for Effort {
 /// Identifie une paire de pièces d'un pas à l'autre.
 type Key = [usize; 4];
 
-/// Impulsions des appuis du pas précédent, par point (démarrage à chaud) :
-/// bras de levier sur `a`, impulsion normale, impulsion de frottement.
-pub(crate) type Cache = BTreeMap<Key, Vec<(DVec3, f64, DVec3)>>;
+/// Impulsions par point : bras de levier sur `a`, impulsion normale, impulsion
+/// de frottement.
+type Impulses = BTreeMap<Key, Vec<(DVec3, f64, DVec3)>>;
+
+/// Impulsions du pas précédent, d'où la résolution repart (démarrage à chaud).
+#[derive(Debug, Default)]
+pub(crate) struct Cache {
+    /// Appuis.
+    resting: Impulses,
+    /// Groupes trop serrés.
+    jammed: Impulses,
+}
+
+impl Cache {
+    /// Retire ce qui concerne ces corps.
+    pub(crate) fn take(&mut self, bodies: &BTreeSet<BodyId>) -> Self {
+        let split = |all: &mut Impulses| {
+            let inside = |key: &Key| {
+                [key[0], key[2]]
+                    .into_iter()
+                    .any(|id| bodies.contains(&BodyId::from_index(id)))
+            };
+            let keys: Vec<Key> = all.keys().copied().filter(inside).collect();
+            keys.into_iter()
+                .filter_map(|key| all.remove_entry(&key))
+                .collect()
+        };
+        Self {
+            resting: split(&mut self.resting),
+            jammed: split(&mut self.jammed),
+        }
+    }
+
+    /// Remet ce qui avait été retiré.
+    pub(crate) fn put(&mut self, other: Self) {
+        self.resting.extend(other.resting);
+        self.jammed.extend(other.jammed);
+    }
+}
+
+/// Impulsion du point le plus proche de celui de `c` au pas précédent, à moins
+/// d'un dixième de la taille des pièces.
+fn recall(
+    previous: &Impulses,
+    key: &Key,
+    c: &Constraint,
+    (p, q): (Item<'_>, Item<'_>),
+) -> Option<(f64, DVec3)> {
+    let away = |arm: DVec3| (arm - c.arm_a).length_squared();
+    let &(arm, push, drag) = previous
+        .get(key)?
+        .iter()
+        .min_by(|x, y| away(x.0).total_cmp(&away(y.0)))?;
+    let reach = 0.1 * geometry::scale(p.size, q.size);
+    ((arm - c.arm_a).length() <= reach).then(|| (push, drag - c.normal * drag.dot(c.normal)))
+}
 
 pub(crate) fn solve(
     solids: &mut [Solid],
     time_step: f64,
     iterations: usize,
     cache: &Cache,
+    gaps: &mut Gaps,
     report: &mut ContactReport,
     log: &mut Log,
 ) -> Cache {
     let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
-    let mut items = Vec::new();
-    for (body, collider) in colliders.iter().enumerate() {
-        flatten(body, DVec3::ZERO, collider.shape(), &mut 0, &mut items);
-    }
+    let items = pieces(solids, &colliders);
     let radii: Vec<f64> = (0..solids.len()).map(|b| radius(&items, b)).collect();
 
     // Vitesse ajoutée par les forces pendant ce pas : seuil entre appui et choc.
@@ -305,13 +445,14 @@ pub(crate) fn solve(
             (s.velocity - s.previous).length() + (s.angular - s.previous_angular).length() * r
         })
         .collect();
-    let (impulses, supported, resting_converged) = rest(
+    let (resting, supported, resting_converged) = rest(
         &items,
         solids,
         &radii,
         &gained,
         (time_step, iterations),
-        cache,
+        &cache.resting,
+        gaps,
         log,
     );
 
@@ -328,12 +469,23 @@ pub(crate) fn solve(
             }
         })
         .collect();
-    let jam = sweep(&items, solids, &gained, &forced, time_step, report, log);
-    let jam_converged = unjam(&items, solids, &jam, &before, time_step, log);
+    let jam = sweep(
+        &items, solids, &gained, &forced, time_step, gaps, report, log,
+    );
+    let (jammed, jam_converged) = unjam(
+        &items,
+        solids,
+        &jam,
+        &before,
+        time_step,
+        &cache.jammed,
+        gaps,
+        log,
+    );
     if !(resting_converged && jam_converged) {
         report.unconverged_steps += 1;
     }
-    impulses
+    Cache { resting, jammed }
 }
 
 /// Appuis : tous résolus ensemble par impulsions successives.
@@ -342,15 +494,17 @@ pub(crate) fn solve(
 /// que les forces ont ajouté pendant le pas ; au-delà, c'est un choc, traité par
 /// le balayage. Un point qui se précipite à cause de la seule **rotation** est
 /// invisible au balayage : son rebond est donc traité ici.
+#[allow(clippy::too_many_arguments)]
 fn rest(
     items: &[Item<'_>],
     solids: &mut [Solid],
     radii: &[f64],
     gained: &[f64],
     (time_step, iterations): (f64, usize),
-    cache: &Cache,
+    previous: &Impulses,
+    gaps: &mut Gaps,
     log: &mut Log,
-) -> (Cache, Vec<bool>, bool) {
+) -> (Impulses, Vec<bool>, bool) {
     let spin: Vec<f64> = solids
         .iter()
         .zip(radii)
@@ -358,14 +512,14 @@ fn rest(
         .collect();
     let largest = gained.iter().chain(&spin).copied().fold(0.0, f64::max);
     if largest == 0.0 {
-        return (Cache::new(), vec![false; solids.len()], true);
+        return (Impulses::new(), vec![false; solids.len()], true);
     }
 
     let boxes: Vec<Bounds> = items
         .iter()
         .map(|item| {
             let solid = &solids[item.body];
-            let bounds = item.bounds(solid.orientation);
+            let bounds = item.bounds;
             let margin = RESTING * largest * time_step + 1e-9 * bounds.size().min(1.0);
             bounds.swept(solid.start, solid.start, margin)
         })
@@ -375,14 +529,14 @@ fn rest(
     for (first, second) in candidates(items, solids, &boxes) {
         let (p, q) = (items[first], items[second]);
         let (a, b) = (&solids[p.body], &solids[q.body]);
-        let slack = 1e-9 * geometry::scale(p.shape, q.shape);
+        let slack = 1e-9 * geometry::scale(p.size, q.size);
         let gain = gained[p.body].max(gained[q.body]);
         let margin = (RESTING * gain + spin[p.body] + spin[q.body]) * time_step + slack;
-        let Some(found) = manifold(
-            p.at(a.start, a.orientation),
-            q.at(b.start, b.orientation),
-            margin,
-        ) else {
+        let (on_a, on_b) = (p.at(a.start, a.orientation), q.at(b.start, b.orientation));
+        let Some(found) = gaps
+            .gap(on_a, on_b)
+            .and_then(|gap| manifold(gap, on_a, on_b, margin))
+        else {
             continue;
         };
         let threshold = RESTING * gain + slack / time_step;
@@ -392,7 +546,6 @@ fn rest(
         }
         let restitution = a.collider.restitution.min(b.collider.restitution);
         let key = [a.id, p.part, b.id, q.part];
-        let previous = cache.get(&key);
         for point in found.points {
             let mut c = Constraint::new(
                 solids,
@@ -408,18 +561,8 @@ fn rest(
                 c.restitution = restitution;
                 c.target = 0.0;
             }
-            // Reprendre l'impulsion du point le plus proche au pas précédent.
-            let reach = 0.1 * geometry::scale(p.shape, q.shape);
-            if let Some(&(arm, push, drag)) = previous.and_then(|points| {
-                points.iter().min_by(|x, y| {
-                    (x.0 - c.arm_a)
-                        .length_squared()
-                        .total_cmp(&(y.0 - c.arm_a).length_squared())
-                })
-            }) && (arm - c.arm_a).length() <= reach
-            {
-                c.push = push;
-                c.drag = drag - c.normal * drag.dot(c.normal);
+            if let Some((push, drag)) = recall(previous, &key, &c, (p, q)) {
+                (c.push, c.drag) = (push, drag);
             }
             c.parts = (p.part, q.part);
             constraints.push(c);
@@ -439,7 +582,7 @@ fn rest(
     log.record(solids, &constraints, false);
     log.bounces(&constraints);
     let mut held = vec![false; solids.len()];
-    let mut kept = Cache::new();
+    let mut kept = Impulses::new();
     for (c, key) in constraints.iter().zip(owners) {
         if c.push > 0.0 {
             held[c.a] = true;
@@ -461,6 +604,9 @@ fn rest(
     }
     (kept, held, converged)
 }
+
+/// Précision demandée aux groupes serrés, relative à la plus grande vitesse.
+const JAM_ACCURACY: f64 = 1e-4;
 
 /// Au-delà, un corps n'est plus suivi choc par choc.
 const IMPACTS_PER_BODY: u32 = 32;
@@ -527,15 +673,14 @@ fn predict(
     let (turn_a, turn_b) = (solids[p.body].orientation, solids[q.body].orientation);
     let remaining = 1.0 - now;
     let (from_a, from_b) = (a.at(now), b.at(now));
-    let swept = |item: &Item<'_>, turn: DQuat, from: DVec3, motion: DVec3| {
-        item.bounds(turn)
-            .swept(from, from + motion * remaining, 0.0)
+    let swept = |item: &Item<'_>, from: DVec3, motion: DVec3| {
+        item.bounds.swept(from, from + motion * remaining, 0.0)
     };
-    if !swept(&p, turn_a, from_a, a.motion).overlaps(&swept(&q, turn_b, from_b, b.motion)) {
+    if !swept(&p, from_a, a.motion).overlaps(&swept(&q, from_b, b.motion)) {
         return;
     }
     // Un rapprochement aussi lent qu'un appui n'est pas un choc.
-    let slack = (1e-9 * geometry::scale(p.shape, q.shape))
+    let slack = (1e-9 * geometry::scale(p.size, q.size))
         .max(resting[p.body].max(resting[q.body]) * remaining);
     let motion = (a.motion - b.motion) * remaining;
     if let Some(fraction) =
@@ -561,11 +706,12 @@ fn collide(
     forced: &[DVec3],
     now: f64,
     parts: (usize, usize),
+    gaps: &mut Gaps,
     log: &mut Log,
 ) -> Option<DVec3> {
-    let distance = geometry::gap(p, q)?.distance;
-    let margin = 1e-6 * geometry::scale(p.shape, q.shape);
-    let found = manifold(p, q, distance.max(0.0) + margin)?;
+    let gap = gaps.gap(p, q)?;
+    let margin = 1e-6 * geometry::scale(p.size, q.size);
+    let found = manifold(gap, p, q, gap.distance.max(0.0) + margin)?;
 
     // Vitesses à l'instant du choc : les forces n'ont encore agi que sur la
     // partie écoulée du pas.
@@ -614,12 +760,14 @@ fn collide(
 /// Détection continue : chaque choc est traité à son instant, le plus tôt en
 /// premier, puis les trajectoires touchées sont recalculées. Les orientations
 /// restent celles du début du pas.
+#[allow(clippy::too_many_arguments)]
 fn sweep(
     items: &[Item<'_>],
     solids: &mut [Solid],
     gained: &[f64],
     forced: &[DVec3],
     time_step: f64,
+    gaps: &mut Gaps,
     report: &mut ContactReport,
     log: &mut Log,
 ) -> Jam {
@@ -638,8 +786,7 @@ fn sweep(
         .iter()
         .map(|item| {
             let solid = &solids[item.body];
-            item.bounds(solid.orientation)
-                .swept(solid.start, solid.end, 0.0)
+            item.bounds.swept(solid.start, solid.end, 0.0)
         })
         .collect();
     // Déplacement par pas en dessous duquel un rapprochement est un appui.
@@ -678,6 +825,7 @@ fn sweep(
             forced,
             now,
             (p.part, q.part),
+            gaps,
             log,
         ) else {
             continue;
@@ -756,19 +904,22 @@ struct Jam {
 ///
 /// Tous les corps reliés par un choc à un corps arrêté reprennent leur vitesse
 /// d'avant le balayage, puis chaque paire proche reçoit la contrainte « fermer
-/// l'écart au plus ». Aucune énergie n'est créée, mais les rebonds de ce groupe
-/// sont perdus pour ce pas.
+/// l'écart au plus ». Les rebonds de ce groupe sont perdus pour ce pas. Un
+/// blocage qui dure repart des impulsions du pas précédent.
+#[allow(clippy::too_many_arguments)]
 fn unjam(
     items: &[Item<'_>],
     solids: &mut [Solid],
     jam: &Jam,
     before: &[(DVec3, DVec3)],
     time_step: f64,
+    previous: &Impulses,
+    gaps: &mut Gaps,
     log: &mut Log,
-) -> bool {
+) -> (Impulses, bool) {
     let mut grouped = jam.arrested.clone();
     if !grouped.contains(&true) {
-        return true;
+        return (Impulses::new(), true);
     }
     loop {
         let mut grew = false;
@@ -791,6 +942,7 @@ fn unjam(
     }
 
     let mut constraints: Vec<Constraint> = Vec::new();
+    let mut owners: Vec<Key> = Vec::new();
     let mut known = BTreeSet::new();
     let mut residual = 0.0;
     let mut moved = grouped.clone();
@@ -805,10 +957,11 @@ fn unjam(
                 } else {
                     solid.end
                 };
-                let bounds = item.bounds(solid.orientation);
+                let bounds = item.bounds;
                 bounds.swept(solid.start, reach, 1e-6 * bounds.size().min(1.0))
             })
             .collect();
+        let old = constraints.len();
         let mut added = false;
         for (first, second) in candidates(items, solids, &boxes) {
             let (p, q) = (items[first], items[second]);
@@ -817,14 +970,15 @@ fn unjam(
             }
             let (a, b) = (&solids[p.body], &solids[q.body]);
             let centers = (a.start, b.start);
-            let Some(found) = manifold(
-                p.at(a.start, a.orientation),
-                q.at(b.start, b.orientation),
-                f64::INFINITY,
-            ) else {
+            let (on_a, on_b) = (p.at(a.start, a.orientation), q.at(b.start, b.orientation));
+            let Some(found) = gaps
+                .gap(on_a, on_b)
+                .and_then(|gap| manifold(gap, on_a, on_b, f64::INFINITY))
+            else {
                 continue;
             };
             added = true;
+            let key = [a.id, p.part, b.id, q.part];
             for point in found.points {
                 let mut c = Constraint::new(
                     solids,
@@ -835,17 +989,27 @@ fn unjam(
                 );
                 c.target = -point.gap.max(0.0) / time_step;
                 c.parts = (p.part, q.part);
+                if let Some((push, drag)) = recall(previous, &key, &c, (p, q)) {
+                    (c.push, c.drag) = (push, drag);
+                }
                 constraints.push(c);
+                owners.push(key);
             }
         }
         if !added {
             break;
         }
+        // Les contraintes déjà résolues ont déjà reçu leurs impulsions.
+        for c in &constraints[old..] {
+            c.apply(solids, c.normal * c.push + c.drag);
+        }
         let fastest = solids
             .iter()
             .map(|s| s.velocity.length())
             .fold(0.0, f64::max);
-        residual = iterate(solids, &mut constraints, 1e-6 * fastest, ITERATIONS) / fastest.max(1.0);
+        let speed = fastest.max(1.0);
+        residual =
+            iterate_useful(solids, &mut constraints, JAM_ACCURACY * speed, ITERATIONS) / speed;
         for c in constraints.iter().filter(|c| c.push > 0.0) {
             moved[c.a] = true;
             moved[c.b] = true;
@@ -857,39 +1021,59 @@ fn unjam(
             solid.end = solid.start + solid.velocity * time_step;
         }
     }
-    residual <= 1e-3
+    let mut kept = Impulses::new();
+    for (c, key) in constraints.iter().zip(owners) {
+        if c.push > 0.0 {
+            kept.entry(key).or_default().push((c.arm_a, c.push, c.drag));
+        }
+    }
+    (kept, residual <= 1e-3)
 }
 
 /// Écarte les recouvrements restants en **translation** seule, sans changer les
 /// vitesses. Tourner un corps ici changerait son énergie de rotation. Retourne
 /// `false` s'il en reste.
-pub(crate) fn separate(solids: &mut [Solid], effort: Effort) -> bool {
+pub(crate) fn separate(solids: &mut [Solid], effort: Effort, gaps: &mut Gaps) -> bool {
     let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
-    let mut items = Vec::new();
-    for (body, collider) in colliders.iter().enumerate() {
-        flatten(body, DVec3::ZERO, collider.shape(), &mut 0, &mut items);
-    }
+    let items = pieces(solids, &colliders);
     let boxes: Vec<Bounds> = items
         .iter()
         .map(|item| {
             let solid = &solids[item.body];
-            let bounds = item.bounds(solid.orientation);
+            let bounds = item.bounds;
             bounds.swept(solid.end, solid.end, 0.1 * bounds.size().min(1.0))
         })
         .collect();
     let pairs = candidates(&items, solids, &boxes);
+    // Nombre de déplacements de chaque corps, et celui qu'avaient les deux
+    // corps d'une paire quand elle a été trouvée sans recouvrement : tant
+    // qu'aucun n'a bougé, la tester de nouveau donnerait la même réponse.
+    let mut moves = vec![0_u32; solids.len()];
+    let mut cleared: Vec<Option<(u32, u32)>> = vec![None; pairs.len()];
     for _ in 0..effort.separations {
         let mut clear = true;
-        for &(first, second) in &pairs {
+        for (&(first, second), seen) in pairs.iter().zip(&mut cleared) {
             let (p, q) = (items[first], items[second]);
             let (a, b) = (p.body, q.body);
-            let Some(gap) = geometry::gap(
+            if *seen == Some((moves[a], moves[b])) {
+                continue;
+            }
+            // Des boîtes disjointes n'ont pas de recouvrement à écarter.
+            let place = |item: &Item<'_>| {
+                let end = solids[item.body].end;
+                item.bounds.swept(end, end, 0.0)
+            };
+            if !place(&p).overlaps(&place(&q)) {
+                *seen = Some((moves[a], moves[b]));
+                continue;
+            }
+            let Some(gap) = gaps.gap(
                 p.at(solids[a].end, solids[a].orientation),
                 q.at(solids[b].end, solids[b].orientation),
             ) else {
                 continue;
             };
-            if gap.distance < -effort.slop * geometry::scale(p.shape, q.shape) {
+            if gap.distance < -effort.slop * geometry::scale(p.size, q.size) {
                 clear = false;
                 let inverse = solids[a].inverse_mass + solids[b].inverse_mass;
                 let correction = gap.normal * (-gap.distance / inverse);
@@ -899,6 +1083,10 @@ pub(crate) fn separate(solids: &mut [Solid], effort: Effort) -> bool {
                 );
                 solids[a].end += to_a;
                 solids[b].end -= to_b;
+                moves[a] += u32::from(to_a != DVec3::ZERO);
+                moves[b] += u32::from(to_b != DVec3::ZERO);
+            } else {
+                *seen = Some((moves[a], moves[b]));
             }
         }
         if clear {

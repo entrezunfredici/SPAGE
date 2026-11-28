@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    Collider, Cuboid, DQuat, DVec3, ForceModel, Integrator, Particle, Plane, Shape, Simulation,
-    SimulationError, Sphere,
+    Collider, Cuboid, DQuat, DVec3, ForceModel, Integrator, Particle, Plane, ReferenceFrame, Shape,
+    Simulation, SimulationError, Sphere,
 };
 use physics_dynamics::{
     Buoyancy, Density, DynamicViscosity, FloatingSphere, Fluid, LinearSpring, QuadraticDrag,
@@ -40,6 +40,8 @@ Scénarios :
                   (colonne `body` en plus)
   tumble          pavé lancé en tournant sur un sol avec frottement
                   (colonnes d'orientation et de vitesse angulaire en plus)
+  carousel        mouvement libre vu d'un repère tournant à 1 rad/s autour de
+                  z : départ de l'origine à 1 m/s selon x
 
 Options :
   --dt <s>         pas de temps fixe
@@ -157,6 +159,8 @@ struct Config {
     stack: bool,
     /// Pavé en rotation ; l'export ajoute l'orientation.
     tumble: bool,
+    /// Vitesse angulaire du repère de la simulation, en rad/s.
+    frame_spin: DVec3,
 }
 
 /// Conditions initiales des cas de référence.
@@ -178,6 +182,7 @@ fn scenario(name: &str) -> Option<Config> {
             bounce: None,
             stack: false,
             tumble: false,
+            frame_spin: DVec3::ZERO,
         });
     }
     if name == "stack" {
@@ -194,6 +199,7 @@ fn scenario(name: &str) -> Option<Config> {
             bounce: None,
             stack: true,
             tumble: false,
+            frame_spin: DVec3::ZERO,
         });
     }
     if name == "tumble" {
@@ -210,6 +216,7 @@ fn scenario(name: &str) -> Option<Config> {
             bounce: None,
             stack: false,
             tumble: true,
+            frame_spin: DVec3::ZERO,
         });
     }
     if name == "bounce" {
@@ -226,6 +233,24 @@ fn scenario(name: &str) -> Option<Config> {
             bounce: Some((0.1, 0.8)),
             stack: false,
             tumble: false,
+            frame_spin: DVec3::ZERO,
+        });
+    }
+    if name == "carousel" {
+        return Some(Config {
+            position: DVec3::ZERO,
+            velocity: DVec3::X,
+            forces: Forces::None,
+            mass: 1.0,
+            time_step: 0.01,
+            steps: 300,
+            integrator: Integrator::default(),
+            out: None,
+            others: Vec::new(),
+            bounce: None,
+            stack: false,
+            tumble: false,
+            frame_spin: DVec3::Z,
         });
     }
     let (position, velocity, forces, time_step, steps) = match name {
@@ -301,6 +326,7 @@ fn scenario(name: &str) -> Option<Config> {
         bounce: None,
         stack: false,
         tumble: false,
+        frame_spin: DVec3::ZERO,
     })
 }
 
@@ -423,6 +449,11 @@ fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mut simulation =
         Simulation::new(particle, config.forces.models()?, Time(config.time_step))?
             .with_integrator(config.integrator);
+    simulation.set_reference_frame(ReferenceFrame::new(
+        Acceleration(DVec3::ZERO),
+        config.frame_spin,
+        DVec3::ZERO,
+    )?);
     if let Some((radius, restitution)) = config.bounce {
         let floor = Collider::new(Arc::new(Plane::new(DVec3::Z)?), restitution)?;
         simulation.add_static(Position(DVec3::ZERO), floor)?;

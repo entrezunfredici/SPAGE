@@ -34,10 +34,21 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 
 1. **Appuis.** Un contact est « au repos » si le rapprochement des centres ne dépasse pas `4 Δv`. Tous les points sont résolus ensemble (Gauss-Seidel projeté, sens alterné, démarrage à chaud). Un point qui se précipite par la seule rotation rebondit ici.
 2. **Chocs.** Les translations sont balayées, orientations figées. Le choc le plus proche est traité en premier, avec la vitesse **à l'instant du choc**. Un événement sans impulsion (la rotation éloigne le point) est ignoré.
-3. **Groupes serrés.** Au-delà de 32 chocs dans un pas, le corps et ceux qu'il a touchés sont résolus d'un bloc, sans rebond.
+3. **Groupes serrés.** Au-delà de 32 chocs dans un pas, le corps et ceux qu'il a touchés sont résolus d'un bloc, sans rebond. Un blocage qui dure repart des impulsions du pas précédent (démarrage à chaud). Gauss-Seidel ne parcourt que les contacts **utiles** (qui poussent ou sont violés, réexaminés tous les 5 passages), de proche en proche depuis le décor fixe, et s'arrête quand, sur tous les contacts, ni l'approche en trop ni la séparation en trop d'un contact qui pousse ne dépassent `10⁻⁴` fois la plus grande vitesse, au plus après 4000 passages.
 4. **Rotation** de chaque corps ([fiche](rotation.md)).
 5. **Recouvrements** restants : écartés en translation seule, pour ne pas changer l'énergie de rotation.
 6. **Bilan d'énergie**, pour les corps qui viennent de **rebondir** : `ΔE = Δ(énergie cinétique) - Σ F·(x - x_libre)` doit être négatif ou nul, avec `x_libre = x₀ + (v₀ + v₁) h / 2`. L'excès est retiré des vitesses. Il ne s'applique **pas** aux appuis ni aux basculements : appliqué partout, il retirait la vitesse donnée par la gravité et **figeait des corps en plein déséquilibre** (bug corrigé le 28 novembre 2026).
+
+## Précision des groupes serrés
+
+Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre 4000 passages complets, erreurs rapportées à la plus grande vitesse : pire approche en trop `5.5e-4` (identique), moyenne quadratique `6.3e-5` au lieu de `7.1e-5`, séparation en trop `1.0e-3` au lieu de `9.4e-4`, énergie égale à `0.004 %`, temps `21 ms` au lieu de `340`. Les résultats ne sont **pas** identiques au bit près.
+
+## Coût, sans effet sur les résultats
+
+- Taille et boîte de chaque pièce calculées une fois par résolution.
+- Pas de frottement calculé pour un contact sans poussée ni frottement acquis, ni d'écart pour deux boîtes disjointes lors de la correction des recouvrements.
+- L'écart entre deux pièces demandé de nouveau avec les mêmes formes aux **mêmes bits** de position est relu en mémoire (sauf contre un plan ou entre sphères, moins coûteux à recalculer). Les formes sont supposées immuables.
+- Les groupes de contacts sans corps mobile commun sont répartis sur les cœurs quand la résolution est longue. Ils s'arrêtent au même passage qu'un calcul sur un seul cœur : résultat identique au bit près.
 
 ## Choix propres au projet
 
@@ -52,6 +63,7 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 - La correction des recouvrements peut encore ajouter un peu d'énergie : colonne élastique qui culbute, `0.36 %` au pic à `h = 1 ms`.
 - Un objet posé le centre exactement sur une arête est en équilibre théorique : il met quelques secondes à basculer, ou reste.
 - Sans frottement, une pile glisse lentement : le moindre bruit l'incline.
+- Un groupe serré non convergé qui repart du pas précédent n'offre pas de garantie sur l'énergie (aucune hausse sur les cas mesurés ; le bilan ne porte que sur les rebonds).
 - Hautes piles avec frottement et tas denses : convergence lente et **coûteuse** (voir [l'état actuel](../../../project/current-state.md)), signalée par `unconverged_steps`.
 - Loin de l'origine, la précision de `f64` limitera les contacts.
 
@@ -59,16 +71,18 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 
 Les valeurs et seuils sont dans les [cas de référence](../../../validation/reference-cases.md).
 
-**Module** — `engine-core` : `shape.rs`, `geometry.rs`, `manifold.rs`, `solver.rs`, `contact.rs`, `balance.rs`. Implémenté. Le bilan d'énergie est un choix du projet, sans source consultée.
+**Module** — `engine-core` : `shape.rs`, `geometry.rs`, `manifold.rs`, `solver.rs`, `contact.rs`, `memo.rs`, `balance.rs`. Implémenté. Le bilan d'énergie est un choix du projet, sans source consultée.
 
 ## Sources
 
 Consultées le 27 novembre 2026.
 
 - D. Baraff, *Rigid Body Simulation II*, cours SIGGRAPH 1997 : impulsion avec rotation, éq. 8-18 ([PDF](https://www.cs.cmu.edu/~baraff/sigcourse/notesd2.pdf)).
-- E. Catto, *Fast and Simple Physics using Sequential Impulses*, GDC 2006 : impulsions cumulées, frottement borné par `μ P_n` ([PDF](https://box2d.org/files/ErinCatto_SequentialImpulses_GDC2006.pdf)).
+- E. Catto, *Fast and Simple Physics using Sequential Impulses*, GDC 2006 : impulsions cumulées et conservées d'un pas au suivant, frottement borné par `μ P_n` ([PDF](https://box2d.org/files/ErinCatto_SequentialImpulses_GDC2006.pdf)).
 - E. Catto, *Solver2D* ([article](https://box2d.org/posts/2024/02/solver2d/)) ; Jolt Physics, architecture, lue en partie en résumé ([documentation](https://jrouwe.github.io/JoltPhysics/)).
 - dyn4j : [GJK](https://dyn4j.org/2010/04/gjk-distance-closest-points/) et [EPA](https://dyn4j.org/2010/05/epa-expanding-polytope-algorithm/).
 - R. Sedgewick, K. Wayne, *Event-Driven Simulation* ([page](https://algs4.cs.princeton.edu/61event/index.php)).
+
+Méthodes voisines, **connues par des résumés de recherche** (articles non lus) : propagation de choc, des contacts résolus par couches depuis le bas (Guendelman, Bridson, Fedkiw 2003, [page](https://graphics.stanford.edu/papers/rigid_bodies-sig03)) ; gradient projeté accéléré (Mazhar et al. 2015) ; répartition de masse pour le calcul parallèle (Tonge et al. 2012, [DOI](https://dx.doi.org/10.1145/2185520.2185601)). Le choix des contacts utiles et le critère d'arrêt sont propres au projet.
 
 La restitution de Poisson est appliquée sans source consultée ; elle est validée par les bilans d'énergie des tests.

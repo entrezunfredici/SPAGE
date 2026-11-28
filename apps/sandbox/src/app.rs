@@ -1,5 +1,5 @@
-//! Fenêtre, entrées et boucle : la physique avance à pas fixe, l'affichage à sa
-//! propre cadence.
+//! Fenêtre, entrées et boucle : la physique avance à pas fixe sur son fil,
+//! l'affichage à sa propre cadence.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -14,16 +14,47 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use engine_core::DVec3;
 use physics_structures::Fixing;
 
 use crate::build::{Brush, Mode};
 use crate::camera::Camera;
 use crate::hud;
+use crate::physics::{Lost, Worker};
+use crate::player::LOWEST_EYE;
 use crate::render::{Frame, Renderer};
-use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP};
+use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View};
 
 /// Au-delà, la simulation ralentit au lieu de bloquer l'affichage.
 const MAX_STEPS_PER_FRAME: u32 = 3;
+/// Écart toléré entre la caméra et un corps arrêté, en mètres.
+const LEASH: f64 = 0.2;
+
+/// Demande du joueur qui touche à la scène : elle attend que la scène soit
+/// disponible, avec le regard du moment du clic.
+enum Action {
+    Load(Kind),
+    Remove {
+        eye: DVec3,
+        forward: DVec3,
+    },
+    /// Clic droit : préparer une pose, ou valider celle en attente.
+    Place {
+        brush: Brush,
+        eye: DVec3,
+        forward: DVec3,
+    },
+    Pick {
+        eye: DVec3,
+        forward: DVec3,
+    },
+    Throw {
+        eye: DVec3,
+        forward: DVec3,
+    },
+    /// Donner un corps au joueur à cet endroit, ou le retirer.
+    Body(Option<DVec3>),
+}
 
 struct Graphics {
     window: Arc<Window>,
@@ -81,7 +112,7 @@ impl Graphics {
 
     fn draw(
         &mut self,
-        scene: &Scene,
+        scene: &View,
         camera: &Camera,
         ghost: Option<Drawn>,
         stress: bool,
@@ -116,7 +147,7 @@ impl Graphics {
             size,
         };
         self.renderer
-            .draw(&self.queue, &mut encoder, &view, &content);
+            .draw(&self.device, &self.queue, &mut encoder, &view, &content);
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);
@@ -126,7 +157,10 @@ impl Graphics {
 struct App {
     graphics: Option<Graphics>,
     kind: Kind,
-    scene: Scene,
+    physics: Worker,
+    /// Dernière image connue de la scène.
+    view: View,
+    actions: Vec<Action>,
     camera: Camera,
     brush: Brush,
     mode: Mode,
@@ -138,6 +172,8 @@ struct App {
     message: String,
     help: bool,
     stress: bool,
+    /// Le joueur a un corps qui pousse ; sinon la caméra traverse tout.
+    solid: bool,
     keys: HashSet<KeyCode>,
     captured: bool,
     paused: bool,
@@ -155,15 +191,79 @@ struct App {
 }
 
 impl App {
-    fn load(&mut self, kind: Kind) {
-        match Scene::new(kind) {
-            Ok(scene) => {
-                self.scene = scene;
-                self.placing = None;
-                self.message.clear();
-                self.kind = kind;
+    /// Exécute une demande du joueur, la scène étant disponible.
+    fn apply(&mut self, action: Action) {
+        let Some(scene) = self.physics.scene() else {
+            return;
+        };
+        match action {
+            Action::Load(kind) => match Scene::new(kind) {
+                Ok(new) => {
+                    *scene = new;
+                    self.camera = Camera::new();
+                    if self.solid
+                        && let Err(error) = scene.set_player(Some(self.camera.eye))
+                    {
+                        eprintln!("joueur impossible : {error}");
+                    }
+                    self.placing = None;
+                    self.message.clear();
+                    self.kind = kind;
+                }
+                Err(error) => eprintln!("scène impossible : {error}"),
+            },
+            Action::Remove { eye, forward } => {
+                if let Err(error) = scene.remove(eye, forward) {
+                    eprintln!("retrait refusé : {error}");
+                }
             }
-            Err(error) => eprintln!("scène impossible : {error}"),
+            Action::Place {
+                brush,
+                eye,
+                forward,
+            } => {
+                let pending = match self.placing.take() {
+                    Some(pending) => pending,
+                    None => match scene.prepare(&brush, eye, forward) {
+                        Ok(Ok(mut pending)) => {
+                            pending.prefer(self.last_fixing);
+                            // Sans choix à faire, la pose est immédiate.
+                            if pending.choices.len() > 1 {
+                                self.placing = Some(pending);
+                                return;
+                            }
+                            pending
+                        }
+                        Ok(Err(refusal)) => {
+                            self.message = refusal.message().into();
+                            return;
+                        }
+                        Err(error) => {
+                            eprintln!("pose refusée : {error}");
+                            return;
+                        }
+                    },
+                };
+                self.last_fixing = pending.fixing();
+                if let Err(error) = scene.confirm(pending) {
+                    eprintln!("pose refusée : {error}");
+                }
+            }
+            Action::Pick { eye, forward } => {
+                if let Some(brush) = scene.pick(eye, forward) {
+                    self.brush = brush;
+                }
+            }
+            Action::Body(eye) => {
+                if let Err(error) = scene.set_player(eye) {
+                    eprintln!("joueur impossible : {error}");
+                }
+            }
+            Action::Throw { eye, forward } => {
+                if let Err(error) = scene.throw_ball(eye, forward) {
+                    eprintln!("action refusée : {error}");
+                }
+            }
         }
     }
 
@@ -187,39 +287,79 @@ impl App {
         if self.keys.contains(&key) { 1.0 } else { 0.0 }
     }
 
+    /// Si le fil a rendu la scène : exécuter les demandes en attente, rafraîchir
+    /// la vue, puis relancer des pas.
+    fn advance(&mut self) -> Result<(), Lost> {
+        let mut changed = false;
+        if let Some(report) = self.physics.collect()? {
+            changed = true;
+            self.step_time += report.seconds;
+            self.steps += report.steps;
+            if let Some(broken) = report.broken {
+                self.message = broken;
+            }
+            if let Some(error) = report.error {
+                eprintln!("simulation arrêtée : {error}. Scène rechargée.");
+                self.actions.push(Action::Load(self.kind));
+            }
+        }
+        if self.physics.scene().is_none() {
+            return Ok(());
+        }
+        for action in std::mem::take(&mut self.actions) {
+            changed = true;
+            self.apply(action);
+        }
+        if changed && let Some(scene) = self.physics.scene() {
+            self.view = scene.view();
+            // Ce qui arrête le corps arrête la caméra ; ce qui le pousse
+            // l'emporte.
+            if self.solid
+                && let Some((eye, touching)) = self.view.player()
+            {
+                let away = self.camera.eye - eye;
+                if touching || away.length() > 1.0 {
+                    self.camera.eye = eye + away.clamp_length_max(LEASH);
+                }
+            }
+        }
+        if let Some(scene) = self.physics.scene() {
+            scene.steer(self.camera.eye);
+        }
+
+        let mut steps = 0;
+        while self.pending >= TIME_STEP && steps < MAX_STEPS_PER_FRAME {
+            self.pending -= TIME_STEP;
+            steps += 1;
+        }
+        if steps == MAX_STEPS_PER_FRAME {
+            self.pending = 0.0;
+        }
+        self.physics.start(steps)
+    }
+
     fn update(&mut self) {
         let now = Instant::now();
         let elapsed = (now - self.last).as_secs_f64().min(0.1);
         self.last = now;
 
         // Positions physiques des touches : ZQSD sur un clavier français.
-        let speed = 3.0 * elapsed;
+        let running = self.keys.contains(&KeyCode::ControlLeft);
+        let speed = if running { 6.0 } else { 3.0 } * elapsed;
         self.camera.walk(
             (self.pressed(KeyCode::KeyW) - self.pressed(KeyCode::KeyS)) * speed,
             (self.pressed(KeyCode::KeyD) - self.pressed(KeyCode::KeyA)) * speed,
             (self.pressed(KeyCode::Space) - self.pressed(KeyCode::ShiftLeft)) * speed,
         );
+        if self.solid {
+            self.camera.eye.z = self.camera.eye.z.max(LOWEST_EYE);
+        }
 
         if !self.paused {
             self.pending += elapsed;
         }
-        let mut done = 0;
-        while self.pending >= TIME_STEP && done < MAX_STEPS_PER_FRAME {
-            let start = Instant::now();
-            if let Err(error) = self.scene.step() {
-                eprintln!("simulation arrêtée : {error}. Scène rechargée.");
-                self.load(self.kind);
-            }
-            self.step_time += start.elapsed().as_secs_f64();
-            if let Some(broken) = self.scene.take_broken() {
-                self.message = broken;
-            }
-            self.steps += 1;
-            self.pending -= TIME_STEP;
-            done += 1;
-        }
-        if done == MAX_STEPS_PER_FRAME {
-            self.pending = 0.0;
+        if let Err(Lost) = self.advance() {
+            self.failure = Some("le fil de calcul physique s'est arrêté".into());
         }
 
         self.report_frames += 1;
@@ -235,9 +375,10 @@ impl App {
                     format!("vitesse {:.0} %", 100.0 * pace.min(1.0))
                 };
                 graphics.window.set_title(&format!(
-                    "SPAGE — {} — {} corps — {:.0} images/s — physique {step:.1} ms/pas, {state}",
+                    "SPAGE — {} — {} corps dont {} endormis — {:.0} images/s — physique {step:.1} ms/pas, {state}",
                     self.kind.name(),
-                    self.scene.len(),
+                    self.view.len(),
+                    self.view.asleep(),
                     f64::from(self.report_frames) / since,
                 ));
             }
@@ -254,20 +395,28 @@ impl App {
             KeyCode::Escape if self.captured => self.capture(false),
             KeyCode::Escape => event_loop.exit(),
             KeyCode::KeyP => self.paused = !self.paused,
-            KeyCode::Backspace => self.load(self.kind),
-            KeyCode::Digit1 => self.load(Kind::Wall),
-            KeyCode::Digit2 => self.load(Kind::Tower),
-            KeyCode::Digit3 => self.load(Kind::Shapes),
-            KeyCode::Digit4 => self.load(Kind::Site),
+            KeyCode::Backspace => self.actions.push(Action::Load(self.kind)),
+            KeyCode::Digit1 => self.actions.push(Action::Load(Kind::Wall)),
+            KeyCode::Digit2 => self.actions.push(Action::Load(Kind::Tower)),
+            KeyCode::Digit3 => self.actions.push(Action::Load(Kind::Shapes)),
+            KeyCode::Digit4 => self.actions.push(Action::Load(Kind::Site)),
             // Touches à la même place en AZERTY et en QWERTY.
             KeyCode::KeyG => self.brush.snap = !self.brush.snap,
             KeyCode::KeyH => self.help = !self.help,
             KeyCode::KeyX => self.stress = !self.stress,
+            KeyCode::KeyV => {
+                self.solid = !self.solid;
+                let eye = self.solid.then_some(self.camera.eye);
+                self.actions.push(Action::Body(eye));
+                self.message = if self.solid {
+                    "CORPS PHYSIQUE".into()
+                } else {
+                    "CAMERA LIBRE".into()
+                };
+            }
             KeyCode::KeyF => {
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
-                if let Err(error) = self.scene.throw_ball(eye, forward) {
-                    eprintln!("action refusée : {error}");
-                }
+                self.actions.push(Action::Throw { eye, forward });
             }
             _ => {}
         }
@@ -285,13 +434,6 @@ impl App {
         }
     }
 
-    fn confirm(&mut self, pending: Pending) {
-        self.last_fixing = pending.fixing();
-        if let Err(error) = self.scene.confirm(pending) {
-            eprintln!("pose refusée : {error}");
-        }
-    }
-
     fn click(&mut self, button: MouseButton) {
         if !self.captured {
             self.capture(true);
@@ -299,38 +441,26 @@ impl App {
         }
         let (eye, forward) = (self.camera.eye, self.camera.forward());
         match button {
-            MouseButton::Left if self.placing.is_some() => self.placing = None,
             MouseButton::Left => {
-                self.message.clear();
-                if let Err(error) = self.scene.remove(eye, forward) {
-                    eprintln!("retrait refusé : {error}");
+                // Annule la pose en cours, même pas encore préparée.
+                let waiting = self.actions.len();
+                self.actions
+                    .retain(|action| !matches!(action, Action::Place { .. }));
+                if self.placing.take().is_none() && waiting == self.actions.len() {
+                    self.message.clear();
+                    self.actions.push(Action::Remove { eye, forward });
                 }
             }
             MouseButton::Right => {
                 self.message.clear();
-                if let Some(pending) = self.placing.take() {
-                    self.confirm(pending);
-                    return;
-                }
-                match self.scene.prepare(&self.brush, eye, forward) {
-                    Ok(Ok(mut pending)) => {
-                        pending.prefer(self.last_fixing);
-                        // Sans choix à faire, la pose est immédiate.
-                        if pending.choices.len() > 1 {
-                            self.placing = Some(pending);
-                        } else {
-                            self.confirm(pending);
-                        }
-                    }
-                    Ok(Err(refusal)) => self.message = refusal.message().into(),
-                    Err(error) => eprintln!("pose refusée : {error}"),
-                }
+                let brush = self.brush;
+                self.actions.push(Action::Place {
+                    brush,
+                    eye,
+                    forward,
+                });
             }
-            MouseButton::Middle => {
-                if let Some(brush) = self.scene.pick(eye, forward) {
-                    self.brush = brush;
-                }
-            }
+            MouseButton::Middle => self.actions.push(Action::Pick { eye, forward }),
             _ => {}
         }
     }
@@ -394,10 +524,14 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.update();
+                if self.failure.is_some() {
+                    event_loop.exit();
+                    return;
+                }
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
                 let ghost = match &self.placing {
                     Some(pending) => Some(pending.drawn()),
-                    None => self.scene.preview(&self.brush, eye, forward),
+                    None => self.view.preview(&self.brush, eye, forward),
                 };
                 let status = hud::Status {
                     brush: &self.brush,
@@ -411,9 +545,9 @@ impl ApplicationHandler for App {
                     help: self.help,
                     stress: self.stress,
                 };
-                let lines = hud::lines(&self.scene, &status);
+                let lines = hud::lines(&self.view, &status);
                 if let Some(graphics) = &mut self.graphics {
-                    graphics.draw(&self.scene, &self.camera, ghost, self.stress, &lines);
+                    graphics.draw(&self.view, &self.camera, ghost, self.stress, &lines);
                     graphics.window.request_redraw();
                 }
                 self.frames += 1;
@@ -438,11 +572,16 @@ impl ApplicationHandler for App {
 pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let mut scene = Scene::new(kind)?;
+    let camera = Camera::new();
+    scene.set_player(Some(camera.eye))?;
     let mut app = App {
         graphics: None,
         kind,
-        scene: Scene::new(kind)?,
-        camera: Camera::new(),
+        view: scene.view(),
+        physics: Worker::new(scene)?,
+        actions: Vec::new(),
+        camera,
         brush: Brush::default(),
         mode: Mode::Form,
         placing: None,
@@ -450,6 +589,7 @@ pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
         message: String::new(),
         help: true,
         stress: false,
+        solid: true,
         keys: HashSet::new(),
         captured: false,
         paused: false,

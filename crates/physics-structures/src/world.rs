@@ -226,8 +226,6 @@ pub struct Structures {
 const TOUCHING: f64 = 3e-3;
 /// Durée supposée d'un choc : la force vaut l'impulsion divisée par ce temps.
 const IMPACT_TIME: f64 = 0.01;
-/// Au-delà, les pièces ne se fendent plus.
-const MOST_PARTS: usize = 160;
 /// Part du pas courant dans la force d'appui lissée.
 const SMOOTHING: f64 = 0.25;
 
@@ -315,6 +313,14 @@ impl Structures {
             .map(|state| (state.position, state.orientation))
     }
 
+    /// Vrai si la pièce dort avec son ensemble.
+    pub fn asleep(&self, simulation: &Simulation, id: PartId) -> bool {
+        self.pieces
+            .get(&id)
+            .and_then(|piece| piece.body)
+            .is_some_and(|body| simulation.is_asleep(body))
+    }
+
     /// Toutes les pièces.
     pub fn parts(&self) -> impl Iterator<Item = PartId> + '_ {
         self.pieces.keys().copied()
@@ -360,7 +366,9 @@ impl Structures {
             .reduce(f64::max)
     }
 
-    /// Taux de travail de la section la plus sollicitée **dans** la pièce.
+    /// Taux de la section la plus proche de céder **dans** la pièce : contrainte
+    /// rapportée à la résistance, ou au niveau plus élevé qu'exige l'énergie
+    /// d'une fissure dans une petite pièce.
     pub fn section_stress(&self, id: PartId) -> Option<f64> {
         self.pieces.get(&id)?.section.map(|(_, value)| value)
     }
@@ -711,7 +719,7 @@ impl Structures {
             .iter()
             .filter_map(|(&id, piece)| {
                 let (cut, value) = piece.section?;
-                (value > 1.0 && self.pieces.len() < MOST_PARTS).then_some((id, cut, value))
+                (value > 1.0).then_some((id, cut, value))
             })
             .collect();
         let mut report = Report {
@@ -863,7 +871,9 @@ impl Structures {
             let side = (2 * axis + usize::from(push[axis] < 0.0)) as u8;
             let face: Face = (side, contact.other.0.index(), contact.other.1);
             let patch = table.entry((id, face)).or_insert(Patch::EMPTY);
-            patch.foundation = !self.assemblies.contains_key(&contact.other.0);
+            // Un corps mobile non construit (un joueur) n'est pas un sol rigide.
+            patch.foundation = !self.assemblies.contains_key(&contact.other.0)
+                && simulation.body(contact.other.0).is_none();
             patch.add(point, back * contact.impulse / time);
         }
         for (&id, piece) in &mut self.pieces {
@@ -893,7 +903,13 @@ impl Structures {
         self.gather_contacts(simulation);
         let mut results = BTreeMap::new();
         let mut sections: BTreeMap<PartId, (usize, f64)> = BTreeMap::new();
-        for assembly in self.assemblies.values() {
+        // Pièces endormies : mêmes charges, mêmes efforts qu'à l'endormissement.
+        let mut asleep: BTreeSet<PartId> = BTreeSet::new();
+        for (&body, assembly) in &self.assemblies {
+            if simulation.is_asleep(body) {
+                asleep.extend(&assembly.parts);
+                continue;
+            }
             // Les appuis au sol d'un corps libre sont déjà des contacts du moteur.
             let mut joints: Vec<usize> = (0..self.joints.len())
                 .filter(|&j| {
@@ -1047,6 +1063,10 @@ impl Structures {
                     &local,
                     &actions,
                     &piece.material.strength,
+                    (
+                        piece.mass / piece.material.density,
+                        piece.material.characteristic_length(),
+                    ),
                 ) {
                     sections.insert(id, worst);
                 }
@@ -1056,7 +1076,9 @@ impl Structures {
             self.joints[j].utilization = value;
         }
         for (id, piece) in &mut self.pieces {
-            piece.section = sections.get(id).copied();
+            if !asleep.contains(id) {
+                piece.section = sections.get(id).copied();
+            }
         }
     }
 

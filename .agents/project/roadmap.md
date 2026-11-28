@@ -75,6 +75,6 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 
 ## Prochaine action
 
-Les jalons V0.0 à V0.3 sont terminés (V0.2 et V0.3 vérifiées en local, pas encore en intégration continue). La V0.4 est en cours : il reste les référentiels. Voir l'[état actuel](current-state.md).
+Les jalons V0.0 à V0.4 sont terminés (V0.2 à V0.4 vérifiées en local, pas encore toutes en intégration continue). La V0.5 est entamée. Voir l'[état actuel](current-state.md).
 
 Les étapes détaillées sont dans la [boucle de simulation](../design/simulation-loop.md) et les [cas de référence](../validation/reference-cases.md). La présentation des phases figure dans le [README](../../README.md).

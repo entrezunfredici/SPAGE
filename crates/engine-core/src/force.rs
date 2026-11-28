@@ -49,8 +49,9 @@ impl<'a> BodyState<'a> {
 
 /// Contrat d'une loi de force apportée par un domaine.
 ///
-/// Les modèles actifs s'additionnent : aucun n'en remplace un autre.
-pub trait ForceModel: Debug {
+/// Les modèles actifs s'additionnent : aucun n'en remplace un autre. Un modèle
+/// doit pouvoir changer de fil avec la simulation qui le porte.
+pub trait ForceModel: Debug + Send {
     /// Force exercée sur le corps à l'instant donné. N'est appelée qu'après
     /// [`ForceModel::check_shape`] et [`ForceModel::check_validity`].
     fn force(&self, body: &BodyState<'_>, time: Time) -> Force;

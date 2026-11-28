@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    Collider, ConvexHull, DQuat, DVec3, Particle, Plane, Shape, Simulation, SimulationError,
-    convex_triangles,
+    BodyId, Collider, ConvexHull, DQuat, DVec3, Particle, Plane, Shape, Simulation,
+    SimulationError, convex_triangles,
 };
 use physics_dynamics::UniformGravity;
 use physics_structures::{
@@ -16,12 +16,11 @@ use physics_structures::{
 
 use crate::build::{Brush, Form, Mesh, Model, model};
 use crate::mesh::{self, Vertex};
+use crate::player::{Player, RADIUS};
 use crate::ray::Hitbox;
 
 /// Pas fixe de la physique, en secondes.
 pub const TIME_STEP: f64 = 1.0 / 120.0;
-/// Au-delà, les nouveaux objets sont refusés pour garder la fluidité.
-pub const MAX_PARTS: usize = 80;
 /// Fluidité avant précision : le défaut du moteur (4000) coûte dix fois plus.
 const SOLVER_ITERATIONS: usize = 150;
 /// Une pièce plus loin de l'origine est retirée.
@@ -133,7 +132,6 @@ pub enum Refusal {
     /// Rien à portée.
     NoTarget,
     Occupied,
-    Full,
 }
 
 impl Refusal {
@@ -141,7 +139,6 @@ impl Refusal {
         match self {
             Self::NoTarget => "RIEN A PORTEE",
             Self::Occupied => "EMPLACEMENT OCCUPE",
-            Self::Full => "TROP D OBJETS",
         }
     }
 }
@@ -152,9 +149,15 @@ pub struct Scene {
     objects: BTreeMap<PartId, Object>,
     /// Dernière rupture, pour l'affichage.
     broken: Option<String>,
-    /// Maillages des morceaux.
-    fragments: BTreeMap<u64, Vec<Vertex>>,
+    /// Maillages des morceaux, partagés avec les vues.
+    fragments: BTreeMap<u64, Arc<[Vertex]>>,
     next_fragment: u64,
+    /// Le joueur, quand il a un corps.
+    player: Option<Player>,
+    /// Où le joueur veut avoir les yeux.
+    target: DVec3,
+    /// Le sol.
+    ground: BodyId,
 }
 
 /// Description d'une pièce à créer.
@@ -274,10 +277,11 @@ impl Scene {
         let id = simulation.bodies().next().expect("le témoin existe");
         simulation.remove_body(id);
         simulation.use_interactive_contacts(SOLVER_ITERATIONS);
+        simulation.use_sleeping();
         simulation.add_field(Box::new(UniformGravity::new(Acceleration(GRAVITY))?))?;
         let floor =
             Collider::new(Arc::new(Plane::new(DVec3::Z)?), RESTITUTION)?.with_friction(FRICTION)?;
-        simulation.add_static(Position(DVec3::ZERO), floor)?;
+        let ground = simulation.add_static(Position(DVec3::ZERO), floor)?;
 
         let mut scene = Self {
             simulation,
@@ -286,6 +290,9 @@ impl Scene {
             broken: None,
             fragments: BTreeMap::new(),
             next_fragment: 0,
+            player: None,
+            target: DVec3::ZERO,
+            ground,
         };
         for spawn in contents(kind)? {
             scene.add(spawn, &[], Fixing::Resting)?;
@@ -342,48 +349,11 @@ impl Scene {
 
     /// Première pièce ou sol rencontré par le regard, à portée.
     pub fn aim(&self, eye: DVec3, direction: DVec3) -> Option<Aim> {
-        let mut best: Option<Aim> = None;
-        let mut offer = |distance: f64, normal: DVec3, part: Option<PartId>| {
-            if distance <= REACH && best.as_ref().is_none_or(|b| distance < b.distance) {
-                best = Some(Aim {
-                    distance,
-                    point: eye + direction * distance,
-                    normal,
-                    part,
-                });
-            }
-        };
-        if direction.z < 0.0 && eye.z > 0.0 {
-            offer(-eye.z / direction.z, DVec3::Z, None);
-        }
-        for (&id, object) in &self.objects {
-            let Some((position, orientation)) = self.placed(id) else {
-                continue;
-            };
-            // Le rayon est ramené dans le repère de la pièce.
-            let back = orientation.inverse();
-            if let Some((distance, normal)) =
-                object.hitbox.hit(back * (eye - position), back * direction)
-            {
-                offer(distance, orientation * normal, Some(id));
-            }
-        }
-        best
-    }
-
-    /// La forme du pinceau, là où elle serait posée.
-    pub fn preview(&self, brush: &Brush, eye: DVec3, direction: DVec3) -> Option<Drawn> {
-        let aim = self.aim(eye, direction)?;
-        let model = brush.model().ok()?;
-        Some(Drawn {
-            position: brush.center(model.shape.as_ref(), aim.point, aim.normal),
-            orientation: brush.orientation(),
-            visual: Visual {
-                mesh: model.mesh,
-                scale: model.scale,
-                color: brush.material.color,
-            },
-        })
+        let parts = self.objects.iter().filter_map(|(&id, object)| {
+            let (position, orientation) = self.placed(id)?;
+            Some((id, position, orientation, &object.hitbox))
+        });
+        nearest(eye, direction, parts)
     }
 
     /// Premier temps de la pose : place la forme du pinceau contre la surface
@@ -394,9 +364,6 @@ impl Scene {
         eye: DVec3,
         direction: DVec3,
     ) -> Result<Result<Pending, Refusal>, SimulationError> {
-        if self.objects.len() >= MAX_PARTS {
-            return Ok(Err(Refusal::Full));
-        }
         let Some(aim) = self.aim(eye, direction) else {
             return Ok(Err(Refusal::NoTarget));
         };
@@ -415,7 +382,11 @@ impl Scene {
                     (low + margin).cmplt(max).all() && (min + margin).cmplt(high).all()
                 })
         });
-        if overlaps || low.z < -5e-3 {
+        let on_player = self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.overlaps(&self.simulation, low, high));
+        if overlaps || on_player || low.z < -5e-3 {
             return Ok(Err(Refusal::Occupied));
         }
         let touches = self.structures.touching(
@@ -476,10 +447,16 @@ impl Scene {
 
     /// Lance une boule de 4 kg à 12 m/s depuis le point de vue.
     pub fn throw_ball(&mut self, eye: DVec3, direction: DVec3) -> Result<(), SimulationError> {
-        if self.objects.len() >= MAX_PARTS {
-            return Ok(());
+        let mut position = eye + direction * 0.6;
+        // La boule ne naît pas dans le joueur, même en visant à ses pieds.
+        if let Some(player) = &self.player {
+            for further in 1..20 {
+                if !player.near(&self.simulation, position, RADIUS.min(0.15)) {
+                    break;
+                }
+                position = eye + direction * (0.6 + 0.1 * f64::from(further));
+            }
         }
-        let position = eye + direction * 0.6;
         let mut spawn = decor(
             DVec3::new(position.x, position.y, position.z.max(0.16)),
             Form::Sphere,
@@ -501,9 +478,30 @@ impl Scene {
             .sum()
     }
 
+    /// Donne un corps au joueur, ou le retire. Sans corps, la caméra traverse
+    /// tout.
+    pub fn set_player(&mut self, eye: Option<DVec3>) -> Result<(), SimulationError> {
+        if let Some(player) = self.player.take() {
+            player.remove(&mut self.simulation);
+        }
+        if let Some(eye) = eye {
+            self.player = Some(Player::new(&mut self.simulation, eye)?);
+            self.target = eye;
+        }
+        Ok(())
+    }
+
+    /// Où le joueur veut aller, pour les prochains pas.
+    pub fn steer(&mut self, eye: DVec3) {
+        self.target = eye;
+    }
+
     /// Avance d'un pas, remplace les pièces fendues par leurs morceaux et
     /// retire les pièces parties trop loin.
     pub fn step(&mut self) -> Result<(), SimulationError> {
+        if let Some(player) = &self.player {
+            player.drive(&mut self.simulation, self.target, GRAVITY, TIME_STEP)?;
+        }
         let report = self.structures.step(&mut self.simulation)?;
         for broke in report.broken {
             let place = match broke.support {
@@ -549,7 +547,8 @@ impl Scene {
             let triangles = convex_triangles(&fragment.vertices);
             let number = self.next_fragment;
             self.next_fragment += 1;
-            self.fragments.insert(number, mesh::polyhedron(&triangles));
+            self.fragments
+                .insert(number, mesh::polyhedron(&triangles).into());
             self.objects.insert(
                 fragment.id,
                 Object {
@@ -574,12 +573,7 @@ impl Scene {
         }
     }
 
-    /// Maillages des morceaux présents.
-    pub fn fragments(&self) -> &BTreeMap<u64, Vec<Vertex>> {
-        &self.fragments
-    }
-
-    /// Message de la dernière rupture, une seule fois.
+    /// Dernière rupture, une seule fois.
     pub fn take_broken(&mut self) -> Option<String> {
         self.broken.take()
     }
@@ -588,27 +582,161 @@ impl Scene {
         self.objects.len()
     }
 
+    /// Copie de ce qui se voit, pour l'affichage.
+    pub fn view(&self) -> View {
+        let parts = self
+            .objects
+            .iter()
+            .filter_map(|(&id, object)| {
+                let (position, orientation) = self.placed(id)?;
+                // Le pire des fixations et de la section la plus sollicitée.
+                let worst = [
+                    self.structures.stress(id),
+                    self.structures.section_stress(id),
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(f64::max);
+                Some(Seen {
+                    id,
+                    drawn: Drawn {
+                        position,
+                        orientation,
+                        visual: object.visual,
+                    },
+                    hitbox: object.hitbox.clone(),
+                    stress: worst,
+                })
+            })
+            .collect();
+        View {
+            parts,
+            fragments: self.fragments.clone(),
+            consumed: Family::ALL
+                .into_iter()
+                .map(|family| (family, self.consumed(family)))
+                .collect(),
+            count: self.len(),
+            asleep: self
+                .objects
+                .keys()
+                .filter(|&&id| self.structures.asleep(&self.simulation, id))
+                .count(),
+            player: self.player.as_ref().and_then(|player| {
+                Some((
+                    player.eye(&self.simulation)?,
+                    player.touching(&self.simulation, self.ground),
+                ))
+            }),
+        }
+    }
+}
+
+/// Premier obstacle rencontré par le regard, à portée : le sol ou une pièce.
+fn nearest<'a>(
+    eye: DVec3,
+    direction: DVec3,
+    parts: impl Iterator<Item = (PartId, DVec3, DQuat, &'a Hitbox)>,
+) -> Option<Aim> {
+    let mut best: Option<Aim> = None;
+    let mut offer = |distance: f64, normal: DVec3, part: Option<PartId>| {
+        if distance <= REACH && best.as_ref().is_none_or(|b| distance < b.distance) {
+            best = Some(Aim {
+                distance,
+                point: eye + direction * distance,
+                normal,
+                part,
+            });
+        }
+    };
+    if direction.z < 0.0 && eye.z > 0.0 {
+        offer(-eye.z / direction.z, DVec3::Z, None);
+    }
+    for (id, position, orientation, hitbox) in parts {
+        // Le rayon est ramené dans le repère de la pièce.
+        let back = orientation.inverse();
+        if let Some((distance, normal)) = hitbox.hit(back * (eye - position), back * direction) {
+            offer(distance, orientation * normal, Some(id));
+        }
+    }
+    best
+}
+
+/// Pièce telle que l'affichage la voit.
+struct Seen {
+    id: PartId,
+    drawn: Drawn,
+    hitbox: Hitbox,
+    /// Taux de travail le plus élevé, si la pièce en a un.
+    stress: Option<f64>,
+}
+
+/// Ce qui se voit de la scène à un instant. L'affichage la lit pendant que la
+/// scène elle-même avance sur son fil.
+pub struct View {
+    parts: Vec<Seen>,
+    fragments: BTreeMap<u64, Arc<[Vertex]>>,
+    consumed: Vec<(Family, f64)>,
+    count: usize,
+    asleep: usize,
+    /// Yeux du corps du joueur, et s'il touche quelque chose.
+    player: Option<(DVec3, bool)>,
+}
+
+impl View {
+    /// Maillages des morceaux présents.
+    pub fn fragments(&self) -> &BTreeMap<u64, Arc<[Vertex]>> {
+        &self.fragments
+    }
+
+    pub fn consumed(&self, family: Family) -> f64 {
+        self.consumed
+            .iter()
+            .find(|(f, _)| *f == family)
+            .map_or(0.0, |&(_, volume)| volume)
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Pièces endormies.
+    pub fn asleep(&self) -> usize {
+        self.asleep
+    }
+
+    /// Yeux du corps du joueur, et s'il touche quelque chose.
+    pub fn player(&self) -> Option<(DVec3, bool)> {
+        self.player
+    }
+
+    /// La forme du pinceau, là où elle serait posée.
+    pub fn preview(&self, brush: &Brush, eye: DVec3, direction: DVec3) -> Option<Drawn> {
+        let parts = self
+            .parts
+            .iter()
+            .map(|p| (p.id, p.drawn.position, p.drawn.orientation, &p.hitbox));
+        let aim = nearest(eye, direction, parts)?;
+        let model = brush.model().ok()?;
+        Some(Drawn {
+            position: brush.center(model.shape.as_ref(), aim.point, aim.normal),
+            orientation: brush.orientation(),
+            visual: Visual {
+                mesh: model.mesh,
+                scale: model.scale,
+                color: brush.material.color,
+            },
+        })
+    }
+
     /// Les pièces ; avec `stress`, les pièces liées sont colorées par leurs efforts.
     pub fn drawn(&self, stress: bool) -> impl Iterator<Item = Drawn> {
-        self.objects.iter().filter_map(move |(&id, object)| {
-            let (position, orientation) = self.placed(id)?;
-            let mut visual = object.visual;
-            // Le pire des fixations et de la section la plus sollicitée.
-            let worst = [
-                self.structures.stress(id),
-                self.structures.section_stress(id),
-            ]
-            .into_iter()
-            .flatten()
-            .reduce(f64::max);
-            if stress && let Some(value) = worst {
-                visual.color = stress_color(value);
+        self.parts.iter().map(move |part| {
+            let mut drawn = part.drawn;
+            if stress && let Some(value) = part.stress {
+                drawn.visual.color = stress_color(value);
             }
-            Some(Drawn {
-                position,
-                orientation,
-                visual,
-            })
+            drawn
         })
     }
 }
@@ -629,7 +757,7 @@ mod tests {
         for kind in [Kind::Wall, Kind::Tower, Kind::Shapes, Kind::Site] {
             let mut scene = Scene::new(kind).unwrap();
             run(&mut scene, 120);
-            for body in scene.drawn(false) {
+            for body in scene.view().drawn(false) {
                 assert!(body.position.z > 0.1, "{} : {}", kind.name(), body.position);
             }
         }
@@ -644,6 +772,7 @@ mod tests {
         assert_eq!(scene.len(), count + 1);
         run(&mut scene, 180);
         let moved = scene
+            .view()
             .drawn(false)
             .filter(|body| body.visual.mesh == Mesh::Cube && body.position.y > 0.1)
             .count();
@@ -770,10 +899,11 @@ mod tests {
         run(&mut scene, 120);
         assert!(scene.len() > before, "rien ne s'est fendu");
         assert!(scene.take_broken().unwrap().starts_with("CASSE: CALCAIRE"));
-        assert!(!scene.fragments().is_empty());
-        for body in scene.drawn(true) {
+        let view = scene.view();
+        assert!(!view.fragments().is_empty());
+        for body in view.drawn(true) {
             if let Mesh::Fragment(number) = body.visual.mesh {
-                assert!(scene.fragments().contains_key(&number));
+                assert!(view.fragments().contains_key(&number));
             }
         }
     }
@@ -852,6 +982,169 @@ mod tests {
     }
 
     #[test]
+    fn a_sleeping_slab_keeps_its_stress_and_can_still_break() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let mut stone = Brush {
+            material: Material::named("CALCAIRE").unwrap(),
+            size: DVec3::new(0.2, 0.4, 0.3),
+            snap: false,
+            ..Brush::default()
+        };
+        let wedge = DVec3::new(-2.0, 0.0, 0.0);
+        place(&mut scene, &stone, wedge, Fixing::Anchor);
+        stone.size = DVec3::new(2.0, 0.4, 0.1);
+        let top = DVec3::new(-2.0, 0.0, 0.301);
+        place(&mut scene, &stone, top, Fixing::Resting);
+        let slab = scene.objects.keys().copied().max().unwrap();
+        run(&mut scene, 480);
+        // La dalle, penchée sur un bout, dort ; son effort reste connu.
+        assert!(scene.view().asleep() > 0, "rien ne dort");
+        assert!(scene.structures.asleep(&scene.simulation, slab));
+        let stress = scene.structures.section_stress(slab);
+        assert!(stress.is_some_and(|value| value > 0.0), "{stress:?}");
+        run(&mut scene, 120);
+        assert_eq!(scene.structures.section_stress(slab), stress);
+        assert_eq!(scene.take_broken(), None);
+        // Un bloc d'acier posé dessus la réveille et la fend.
+        let heavy = Brush {
+            size: DVec3::splat(0.4),
+            material: Material::named("ACIER").unwrap(),
+            snap: false,
+            ..Brush::default()
+        };
+        let target = DVec3::new(-2.8, 0.0, 0.402);
+        let (eye, direction) = look_at(target);
+        let pending = scene.prepare(&heavy, eye, direction).unwrap();
+        scene.confirm(pending.unwrap()).unwrap();
+        run(&mut scene, 240);
+        assert!(scene.take_broken().is_some_and(|b| b.starts_with("CASSE")));
+    }
+
+    /// Le joueur marche vers `+x` contre le bloc témoin ; distance parcourue par
+    /// ce bloc et position finale des yeux.
+    fn walk_into(material: &str) -> (f64, DVec3) {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let brush = Brush {
+            material: Material::named(material).unwrap(),
+            snap: false,
+            ..Brush::default()
+        };
+        place(
+            &mut scene,
+            &brush,
+            DVec3::new(-2.0, 0.0, 0.0),
+            Fixing::Resting,
+        );
+        let block = scene.objects.keys().copied().max().unwrap();
+        run(&mut scene, 240);
+        assert!(scene.structures.asleep(&scene.simulation, block));
+        let start = scene.placed(block).unwrap().0;
+        let eye = DVec3::new(start.x - 1.0, start.y, 1.45);
+        scene.set_player(Some(eye)).unwrap();
+        for step in 0..240 {
+            // 1 m/s : la cible avance, le corps suit.
+            scene.steer(eye + DVec3::X * (f64::from(step) / 120.0));
+            scene.step().unwrap();
+        }
+        let moved = scene.placed(block).unwrap().0.x - start.x;
+        (moved, scene.view().player().unwrap().0)
+    }
+
+    #[test]
+    fn the_player_pushes_wood_but_not_a_block_of_steel() {
+        // 32 kg de pin : frottement 160 N, sous les 600 N du joueur.
+        let (moved, eye) = walk_into("PIN");
+        assert!(moved > 0.5, "bois : {moved}");
+        assert!((eye.z - 1.45).abs() < 0.05, "{eye}");
+        // 499 kg d'acier : frottement 2,4 kN.
+        let (moved, _) = walk_into("ACIER");
+        assert!(moved.abs() < 0.02, "acier : {moved}");
+    }
+
+    #[test]
+    fn a_placement_inside_the_player_is_refused() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        scene.set_player(Some(DVec3::new(-2.0, 0.0, 1.45))).unwrap();
+        let eye = DVec3::new(-2.0, -2.0, 2.0);
+        let target = DVec3::new(-2.0, 0.0, 0.0);
+        let found = scene.prepare(&Brush::default(), eye, (target - eye).normalize());
+        assert_eq!(found.unwrap().err(), Some(Refusal::Occupied));
+    }
+
+    /// Mesure, pas un test : coût par pas quand des dalles se fendent.
+    /// `cargo test --release -p sandbox breaking_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "mesure de performance"]
+    fn breaking_cost() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let rows = [-0.8, 0.0, 0.8];
+        let stone = |size| Brush {
+            material: Material::named("CALCAIRE").unwrap(),
+            size,
+            snap: false,
+            ..Brush::default()
+        };
+        // Trois dalles à cheval sur des cales, puis un bloc d'acier sur chacune.
+        for y in rows {
+            let wedge = stone(DVec3::new(0.2, 0.4, 0.3));
+            place(&mut scene, &wedge, DVec3::new(-2.0, y, 0.0), Fixing::Anchor);
+            let slab = stone(DVec3::new(2.0, 0.4, 0.1));
+            let top = DVec3::new(-2.0, y, 0.301);
+            place(&mut scene, &slab, top, Fixing::Resting);
+        }
+        run(&mut scene, 60);
+        let heavy = Brush {
+            size: DVec3::splat(0.4),
+            material: Material::named("ACIER").unwrap(),
+            snap: false,
+            ..Brush::default()
+        };
+        for y in rows {
+            let target = DVec3::new(-2.8, y, 0.402);
+            place(&mut scene, &heavy, target, Fixing::Resting);
+        }
+        let mut times: Vec<f64> = (0..480)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                scene.step().unwrap();
+                1e3 * start.elapsed().as_secs_f64()
+            })
+            .collect();
+        // Empreinte de l'état final : deux versions au résultat identique au bit
+        // près affichent la même.
+        let mut hash = std::hash::DefaultHasher::new();
+        for body in scene.view().drawn(false) {
+            let (p, q) = (body.position, body.orientation);
+            for value in [p.x, p.y, p.z, q.x, q.y, q.z, q.w] {
+                std::hash::Hash::hash(&value.to_bits(), &mut hash);
+            }
+        }
+        println!("empreinte {:016x}", std::hash::Hasher::finish(&hash));
+        // Débris au repos : 4 s plus tard, puis le coût d'un pas.
+        run(&mut scene, 480);
+        let start = std::time::Instant::now();
+        run(&mut scene, 240);
+        println!(
+            "ensuite : {} endormies sur {}, {:.2} ms par pas",
+            scene.view().asleep(),
+            scene.len(),
+            1e3 * start.elapsed().as_secs_f64() / 240.0
+        );
+        let total: f64 = times.iter().sum();
+        let budget = 1e3 * TIME_STEP;
+        let late = times.iter().filter(|&&t| t > budget).count();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{} pièces ; médiane {:.1} ms, p95 {:.1} ms, max {:.0} ms, total {:.0} ms, {late} pas sur 480 au-delà de {budget:.1} ms",
+            scene.len(),
+            times[240],
+            times[456],
+            times[479],
+            total
+        );
+    }
+
+    #[test]
     fn impossible_placements_are_refused() {
         let scene = Scene::new(Kind::Site).unwrap();
         let brush = Brush::default();
@@ -874,18 +1167,27 @@ mod tests {
             brush.adjust(Mode::Form, 1);
         }
         run(&mut scene, 240);
-        for body in scene.drawn(true) {
+        for body in scene.view().drawn(true) {
             assert!(body.position.z > 0.08, "{body:?}");
         }
     }
 
     #[test]
-    fn the_number_of_parts_is_limited() {
+    fn the_number_of_parts_is_not_limited() {
         let mut scene = Scene::new(Kind::Tower).unwrap();
-        for i in 0..100 {
+        let before = scene.len();
+        for i in 0..300 {
             let eye = DVec3::new(f64::from(i), 5.0, 3.0);
             scene.throw_ball(eye, DVec3::X).unwrap();
         }
-        assert_eq!(scene.len(), MAX_PARTS);
+        assert_eq!(scene.len(), before + 300);
+        let brush = Brush::default();
+        place(
+            &mut scene,
+            &brush,
+            DVec3::new(-2.0, 0.0, 0.0),
+            Fixing::Resting,
+        );
+        assert_eq!(scene.view().drawn(false).count(), before + 301);
     }
 }

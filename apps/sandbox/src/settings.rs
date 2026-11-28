@@ -1,0 +1,138 @@
+//! Réglages choisis par le joueur : mode, précision et affichage.
+
+/// Comment on se sert de la simulation
+/// ([ADR 0007](../../../.agents/design/adr/0007-reference-frames-and-simulation-modes.md)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Play {
+    /// Optimix : en temps réel, avec des simplifications.
+    Game,
+    /// SimulMax : précision d'abord, même plus lent que le temps réel.
+    Lab,
+}
+
+impl Play {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Game => "JEU (OPTIMIX)",
+            Self::Lab => "LABORATOIRE (SIMULMAX)",
+        }
+    }
+
+    /// Précision proposée à l'entrée dans ce mode.
+    pub fn precision(self) -> Precision {
+        match self {
+            Self::Game => Precision::default(),
+            Self::Lab => Precision::new(Precision::LEVELS),
+        }
+    }
+}
+
+/// Effort consacré au calcul à un niveau de précision.
+#[derive(Debug, Clone, Copy)]
+pub struct Effort {
+    /// Itérations au plus pour les appuis.
+    pub iterations: usize,
+    /// Tours au plus pour écarter les recouvrements.
+    pub separations: usize,
+    /// Recouvrement toléré, relatif à la taille des pièces.
+    pub slop: f64,
+    /// Les groupes immobiles cessent d'être calculés.
+    pub sleeping: bool,
+}
+
+/// Curseur entre rapidité (1) et précision (5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Precision(u8);
+
+impl Precision {
+    pub const LEVELS: u8 = 5;
+
+    pub fn new(level: u8) -> Self {
+        Self(level.clamp(1, Self::LEVELS))
+    }
+
+    pub fn level(self) -> u8 {
+        self.0
+    }
+
+    /// Niveau voisin, sans dépasser les extrémités.
+    pub fn step(self, notches: i32) -> Self {
+        let level = i32::from(self.0).saturating_add(notches);
+        Self::new(level.clamp(1, i32::from(Self::LEVELS)) as u8)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            1 => "TRES RAPIDE",
+            2 => "RAPIDE",
+            3 => "EQUILIBREE",
+            4 => "PRECISE",
+            _ => "MAXIMALE",
+        }
+    }
+
+    pub fn effort(self) -> Effort {
+        let (iterations, separations, slop) = match self.0 {
+            1 => (60, 8, 1e-4),
+            2 => (100, 12, 3e-5),
+            3 => (150, 20, 1e-5),
+            4 => (600, 60, 1e-7),
+            // Les valeurs par défaut du moteur.
+            _ => (4_000, 200, 1e-9),
+        };
+        Effort {
+            iterations,
+            separations,
+            slop,
+            sleeping: self.0 < Self::LEVELS,
+        }
+    }
+}
+
+impl Default for Precision {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+/// Tout ce que le menu des paramètres règle.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    pub play: Play,
+    pub precision: Precision,
+    pub help: bool,
+    /// Pièces colorées selon leurs efforts.
+    pub stress: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            play: Play::Game,
+            precision: Precision::default(),
+            help: true,
+            stress: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_higher_level_never_computes_less() {
+        for level in 2..=Precision::LEVELS {
+            let (less, more) = (
+                Precision::new(level - 1).effort(),
+                Precision::new(level).effort(),
+            );
+            assert!(more.iterations > less.iterations && more.separations > less.separations);
+            assert!(more.slop < less.slop);
+        }
+        assert_eq!(Precision::default().step(9).level(), Precision::LEVELS);
+        assert_eq!(Precision::default().step(-9).level(), 1);
+        assert!(!Play::Lab.precision().effort().sleeping);
+        assert!(Play::Game.precision().effort().sleeping);
+    }
+}

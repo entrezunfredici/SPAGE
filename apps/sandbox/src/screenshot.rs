@@ -67,7 +67,7 @@ pub fn save(
         stress: false,
     };
     let lines = hud::lines(scene, &status);
-    let quads = hud::layout(&lines, WIDTH as f32, HEIGHT as f32);
+    let quads = hud::layout(&lines, WIDTH as f32, HEIGHT as f32, true);
     let frame = Frame {
         view_projection: camera.view_projection(WIDTH as f32 / HEIGHT as f32),
         bodies: &bodies,

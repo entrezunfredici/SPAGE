@@ -49,6 +49,8 @@ Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre
 - Pas de frottement calculé pour un contact sans poussée ni frottement acquis, ni d'écart pour deux boîtes disjointes lors de la correction des recouvrements.
 - L'écart entre deux pièces demandé de nouveau avec les mêmes formes aux **mêmes bits** de position est relu en mémoire (sauf contre un plan ou entre sphères, moins coûteux à recalculer). Les formes sont supposées immuables.
 - Les groupes de contacts sans corps mobile commun sont répartis sur les cœurs quand la résolution est longue. Ils s'arrêtent au même passage qu'un calcul sur un seul cœur : résultat identique au bit près.
+- Les écarts entre paires (appuis, groupes serrés, chaque tour de correction des recouvrements) et les premières prédictions de chocs sont calculés sur plusieurs cœurs. Une pièce déplacée entre-temps change de position, donc est recalculée : résultat identique au bit près quel que soit le nombre de threads (`RAYON_NUM_THREADS`).
+- À l'intérieur d'un seul groupe de contacts, la résolution reste **sur un cœur** : chaque impulsion dépend des précédentes.
 
 ## Choix propres au projet
 

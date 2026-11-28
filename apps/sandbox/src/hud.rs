@@ -67,6 +67,7 @@ fn glyph(c: char) -> [u8; 7] {
         '>' => [8, 4, 2, 1, 2, 4, 8],
         '<' => [2, 4, 8, 16, 8, 4, 2],
         '+' => [0, 4, 4, 31, 4, 4, 0],
+        ';' => [0, 12, 12, 0, 12, 4, 8],
         ',' => [0, 0, 0, 0, 12, 4, 8],
         '=' => [0, 0, 31, 0, 31, 0, 0],
         _ => [0; 7],
@@ -142,7 +143,11 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         Form::Sphere => format!("   DIAMETRE {:.1} M", size.x),
         _ => format!("   DIAMETRE {:.1}  HAUTEUR {:.1} M", size.x, size.z),
     };
-    shape += &format!("   ROTATION {:.0}", brush.yaw.to_degrees());
+    let turn = brush.angles * 180.0 / std::f64::consts::PI;
+    shape += &format!(
+        "   ROTATION X {:.0}  Y {:.0}  Z {:.0}",
+        turn.x, turn.y, turn.z
+    );
     let material = brush.material;
     let estimated = if material.estimated {
         "  (RESISTANCE ESTIMEE)"
@@ -199,6 +204,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
                 "1 2 3 4: SCENES",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
+                "O OU ECHAP: PARAMETRES   LABORATOIRE: P LANCER, R REVOIR",
             ]
             .map(String::from),
         );
@@ -208,11 +214,20 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
     lines
 }
 
-/// Texte en haut à gauche et viseur au centre d'un écran de cette taille.
-pub fn layout(lines: &[String], width: f32, height: f32) -> Vec<Quad> {
+/// Ligne de texte à cette hauteur de la fenêtre, en pixels.
+pub fn line_at(y: f32) -> usize {
+    ((y - 12.0 + 1.5 * DOT) / LINE).max(0.0) as usize
+}
+
+/// Texte en haut à gauche d'un écran de cette taille et, avec `crosshair`, le
+/// viseur au centre.
+pub fn layout(lines: &[String], width: f32, height: f32, crosshair: bool) -> Vec<Quad> {
     let mut quads = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         write(&mut quads, 12.0, 12.0 + index as f32 * LINE, line);
+    }
+    if !crosshair {
+        return quads;
     }
     let (x, y) = (width / 2.0, height / 2.0);
     for (w, h) in [(18.0, 2.0), (2.0, 18.0)] {
@@ -232,7 +247,51 @@ mod tests {
     use physics_structures::MATERIALS;
 
     use super::*;
+    use crate::menu::{Menu, Page};
+    use crate::replay::{Playback, Recording};
     use crate::scene::{Kind, Scene};
+    use crate::settings::{Play, Precision, Settings};
+
+    #[test]
+    fn every_character_of_the_replay_has_a_glyph() {
+        let mut playback = Playback::default();
+        for _ in 0..2 {
+            for line in playback.lines(&Recording::default(), playback.playing) {
+                for c in line.chars() {
+                    assert!(c == ' ' || glyph(c) != [0; 7], "{c:?} dans {line}");
+                }
+            }
+            playback.playing = false;
+            playback.faster(-3);
+        }
+    }
+
+    #[test]
+    fn every_character_of_the_menus_has_a_glyph() {
+        let mut settings = Settings::default();
+        for page in [Page::Home, Page::Settings] {
+            let mut menu = Menu::new(page);
+            for level in 1..=Precision::LEVELS {
+                settings.precision = Precision::new(level);
+                for play in [Play::Game, Play::Lab] {
+                    settings.play = play;
+                    for _ in 0..6 {
+                        menu.move_by(1);
+                        for line in menu.lines(&settings) {
+                            for c in line.chars() {
+                                assert!(c == ' ' || glyph(c) != [0; 7], "{c:?} dans {line}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // La hauteur d'une ligne écrite donne son rang.
+        for line in 0..12 {
+            let y = 12.0 + line as f32 * LINE + 3.0 * DOT;
+            assert_eq!(line_at(y), line);
+        }
+    }
 
     #[test]
     fn every_character_of_the_display_has_a_glyph() {

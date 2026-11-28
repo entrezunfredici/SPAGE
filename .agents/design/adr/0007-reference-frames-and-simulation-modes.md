@@ -1,6 +1,6 @@
 # ADR 0007 — Référentiels et modes de simulation
 
-- **Statut** — principe accepté ; référentiel implémenté (V0.4), modes à concevoir
+- **Statut** — principe accepté ; référentiel implémenté (V0.4) ; première forme des modes dans le bac à sable
 - **Date** — 26 novembre 2026
 
 ## Contexte
@@ -51,3 +51,17 @@ La représentation de plusieurs corps (avant la V0.3) doit permettre de les regr
 ## Mise en œuvre des référentiels (28 novembre 2026)
 
 Une simulation s'exprime dans **un** repère au mouvement imposé ([fiche](../../knowledge/physics/mechanics/reference-frames.md)). Plusieurs référentiels dans un même monde et le passage d'un corps de l'un à l'autre restent à concevoir.
+
+## Les modes dans le bac à sable (28 novembre 2026)
+
+Décisions de l'auteur :
+
+1. À l'ouverture, un menu fait choisir entre le **jeu** (Optimix) et le **laboratoire** (SimulMax). Un menu de paramètres, extensible, s'ouvre en cours de route.
+2. La **précision** se règle (curseur à cinq crans) et sera à terme **adaptative** : fine seulement là où ça casse ou se déforme.
+3. Le laboratoire ne vise pas le temps réel : on construit un scénario, on lance le calcul, puis on le **revoit**, y compris pendant qu'il continue.
+
+**Implémenté.** Les crans règlent l'effort des contacts (itérations, tours de correction des recouvrements, recouvrement toléré) et le sommeil ; le cran 5 reprend les valeurs par défaut du moteur, sans sommeil. Le pas de temps, la finesse de la casse et les modèles physiques sont les mêmes dans les deux modes : le laboratoire réduit des erreurs numériques, il n'ajoute pas de physique. Le critère d'influence et les niveaux de détail décrits plus haut ne sont pas faits.
+
+**À faire.** Précision adaptative, pas de temps réglable, scénarios et enregistrements sauvegardés sur disque, modèles plus fins (déformation, fissures). Le niveau moléculaire n'est pas envisageable à l'échelle d'une construction (de l'ordre de 10²⁸ molécules par mètre cube de béton).
+
+**Écart admis** entre les deux modes : toujours à fixer.

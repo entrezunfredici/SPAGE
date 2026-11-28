@@ -157,6 +157,13 @@ impl Simulation {
         self.sleep.get_or_insert_with(Sleeping::default);
     }
 
+    /// Annule [`Simulation::use_sleeping`] : les corps endormis se réveillent et
+    /// plus aucun ne s'endort.
+    pub fn stop_sleeping(&mut self) {
+        self.wake_all();
+        self.sleep = None;
+    }
+
     /// Vrai si le corps dort.
     pub fn is_asleep(&self, id: BodyId) -> bool {
         self.sleep.as_ref().is_some_and(|s| s.is_asleep(id))
@@ -197,10 +204,18 @@ impl Simulation {
     /// rapide sur une pile, qui s'enfonce et glisse alors davantage. Par défaut
     /// (4000 itérations), la précision passe avant la vitesse.
     pub fn use_interactive_contacts(&mut self, iterations: usize) {
+        self.set_contact_effort(iterations, 20, 1e-5);
+    }
+
+    /// Règle l'effort consacré aux contacts, aussi entre deux pas :
+    /// `iterations` au plus pour les appuis, `separations` tours au plus pour
+    /// écarter les recouvrements, et `slop`, le recouvrement toléré relatif à
+    /// la taille des pièces. Par défaut : `4000`, `200` et `1e-9`.
+    pub fn set_contact_effort(&mut self, iterations: usize, separations: usize, slop: f64) {
         self.effort = Effort {
             iterations: iterations.max(1),
-            separations: 20,
-            slop: 1e-5,
+            separations,
+            slop: slop.max(0.0),
         };
     }
 

@@ -62,20 +62,24 @@ pub enum Mode {
     Z,
     Scale,
     Sides,
-    Rotation,
+    TurnX,
+    TurnY,
+    TurnZ,
     Family,
     Material,
 }
 
 impl Mode {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Form,
         Self::X,
         Self::Y,
         Self::Z,
         Self::Scale,
         Self::Sides,
-        Self::Rotation,
+        Self::TurnX,
+        Self::TurnY,
+        Self::TurnZ,
         Self::Family,
         Self::Material,
     ];
@@ -88,7 +92,9 @@ impl Mode {
             Self::Z => "HAUTEUR Z",
             Self::Scale => "TAILLE (PROPORTIONS GARDEES)",
             Self::Sides => "NOMBRE DE COTES",
-            Self::Rotation => "ROTATION",
+            Self::TurnX => "ROTATION X",
+            Self::TurnY => "ROTATION Y",
+            Self::TurnZ => "ROTATION Z (VERTICALE)",
             Self::Family => "FAMILLE DE MATIERE",
             Self::Material => "MATIERE",
         }
@@ -208,6 +214,9 @@ pub fn model(form: Form, size: DVec3, sides: u32) -> Result<Model, SimulationErr
     })
 }
 
+/// Angle d'un cran de molette : 15 degrés.
+const TURN: f64 = TAU / 24.0;
+
 /// Pas de réglage des dimensions et de la grille, en mètres.
 const STEP: f64 = 0.1;
 const SMALLEST: f64 = 0.1;
@@ -220,8 +229,9 @@ pub struct Brush {
     pub size: DVec3,
     pub sides: u32,
     pub material: &'static Material,
-    /// Rotation autour de la verticale, en radians.
-    pub yaw: f64,
+    /// Rotations autour des axes fixes de la scène, en radians, appliquées dans
+    /// l'ordre `x`, `y`, puis `z` (la verticale).
+    pub angles: DVec3,
     pub snap: bool,
 }
 
@@ -232,7 +242,7 @@ impl Default for Brush {
             size: DVec3::splat(0.4),
             sides: 6,
             material: &MATERIALS[0],
-            yaw: 0.0,
+            angles: DVec3::ZERO,
             snap: true,
         }
     }
@@ -242,6 +252,11 @@ impl Default for Brush {
 fn neighbour<T: Copy + PartialEq>(list: &[T], current: T, notches: i32) -> T {
     let index = list.iter().position(|&item| item == current).unwrap_or(0) as i32;
     list[(index + notches).rem_euclid(list.len() as i32) as usize]
+}
+
+/// Angle tourné de `notches` crans, ramené dans un tour, sans dérive.
+fn turned(angle: f64, notches: i32) -> f64 {
+    ((angle / TURN).round() + f64::from(notches)).rem_euclid(24.0) * TURN
 }
 
 /// Dimension ajustée de `notches` pas, sans dérive des sommes décimales.
@@ -268,9 +283,9 @@ impl Brush {
                 let rank = (self.sides - MIN_SIDES) as i32 + notches;
                 self.sides = MIN_SIDES + rank.rem_euclid(count) as u32;
             }
-            Mode::Rotation => {
-                self.yaw = (self.yaw + f64::from(notches) * TAU / 24.0).rem_euclid(TAU);
-            }
+            Mode::TurnX => self.angles.x = turned(self.angles.x, notches),
+            Mode::TurnY => self.angles.y = turned(self.angles.y, notches),
+            Mode::TurnZ => self.angles.z = turned(self.angles.z, notches),
             Mode::Family => {
                 let family = neighbour(&Family::ALL, self.material.family, notches);
                 if let Some(first) = MATERIALS.iter().find(|m| m.family == family) {
@@ -292,7 +307,9 @@ impl Brush {
     }
 
     pub fn orientation(&self) -> DQuat {
-        DQuat::from_rotation_z(self.yaw)
+        DQuat::from_rotation_z(self.angles.z)
+            * DQuat::from_rotation_y(self.angles.y)
+            * DQuat::from_rotation_x(self.angles.x)
     }
 
     pub fn model(&self) -> Result<Model, SimulationError> {
@@ -360,5 +377,38 @@ mod tests {
         brush.adjust(Mode::Sides, 3);
         assert_eq!(brush.sides, 3);
         assert_eq!(Mode::Form.step(-1), Mode::Material);
+        // Un cran en arrière fait le tour ; 24 crans reviennent au départ.
+        brush.adjust(Mode::TurnX, -1);
+        assert!((brush.angles.x.to_degrees() - 345.0).abs() <= 1e-9);
+        brush.adjust(Mode::TurnX, 26);
+        assert!((brush.angles.x - TURN).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn a_shape_turned_on_every_axis_rests_on_the_aimed_surface() {
+        let mut brush = Brush {
+            size: DVec3::new(0.2, 0.6, 1.0),
+            snap: false,
+            ..Brush::default()
+        };
+        // Quart de tour autour de x puis de z : la hauteur se couche selon x.
+        brush.adjust(Mode::TurnX, 6);
+        brush.adjust(Mode::TurnZ, 6);
+        let turn = brush.orientation();
+        assert!((turn * DVec3::Z - DVec3::X).length() <= 1e-12);
+        assert!((turn * DVec3::X - DVec3::Y).length() <= 1e-12);
+
+        // Angles quelconques : le point le plus bas touche le sol.
+        brush.adjust(Mode::TurnX, -4);
+        brush.adjust(Mode::TurnY, 3);
+        brush.adjust(Mode::TurnZ, 1);
+        let model = brush.model().unwrap();
+        let center = brush.center(model.shape.as_ref(), DVec3::ZERO, DVec3::Z);
+        let lowest = model
+            .vertices
+            .iter()
+            .map(|&v| (center + brush.orientation() * v).z)
+            .fold(f64::INFINITY, f64::min);
+        assert!((lowest - 1e-3).abs() <= 1e-9, "{lowest}");
     }
 }

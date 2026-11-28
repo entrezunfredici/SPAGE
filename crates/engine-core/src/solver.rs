@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use glam::{DMat3, DQuat, DVec3};
+use rayon::prelude::*;
 
 use crate::Collider;
 
@@ -268,7 +269,7 @@ fn iterate_on(
         if split && pass == ALONE {
             let mut islands = islands(solids, constraints, &prepared);
             if islands.len() > 1 {
-                share(&mut islands, tolerance, limit, cores);
+                share(&mut islands, tolerance, limit);
                 change = islands.iter().map(|i| i.change).fold(0.0, f64::max);
                 for island in islands {
                     island.write_back(solids, constraints);
@@ -387,45 +388,14 @@ fn islands(solids: &[Solid], constraints: &[Constraint], prepared: &[Prepared]) 
 /// Chaque îlot avance jusqu'à son premier passage convergé à partir de la cible ;
 /// la cible devient le plus avancé, et ceux qui sont restés derrière
 /// reprennent. Aucun îlot ne peut dépasser le passage d'arrêt commun.
-fn share(islands: &mut [Island], tolerance: f64, limit: usize, cores: usize) {
-    // Les plus gros d'abord, puis chacun au groupe le moins chargé.
-    let mut order: Vec<&mut Island> = islands.iter_mut().collect();
-    order.sort_by_key(|island| std::cmp::Reverse(island.constraints.len()));
-    let mut groups: Vec<(usize, Vec<&mut Island>)> = Vec::new();
-    groups.resize_with(cores.min(order.len()), Default::default);
-    for island in order {
-        let group = groups
-            .iter_mut()
-            .min_by_key(|group| group.0)
-            .expect("au moins un groupe");
-        group.0 += island.constraints.len();
-        group.1.push(island);
-    }
-
+fn share(islands: &mut [Island], tolerance: f64, limit: usize) {
     let mut target = ALONE + 1;
     loop {
-        let run = |group: &mut Vec<&mut Island>| {
-            for island in group {
-                island.advance(target, tolerance, limit);
-            }
-        };
-        std::thread::scope(|scope| {
-            let (first, others) = groups.split_first_mut().expect("au moins un groupe");
-            for (_, group) in others {
-                scope.spawn(|| run(group));
-            }
-            run(&mut first.1);
-        });
-        let reached = groups
-            .iter()
-            .flat_map(|group| &group.1)
-            .map(|island| island.passes)
-            .max()
-            .unwrap_or(target);
-        let together = groups
-            .iter()
-            .flat_map(|group| &group.1)
-            .all(|island| island.passes == reached);
+        islands
+            .par_iter_mut()
+            .for_each(|island| island.advance(target, tolerance, limit));
+        let reached = islands.iter().map(|i| i.passes).max().unwrap_or(target);
+        let together = islands.iter().all(|i| i.passes == reached);
         if together {
             return;
         }
@@ -464,7 +434,6 @@ pub(crate) fn iterate_useful(
         .iter()
         .filter(|i| i.constraints.len() >= SHARED)
         .count();
-    let threads = if large > 1 { cores().min(large) } else { 1 };
     let solve = |island: &mut Island| {
         island.change = useful(
             &mut island.solids,
@@ -474,21 +443,10 @@ pub(crate) fn iterate_useful(
             limit,
         );
     };
-    if threads == 1 {
-        islands.iter_mut().for_each(solve);
+    if large > 1 {
+        islands.par_iter_mut().for_each(solve);
     } else {
-        let mut groups: Vec<Vec<&mut Island>> = Vec::new();
-        groups.resize_with(threads, Vec::new);
-        let mut order: Vec<&mut Island> = islands.iter_mut().collect();
-        order.sort_by_key(|island| std::cmp::Reverse(island.constraints.len()));
-        for (rank, island) in order.into_iter().enumerate() {
-            groups[rank % threads].push(island);
-        }
-        std::thread::scope(|scope| {
-            for group in groups {
-                scope.spawn(|| group.into_iter().for_each(solve));
-            }
-        });
+        islands.iter_mut().for_each(solve);
     }
     let worst = islands.iter().map(|i| i.change).fold(0.0, f64::max);
     for island in islands {

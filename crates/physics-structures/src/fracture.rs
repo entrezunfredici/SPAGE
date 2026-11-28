@@ -311,24 +311,23 @@ pub(crate) fn energy_threshold(cut: &Cut, volume: f64, length: f64) -> f64 {
     (6.0 * length * area / volume).sqrt().max(1.0)
 }
 
-/// Coupe la plus proche de céder et son taux : au-delà de 1, la résistance est
-/// dépassée **et** l'énergie suffit.
-pub(crate) fn weakest(
+/// Taux de chaque coupe : au-delà de 1, la résistance est dépassée **et**
+/// l'énergie suffit.
+pub(crate) fn ratios(
     cuts: &[Cut],
     mass: f64,
     motion: &Motion,
     actions: &[Spread],
     strength: &Strength,
     (volume, length): (f64, f64),
-) -> Option<(usize, f64)> {
+) -> Vec<f64> {
     cuts.iter()
-        .enumerate()
-        .map(|(index, cut)| {
+        .map(|cut| {
             let effort = section(cut, mass, motion, actions);
             let stress = utilization(&effort, cut.half, strength);
-            (index, stress / energy_threshold(cut, volume, length))
+            stress / energy_threshold(cut, volume, length)
         })
-        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .collect()
 }
 
 #[cfg(test)]

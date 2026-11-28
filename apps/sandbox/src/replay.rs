@@ -1,0 +1,239 @@
+//! Enregistrement d'une simulation et relecture : le calcul peut prendre le
+//! temps qu'il faut, il se revoit ensuite à vitesse réelle.
+//!
+//! La scène produit des images ([`Chunk`]) que l'application met bout à bout.
+//! Le calcul continue pendant la relecture. Rien n'est écrit sur le disque.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use engine_core::{DQuat, DVec3};
+use physics_structures::PartId;
+
+use crate::mesh::Vertex;
+use crate::scene::{Drawn, TIME_STEP, Visual};
+
+/// Pas de calcul entre deux images : 60 images par seconde simulée.
+pub const STEPS_PER_IMAGE: u32 = 2;
+/// Images par seconde simulée.
+const RATE: f64 = 1.0 / (TIME_STEP * STEPS_PER_IMAGE as f64);
+
+/// Où est une pièce dans une image, en simple précision : c'est pour l'affichage.
+#[derive(Debug, Clone, Copy)]
+pub struct Pose {
+    pub part: PartId,
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+}
+
+impl Pose {
+    pub fn new(part: PartId, position: DVec3, orientation: DQuat) -> Self {
+        Self {
+            part,
+            position: position.as_vec3().to_array(),
+            orientation: orientation.as_quat().to_array(),
+        }
+    }
+}
+
+/// Images calculées depuis la dernière remise.
+#[derive(Debug, Default)]
+pub struct Chunk {
+    pub images: Vec<Vec<Pose>>,
+    /// Apparence des pièces vues pour la première fois.
+    pub looks: Vec<(PartId, Visual)>,
+    /// Maillages des morceaux vus pour la première fois.
+    pub meshes: Vec<(u64, Arc<[Vertex]>)>,
+}
+
+/// Tout ce qui a été calculé depuis le chargement de la scène.
+#[derive(Debug, Default)]
+pub struct Recording {
+    images: Vec<Vec<Pose>>,
+    looks: BTreeMap<PartId, Visual>,
+    meshes: BTreeMap<u64, Arc<[Vertex]>>,
+}
+
+impl Recording {
+    pub fn append(&mut self, chunk: Chunk) {
+        self.images.extend(chunk.images);
+        self.looks.extend(chunk.looks);
+        self.meshes.extend(chunk.meshes);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+
+    /// Durée simulée enregistrée, en secondes.
+    pub fn seconds(&self) -> f64 {
+        self.images.len().saturating_sub(1) as f64 / RATE
+    }
+
+    /// Mémoire occupée par les poses, en octets.
+    pub fn bytes(&self) -> usize {
+        self.images.iter().map(Vec::len).sum::<usize>() * size_of::<Pose>()
+    }
+
+    pub fn meshes(&self) -> &BTreeMap<u64, Arc<[Vertex]>> {
+        &self.meshes
+    }
+
+    /// Ce qui se voit à cet instant, en secondes depuis le début.
+    pub fn at(&self, time: f64) -> Vec<Drawn> {
+        let last = self.images.len().saturating_sub(1);
+        let index = ((time * RATE).round().max(0.0) as usize).min(last);
+        let Some(image) = self.images.get(index) else {
+            return Vec::new();
+        };
+        image
+            .iter()
+            .filter_map(|pose| {
+                let [x, y, z] = pose.position.map(f64::from);
+                let [i, j, k, w] = pose.orientation.map(f64::from);
+                Some(Drawn {
+                    position: DVec3::new(x, y, z),
+                    orientation: DQuat::from_xyzw(i, j, k, w).normalize(),
+                    visual: *self.looks.get(&pose.part)?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Vitesses de relecture proposées.
+const SPEEDS: [f64; 6] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0];
+
+/// Où en est la relecture.
+#[derive(Debug, Clone, Copy)]
+pub struct Playback {
+    /// Instant affiché, en secondes simulées.
+    pub time: f64,
+    pub playing: bool,
+    speed: usize,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            time: 0.0,
+            playing: true,
+            speed: 3,
+        }
+    }
+}
+
+impl Playback {
+    pub fn speed(&self) -> f64 {
+        SPEEDS[self.speed]
+    }
+
+    pub fn faster(&mut self, notches: i32) {
+        let last = SPEEDS.len() as i32 - 1;
+        self.speed = (self.speed as i32 + notches).clamp(0, last) as usize;
+    }
+
+    /// Avance de `elapsed` secondes réelles ; `scrub` vaut -1 ou 1 pendant
+    /// qu'on cherche en arrière ou en avant, à deux fois la vitesse.
+    pub fn advance(&mut self, elapsed: f64, scrub: f64, length: f64) {
+        let rate = if scrub != 0.0 {
+            2.0 * scrub * self.speed().max(1.0)
+        } else if self.playing {
+            self.speed()
+        } else {
+            0.0
+        };
+        self.time = (self.time + rate * elapsed).clamp(0.0, length);
+    }
+
+    /// Avance ou recule d'une image, en pause.
+    pub fn nudge(&mut self, images: i32, length: f64) {
+        self.playing = false;
+        self.time = (self.time + f64::from(images) / RATE).clamp(0.0, length);
+    }
+
+    /// Texte à l'écran, dans les seuls caractères de la police.
+    pub fn lines(&self, recording: &Recording, computing: bool) -> Vec<String> {
+        let length = recording.seconds();
+        const WIDTH: usize = 40;
+        let done = if length > 0.0 {
+            (self.time / length * WIDTH as f64).round() as usize
+        } else {
+            0
+        };
+        let bar: String = (0..WIDTH)
+            .map(|i| if i < done { '=' } else { '-' })
+            .collect();
+        vec![
+            format!(
+                "REPLAY   {:.2} S SUR {length:.2} S CALCULEES   VITESSE X{}{}",
+                self.time,
+                self.speed(),
+                if self.playing { "" } else { "   EN PAUSE" }
+            ),
+            format!("[{bar}]"),
+            format!(
+                "CALCUL: {}   MEMOIRE {:.0} MO",
+                if computing { "EN COURS" } else { "EN PAUSE" },
+                recording.bytes() as f64 / 1e6
+            ),
+            String::new(),
+            "P: LECTURE OU PAUSE   FLECHES GAUCHE DROITE: CHERCHER".into(),
+            "FLECHES HAUT BAS: VITESSE   , ET ;: UNE IMAGE".into(),
+            "0: DEBUT   C: LANCER OU ARRETER LE CALCUL   R: REVENIR".into(),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Kind, Scene};
+
+    #[test]
+    fn a_recording_replays_what_was_computed() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        scene
+            .throw_ball(DVec3::new(0.0, -3.0, 0.8), DVec3::Y)
+            .unwrap();
+        let mut recording = Recording::default();
+        scene.record();
+        let start: Vec<DVec3> = scene.view().drawn(false).map(|b| b.position).collect();
+        let mut end = Vec::new();
+        for step in 1..=120 {
+            scene.step().unwrap();
+            // Remis par morceaux, comme depuis le fil de calcul.
+            if step % 7 == 0 || step == 120 {
+                recording.append(scene.take_chunk());
+            }
+            if step == 120 {
+                end = scene.view().drawn(false).map(|b| b.position).collect();
+            }
+        }
+        assert!((recording.seconds() - 1.0).abs() < 1e-9);
+        for (time, expected) in [(0.0, &start), (1.0, &end), (99.0, &end)] {
+            let seen = recording.at(time);
+            assert_eq!(seen.len(), expected.len());
+            for (drawn, expected) in seen.iter().zip(expected) {
+                assert!((drawn.position - *expected).length() < 1e-5, "t = {time}");
+            }
+        }
+        // La boule a bougé entre le début et la fin.
+        assert!(start.iter().zip(&end).any(|(a, b)| a.distance(*b) > 0.5));
+    }
+
+    #[test]
+    fn playback_stays_inside_what_exists() {
+        let mut playback = Playback::default();
+        playback.advance(10.0, 0.0, 2.0);
+        assert_eq!(playback.time, 2.0);
+        playback.advance(10.0, -1.0, 2.0);
+        assert_eq!(playback.time, 0.0);
+        playback.nudge(3, 2.0);
+        assert!(!playback.playing && (playback.time - 0.05).abs() < 1e-12);
+        playback.faster(-99);
+        assert_eq!(playback.speed(), 0.1);
+        playback.faster(99);
+        assert_eq!(playback.speed(), 4.0);
+    }
+}

@@ -19,6 +19,8 @@
 
 Le taux de travail est celui des formules ci-dessous, avec la **résistance du matériau** et une section rectangulaire de même aire que la coupe. Quand il dépasse le **seuil d'énergie** (ci-après, 1 pour une grande pièce), la pièce **se fend sur ce plan** en deux morceaux qui conservent masse et mouvement ; les fixations suivent le morceau qui les contient. Une section posée à plat sur le sol de part et d'autre ne fléchit pas.
 
+**Confirmation sur le pas courant.** Les appuis sont lissés pour ne pas casser sur un tremblement du solveur, mais ce lissage retient quelques pas des forces disparues, et les replace là où la face touche maintenant : un gravat qui n'était plus pincé se fendait sous son propre poids. Une coupe n'est donc dépassée que si les appuis lissés **et** les contacts du seul pas courant la dépassent (le plus faible des deux taux, coupe par coupe ; les chocs comptent dans les deux). Choix propre au projet. Les liaisons n'ont pas cette confirmation.
+
 ## Énergie d'une fissure
 
 Dépasser la résistance ne suffit pas : il faut aussi de quoi créer la nouvelle surface (critère de Griffith). Sans cela, les morceaux se refendaient à toutes les tailles.

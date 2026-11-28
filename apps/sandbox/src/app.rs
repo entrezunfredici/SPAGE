@@ -1,7 +1,7 @@
 //! Fenêtre, entrées et boucle : la physique avance à pas fixe sur son fil,
 //! l'affichage à sa propre cadence.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,15 +20,23 @@ use physics_structures::Fixing;
 use crate::build::{Brush, Mode};
 use crate::camera::Camera;
 use crate::hud;
+use crate::menu::{Menu, Outcome, Page};
+use crate::mesh::Vertex;
 use crate::physics::{Lost, Worker};
-use crate::player::LOWEST_EYE;
+use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
+use crate::replay::{Playback, Recording};
 use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View};
+use crate::settings::{Play, Precision, Settings};
 
 /// Au-delà, la simulation ralentit au lieu de bloquer l'affichage.
 const MAX_STEPS_PER_FRAME: u32 = 3;
-/// Écart toléré entre la caméra et un corps arrêté, en mètres.
-const LEASH: f64 = 0.2;
+/// Au-delà de ce temps de calcul d'un pas, en s, un seul pas est lancé à la
+/// fois : l'image suit chaque pas au lieu d'un sur trois.
+const SLOW_STEP: f64 = 0.05;
+/// Au laboratoire, pas demandés à chaque envoi ; le fil rend la scène plus tôt
+/// quand ils sont longs.
+const LAB_STEPS: u32 = 60;
 
 /// Demande du joueur qui touche à la scène : elle attend que la scène soit
 /// disponible, avec le regard du moment du clic.
@@ -54,6 +62,9 @@ enum Action {
     },
     /// Donner un corps au joueur à cet endroit, ou le retirer.
     Body(Option<DVec3>),
+    Precision(Precision),
+    /// Commencer à enregistrer, s'il n'y a pas déjà un enregistrement.
+    Record,
 }
 
 struct Graphics {
@@ -112,11 +123,11 @@ impl Graphics {
 
     fn draw(
         &mut self,
-        scene: &View,
+        bodies: &[Drawn],
+        fragments: &BTreeMap<u64, Arc<[Vertex]>>,
         camera: &Camera,
         ghost: Option<Drawn>,
-        stress: bool,
-        lines: &[String],
+        (lines, crosshair): (&[String], bool),
     ) {
         use wgpu::CurrentSurfaceTexture as Current;
         let frame = match self.surface.get_current_texture() {
@@ -133,15 +144,13 @@ impl Graphics {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let bodies: Vec<_> = scene.drawn(stress).collect();
-        self.renderer
-            .sync(&self.device, &self.queue, scene.fragments());
+        self.renderer.sync(&self.device, &self.queue, fragments);
         let size = (self.config.width, self.config.height);
         let (width, height) = (size.0 as f32, size.1 as f32);
-        let quads = hud::layout(lines, width, height);
+        let quads = hud::layout(lines, width, height, crosshair);
         let content = Frame {
             view_projection: camera.view_projection(width / height),
-            bodies: &bodies,
+            bodies,
             ghost,
             quads: &quads,
             size,
@@ -170,8 +179,15 @@ struct App {
     last_fixing: Fixing,
     /// Dernier refus ou dernière rupture.
     message: String,
-    help: bool,
-    stress: bool,
+    settings: Settings,
+    /// Menu ouvert : la simulation attend et les commandes de jeu sont coupées.
+    menu: Option<Menu>,
+    /// Position de la souris, en pixels de la fenêtre.
+    cursor: f64,
+    /// Images calculées au laboratoire depuis le chargement de la scène.
+    recording: Recording,
+    /// Relecture en cours.
+    playback: Option<Playback>,
     /// Le joueur a un corps qui pousse ; sinon la caméra traverse tout.
     solid: bool,
     keys: HashSet<KeyCode>,
@@ -180,6 +196,8 @@ struct App {
     last: Instant,
     /// Temps réel pas encore simulé.
     pending: f64,
+    /// Les derniers pas ont dépassé [`SLOW_STEP`] chacun.
+    slow: bool,
     frames: u64,
     /// Arrêt automatique, pour les essais.
     frame_limit: Option<u64>,
@@ -200,6 +218,7 @@ impl App {
             Action::Load(kind) => match Scene::new(kind) {
                 Ok(new) => {
                     *scene = new;
+                    scene.set_precision(self.settings.precision);
                     self.camera = Camera::new();
                     if self.solid
                         && let Err(error) = scene.set_player(Some(self.camera.eye))
@@ -209,6 +228,10 @@ impl App {
                     self.placing = None;
                     self.message.clear();
                     self.kind = kind;
+                    self.recording = Recording::default();
+                    self.playback = None;
+                    // Au laboratoire, une scène neuve attend d'être lancée.
+                    self.paused = self.settings.play == Play::Lab;
                 }
                 Err(error) => eprintln!("scène impossible : {error}"),
             },
@@ -264,6 +287,8 @@ impl App {
                     eprintln!("action refusée : {error}");
                 }
             }
+            Action::Precision(precision) => scene.set_precision(precision),
+            Action::Record => scene.record(),
         }
     }
 
@@ -283,6 +308,64 @@ impl App {
         self.captured = grabbed;
     }
 
+    fn open(&mut self, page: Page) {
+        self.capture(false);
+        self.keys.clear();
+        self.placing = None;
+        self.menu = Some(Menu::new(page));
+    }
+
+    /// Entre dans un mode avec une scène neuve. Le laboratoire démarre en
+    /// pause, caméra libre, pour construire avant de lancer le calcul.
+    fn start(&mut self, play: Play) {
+        self.menu = None;
+        self.settings.play = play;
+        self.settings.precision = play.precision();
+        self.paused = play == Play::Lab;
+        self.solid = play == Play::Game;
+        self.pending = 0.0;
+        self.actions.clear();
+        self.actions.push(Action::Load(self.kind));
+        if play == Play::Lab {
+            self.message = "EN PAUSE : CONSTRUIRE PUIS P POUR LANCER".into();
+        }
+    }
+
+    fn obey(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Start(play) => self.start(play),
+            Outcome::Precision => {
+                self.actions
+                    .push(Action::Precision(self.settings.precision));
+            }
+            Outcome::Resume => self.menu = None,
+            Outcome::Home => self.open(Page::Home),
+            Outcome::Quit => event_loop.exit(),
+        }
+    }
+
+    fn menu_key(&mut self, event_loop: &ActiveEventLoop, mut menu: Menu, key: KeyCode) {
+        let outcome = match key {
+            KeyCode::ArrowUp => {
+                menu.move_by(-1);
+                Outcome::Stay
+            }
+            KeyCode::ArrowDown => {
+                menu.move_by(1);
+                Outcome::Stay
+            }
+            KeyCode::ArrowLeft => menu.adjust(-1, &mut self.settings),
+            KeyCode::ArrowRight => menu.adjust(1, &mut self.settings),
+            KeyCode::Enter | KeyCode::NumpadEnter => menu.activate(&mut self.settings),
+            KeyCode::Escape | KeyCode::KeyO if menu.page == Page::Settings => Outcome::Resume,
+            KeyCode::Escape => Outcome::Quit,
+            _ => Outcome::Stay,
+        };
+        self.menu = Some(menu);
+        self.obey(event_loop, outcome);
+    }
+
     fn pressed(&self, key: KeyCode) -> f64 {
         if self.keys.contains(&key) { 1.0 } else { 0.0 }
     }
@@ -293,6 +376,7 @@ impl App {
         let mut changed = false;
         if let Some(report) = self.physics.collect()? {
             changed = true;
+            self.slow = report.seconds > SLOW_STEP * f64::from(report.steps);
             self.step_time += report.seconds;
             self.steps += report.steps;
             if let Some(broken) = report.broken {
@@ -306,33 +390,48 @@ impl App {
         if self.physics.scene().is_none() {
             return Ok(());
         }
+        // Avant les demandes : une scène neuve efface l'enregistrement.
+        if let Some(scene) = self.physics.scene() {
+            self.recording.append(scene.take_chunk());
+        }
         for action in std::mem::take(&mut self.actions) {
             changed = true;
             self.apply(action);
         }
+        if let Some(scene) = self.physics.scene() {
+            self.recording.append(scene.take_chunk());
+        }
         if changed && let Some(scene) = self.physics.scene() {
             self.view = scene.view();
-            // Ce qui arrête le corps arrête la caméra ; ce qui le pousse
-            // l'emporte.
             if self.solid
-                && let Some((eye, touching)) = self.view.player()
+                && let Some((body, touching)) = self.view.player()
             {
-                let away = self.camera.eye - eye;
-                if touching || away.length() > 1.0 {
-                    self.camera.eye = eye + away.clamp_length_max(LEASH);
-                }
+                self.camera.eye = player::caught(body, touching, self.camera.eye);
             }
         }
-        if let Some(scene) = self.physics.scene() {
+        if self.playback.is_none()
+            && let Some(scene) = self.physics.scene()
+        {
             scene.steer(self.camera.eye);
         }
 
+        // Le laboratoire calcule aussi vite qu'il peut, sans suivre l'horloge.
+        if self.settings.play == Play::Lab {
+            let steps = if self.paused || self.menu.is_some() {
+                0
+            } else {
+                LAB_STEPS
+            };
+            self.pending = 0.0;
+            return self.physics.start(steps);
+        }
+        let most = if self.slow { 1 } else { MAX_STEPS_PER_FRAME };
         let mut steps = 0;
-        while self.pending >= TIME_STEP && steps < MAX_STEPS_PER_FRAME {
+        while self.pending >= TIME_STEP && steps < most {
             self.pending -= TIME_STEP;
             steps += 1;
         }
-        if steps == MAX_STEPS_PER_FRAME {
+        if steps == most {
             self.pending = 0.0;
         }
         self.physics.start(steps)
@@ -343,15 +442,33 @@ impl App {
         let elapsed = (now - self.last).as_secs_f64().min(0.1);
         self.last = now;
 
+        if self.menu.is_some() {
+            // Les demandes en attente (scène neuve, précision) s'exécutent ; le
+            // temps ne s'écoule pas.
+            self.pending = 0.0;
+            if let Err(Lost) = self.advance() {
+                self.failure = Some("le fil de calcul physique s'est arrêté".into());
+            }
+            return;
+        }
         // Positions physiques des touches : ZQSD sur un clavier français.
         let running = self.keys.contains(&KeyCode::ControlLeft);
         let speed = if running { 6.0 } else { 3.0 } * elapsed;
+        let from = self.camera.eye;
         self.camera.walk(
             (self.pressed(KeyCode::KeyW) - self.pressed(KeyCode::KeyS)) * speed,
             (self.pressed(KeyCode::KeyD) - self.pressed(KeyCode::KeyA)) * speed,
             (self.pressed(KeyCode::Space) - self.pressed(KeyCode::ShiftLeft)) * speed,
         );
-        if self.solid {
+        if let Some(playback) = &mut self.playback {
+            let scrub = f64::from(u8::from(self.keys.contains(&KeyCode::ArrowRight)))
+                - f64::from(u8::from(self.keys.contains(&KeyCode::ArrowLeft)));
+            playback.advance(elapsed, scrub, self.recording.seconds());
+        }
+        if self.solid && self.playback.is_none() {
+            if let Some((body, touching)) = self.view.player() {
+                self.camera.eye = player::walk_limit(body, touching, from, self.camera.eye);
+            }
             self.camera.eye.z = self.camera.eye.z.max(LOWEST_EYE);
         }
 
@@ -375,7 +492,10 @@ impl App {
                     format!("vitesse {:.0} %", 100.0 * pace.min(1.0))
                 };
                 graphics.window.set_title(&format!(
-                    "SPAGE — {} — {} corps dont {} endormis — {:.0} images/s — physique {step:.1} ms/pas, {state}",
+                    "SPAGE — {} — précision {}/{} — {} — {} corps dont {} endormis — {:.0} images/s — physique {step:.1} ms/pas, {state}",
+                    self.settings.play.name().to_lowercase(),
+                    self.settings.precision.level(),
+                    Precision::LEVELS,
                     self.kind.name(),
                     self.view.len(),
                     self.view.asleep(),
@@ -390,11 +510,28 @@ impl App {
     }
 
     fn key(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
+        if let Some(menu) = self.menu {
+            self.menu_key(event_loop, menu, key);
+            return;
+        }
+        if self.playback.is_some() {
+            self.replay_key(key);
+            return;
+        }
         match key {
             KeyCode::Escape if self.placing.is_some() => self.placing = None,
             KeyCode::Escape if self.captured => self.capture(false),
-            KeyCode::Escape => event_loop.exit(),
-            KeyCode::KeyP => self.paused = !self.paused,
+            KeyCode::Escape | KeyCode::KeyO => self.open(Page::Settings),
+            KeyCode::KeyP => self.pause_or_run(),
+            KeyCode::KeyR if self.settings.play == Play::Lab => {
+                if self.recording.is_empty() {
+                    self.message = "RIEN A REVOIR : P LANCE LE CALCUL".into();
+                } else {
+                    self.placing = None;
+                    self.playback = Some(Playback::default());
+                }
+            }
+            KeyCode::KeyR => self.message = "LE REPLAY EST AU LABORATOIRE".into(),
             KeyCode::Backspace => self.actions.push(Action::Load(self.kind)),
             KeyCode::Digit1 => self.actions.push(Action::Load(Kind::Wall)),
             KeyCode::Digit2 => self.actions.push(Action::Load(Kind::Tower)),
@@ -402,8 +539,8 @@ impl App {
             KeyCode::Digit4 => self.actions.push(Action::Load(Kind::Site)),
             // Touches à la même place en AZERTY et en QWERTY.
             KeyCode::KeyG => self.brush.snap = !self.brush.snap,
-            KeyCode::KeyH => self.help = !self.help,
-            KeyCode::KeyX => self.stress = !self.stress,
+            KeyCode::KeyH => self.settings.help = !self.settings.help,
+            KeyCode::KeyX => self.settings.stress = !self.settings.stress,
             KeyCode::KeyV => {
                 self.solid = !self.solid;
                 let eye = self.solid.then_some(self.camera.eye);
@@ -422,9 +559,59 @@ impl App {
         }
     }
 
+    /// Met en pause ou reprend le calcul ; au laboratoire, le lancer commence
+    /// l'enregistrement.
+    fn pause_or_run(&mut self) {
+        self.paused = !self.paused;
+        if self.settings.play == Play::Lab {
+            if !self.paused {
+                self.actions.push(Action::Record);
+            }
+            self.message = if self.paused {
+                "CALCUL EN PAUSE : P POUR REPRENDRE, R POUR REVOIR".into()
+            } else {
+                "CALCUL EN COURS : R POUR REVOIR, P POUR ARRETER".into()
+            };
+        }
+    }
+
+    fn replay_key(&mut self, key: KeyCode) {
+        if key == KeyCode::KeyC {
+            self.pause_or_run();
+            return;
+        }
+        let length = self.recording.seconds();
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        match key {
+            KeyCode::KeyR | KeyCode::Escape => self.playback = None,
+            KeyCode::KeyP => {
+                // Au bout, relire depuis le début.
+                if !playback.playing && playback.time >= length {
+                    playback.time = 0.0;
+                }
+                playback.playing = !playback.playing;
+            }
+            KeyCode::ArrowUp => playback.faster(1),
+            KeyCode::ArrowDown => playback.faster(-1),
+            // Touches « , ; » et « . : » d'un clavier français.
+            KeyCode::KeyM => playback.nudge(-1, length),
+            KeyCode::Comma => playback.nudge(1, length),
+            KeyCode::Digit0 | KeyCode::Home => playback.time = 0.0,
+            KeyCode::KeyO => self.open(Page::Settings),
+            _ => {}
+        }
+    }
+
     /// Molette : choisit la fixation, le mode (Tab maintenu) ou le réglage.
     fn wheel(&mut self, notches: i32) {
-        if let Some(pending) = &mut self.placing {
+        if let Some(mut menu) = self.menu {
+            menu.move_by(-notches);
+            self.menu = Some(menu);
+        } else if let Some(playback) = &mut self.playback {
+            playback.faster(notches);
+        } else if let Some(pending) = &mut self.placing {
             // Vers le bas : élément suivant de la liste.
             pending.turn(-notches);
         } else if self.keys.contains(&KeyCode::Tab) {
@@ -434,9 +621,25 @@ impl App {
         }
     }
 
-    fn click(&mut self, button: MouseButton) {
+    fn click(&mut self, event_loop: &ActiveEventLoop, button: MouseButton) {
+        if let Some(mut menu) = self.menu {
+            if menu.point(hud::line_at(self.cursor as f32)) {
+                self.menu = Some(menu);
+                let outcome = match button {
+                    MouseButton::Left => menu.activate(&mut self.settings),
+                    MouseButton::Right => menu.adjust(-1, &mut self.settings),
+                    _ => Outcome::Stay,
+                };
+                self.obey(event_loop, outcome);
+            }
+            return;
+        }
         if !self.captured {
             self.capture(true);
+            return;
+        }
+        // La relecture ne touche pas à la scène.
+        if self.playback.is_some() {
             return;
         }
         let (eye, forward) = (self.camera.eye, self.camera.forward());
@@ -512,7 +715,14 @@ impl ApplicationHandler for App {
                 state: ElementState::Pressed,
                 button,
                 ..
-            } => self.click(button),
+            } => self.click(event_loop, button),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = position.y;
+                // Le survol sélectionne.
+                if let Some(menu) = &mut self.menu {
+                    menu.point(hud::line_at(position.y as f32));
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let turn = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
@@ -530,6 +740,7 @@ impl ApplicationHandler for App {
                 }
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
                 let ghost = match &self.placing {
+                    _ if self.menu.is_some() || self.playback.is_some() => None,
                     Some(pending) => Some(pending.drawn()),
                     None => self.view.preview(&self.brush, eye, forward),
                 };
@@ -542,12 +753,24 @@ impl ApplicationHandler for App {
                         .as_ref()
                         .map(|p| (p.fixing(), p.choices.as_slice())),
                     message: &self.message,
-                    help: self.help,
-                    stress: self.stress,
+                    help: self.settings.help,
+                    stress: self.settings.stress,
                 };
-                let lines = hud::lines(&self.view, &status);
+                let lines = match (&self.menu, &self.playback) {
+                    (Some(menu), _) => menu.lines(&self.settings),
+                    (None, Some(playback)) => playback.lines(&self.recording, !self.paused),
+                    (None, None) => hud::lines(&self.view, &status),
+                };
+                let (bodies, fragments) = match &self.playback {
+                    Some(playback) => (self.recording.at(playback.time), self.recording.meshes()),
+                    None => (
+                        self.view.drawn(self.settings.stress).collect(),
+                        self.view.fragments(),
+                    ),
+                };
                 if let Some(graphics) = &mut self.graphics {
-                    graphics.draw(&self.view, &self.camera, ghost, self.stress, &lines);
+                    let aiming = self.menu.is_none() && self.playback.is_none();
+                    graphics.draw(&bodies, fragments, &self.camera, ghost, (&lines, aiming));
                     graphics.window.request_redraw();
                 }
                 self.frames += 1;
@@ -587,14 +810,18 @@ pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
         placing: None,
         last_fixing: Fixing::Resting,
         message: String::new(),
-        help: true,
-        stress: false,
+        settings: Settings::default(),
+        menu: Some(Menu::new(Page::Home)),
+        cursor: 0.0,
+        recording: Recording::default(),
+        playback: None,
         solid: true,
         keys: HashSet::new(),
         captured: false,
         paused: false,
         last: Instant::now(),
         pending: 0.0,
+        slow: false,
         frames: 0,
         frame_limit,
         report: Instant::now(),

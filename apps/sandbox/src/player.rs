@@ -22,6 +22,29 @@ const EYE: f64 = 0.65;
 /// Hauteur des yeux au plus bas : les pieds touchent le sol.
 pub const LOWEST_EYE: f64 = EYE + HALF_LENGTH + RADIUS;
 
+/// Avance de la caméra sur le corps, en mètres, au-delà de laquelle marcher ne
+/// l'éloigne plus.
+const LEAD: f64 = 1.0;
+/// La même quand le corps touche quelque chose.
+const LEASH: f64 = 0.2;
+
+/// La caméra veut aller de `from` à `to`. Si cela l'éloigne trop du corps, elle
+/// l'attend : marcher ne la fait jamais revenir en arrière.
+pub fn walk_limit(body: DVec3, touching: bool, from: DVec3, to: DVec3) -> DVec3 {
+    let limit = if touching { LEASH } else { LEAD };
+    body + (to - body).clamp_length_max((from - body).length().max(limit))
+}
+
+/// Après des pas : ce qui arrête ou pousse le corps arrête ou emporte la caméra.
+/// Sans contact, elle reste où elle est et le corps la rejoint.
+pub fn caught(body: DVec3, touching: bool, camera: DVec3) -> DVec3 {
+    if touching {
+        body + (camera - body).clamp_length_max(LEASH)
+    } else {
+        camera
+    }
+}
+
 /// Capsule sans propriétés de masse : le joueur reste debout.
 #[derive(Debug)]
 struct Upright;
@@ -102,5 +125,49 @@ impl Player {
             from.z -= from.z.clamp(-HALF_LENGTH, HALF_LENGTH);
             from.length() < RADIUS + margin
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Kind, Scene, TIME_STEP};
+
+    /// Courir en diagonale demande plus que ce que le corps peut suivre.
+    #[test]
+    fn running_never_pulls_the_camera_back() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        let mut camera = DVec3::new(0.0, -4.5, LOWEST_EYE);
+        scene.set_player(Some(camera)).unwrap();
+        // Le dos au mur.
+        let motion = DVec3::new(6.0, -6.0, 0.0) * TIME_STEP;
+        let direction = motion.normalize();
+        for step in 0..240 {
+            let (body, touching) = scene.view().player().unwrap();
+            let before = camera;
+            camera = walk_limit(body, touching, camera, camera + motion);
+            scene.steer(camera);
+            scene.step().unwrap();
+            let (body, touching) = scene.view().player().unwrap();
+            camera = caught(body, touching, camera);
+            let advance = (camera - before).dot(direction);
+            assert!(advance >= -1e-9, "pas {step} : {advance}");
+            assert!((camera - body).length() <= LEAD + 1e-9);
+        }
+        // La caméra a suivi le corps : 2 s à 6 m/s au plus, élan compris.
+        let run = (camera - DVec3::new(0.0, -4.5, LOWEST_EYE)).length();
+        assert!(run > 10.0, "{camera}");
+    }
+
+    #[test]
+    fn a_contact_keeps_the_camera_close() {
+        let body = DVec3::new(1.0, 2.0, 3.0);
+        let ahead = body + DVec3::X * 0.8;
+        assert!((caught(body, true, ahead) - body).length() <= LEASH + 1e-9);
+        assert_eq!(caught(body, false, ahead), ahead);
+        // Contre un obstacle, marcher vers lui n'éloigne pas du corps.
+        let near = body + DVec3::X * LEASH;
+        let stopped = walk_limit(body, true, near, near + DVec3::X);
+        assert!((stopped - near).length() < 1e-9);
     }
 }

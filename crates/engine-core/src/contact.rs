@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use glam::{DQuat, DVec3};
+use rayon::prelude::*;
 
 use crate::geometry::{self, Bounds, Piece};
 use crate::manifold::manifold;
@@ -329,6 +330,17 @@ fn candidates(items: &[Item<'_>], solids: &[Solid], boxes: &[Bounds]) -> Vec<(us
     pairs
 }
 
+/// Les deux pièces d'une paire, là où leurs corps commencent le pas.
+fn at_start<'a>(
+    items: &[Item<'a>],
+    solids: &[Solid],
+    (first, second): (usize, usize),
+) -> (Piece<'a>, Piece<'a>) {
+    let (p, q) = (items[first], items[second]);
+    let (a, b) = (&solids[p.body], &solids[q.body]);
+    (p.at(a.start, a.orientation), q.at(b.start, b.orientation))
+}
+
 /// Rayon du corps autour de son centre ; nul pour un plan.
 fn radius(items: &[Item<'_>], body: usize) -> f64 {
     items
@@ -526,7 +538,9 @@ fn rest(
         .collect();
     let mut constraints = Vec::new();
     let mut owners: Vec<Key> = Vec::new();
-    for (first, second) in candidates(items, solids, &boxes) {
+    let pairs = candidates(items, solids, &boxes);
+    gaps.prepare(pairs.iter().map(|&pair| at_start(items, solids, pair)));
+    for &(first, second) in &pairs {
         let (p, q) = (items[first], items[second]);
         let (a, b) = (&solids[p.body], &solids[q.body]);
         let slack = 1e-9 * geometry::scale(p.size, q.size);
@@ -666,8 +680,7 @@ fn predict(
     resting: &[f64],
     pair: (usize, usize),
     now: f64,
-    queue: &mut BinaryHeap<Reverse<Event>>,
-) {
+) -> Option<Event> {
     let (p, q) = (items[pair.0], items[pair.1]);
     let (a, b) = (&tracks[p.body], &tracks[q.body]);
     let (turn_a, turn_b) = (solids[p.body].orientation, solids[q.body].orientation);
@@ -677,21 +690,18 @@ fn predict(
         item.bounds.swept(from, from + motion * remaining, 0.0)
     };
     if !swept(&p, from_a, a.motion).overlaps(&swept(&q, from_b, b.motion)) {
-        return;
+        return None;
     }
     // Un rapprochement aussi lent qu'un appui n'est pas un choc.
     let slack = (1e-9 * geometry::scale(p.size, q.size))
         .max(resting[p.body].max(resting[q.body]) * remaining);
     let motion = (a.motion - b.motion) * remaining;
-    if let Some(fraction) =
-        geometry::impact(p.at(from_a, turn_a), q.at(from_b, turn_b), motion, slack)
-    {
-        queue.push(Reverse(Event {
-            time: now + fraction * remaining,
-            pair,
-            versions: (a.version, b.version),
-        }));
-    }
+    let fraction = geometry::impact(p.at(from_a, turn_a), q.at(from_b, turn_b), motion, slack)?;
+    Some(Event {
+        time: now + fraction * remaining,
+        pair,
+        versions: (a.version, b.version),
+    })
 }
 
 /// Impulsions d'un choc, à l'instant `now` du pas. Retourne la normale, ou
@@ -791,10 +801,17 @@ fn sweep(
         .collect();
     // Déplacement par pas en dessous duquel un rapprochement est un appui.
     let resting: Vec<f64> = gained.iter().map(|g| RESTING * g * time_step).collect();
-    let mut queue = BinaryHeap::new();
-    for pair in candidates(items, solids, &boxes) {
-        predict(items, solids, &tracks, &resting, pair, 0.0, &mut queue);
-    }
+    // Les premières prédictions sont indépendantes. La file les range par
+    // instant puis par paire : leur ordre d'arrivée n'importe pas.
+    let pairs = candidates(items, solids, &boxes);
+    let look = |&pair: &(usize, usize)| predict(items, solids, &tracks, &resting, pair, 0.0);
+    // En dessous, réveiller les threads coûte plus que le calcul.
+    let first: Vec<Event> = if pairs.len() < 512 {
+        pairs.iter().filter_map(look).collect()
+    } else {
+        pairs.par_iter().with_min_len(64).filter_map(look).collect()
+    };
+    let mut queue: BinaryHeap<Reverse<Event>> = first.into_iter().map(Reverse).collect();
 
     let mut jam = Jam {
         arrested: vec![false; solids.len()],
@@ -874,7 +891,7 @@ fn sweep(
                     && movable
                     && pair != event.pair
                 {
-                    predict(items, solids, &tracks, &resting, pair, now, &mut queue);
+                    queue.extend(predict(items, solids, &tracks, &resting, pair, now).map(Reverse));
                 }
             }
         }
@@ -963,7 +980,17 @@ fn unjam(
             .collect();
         let old = constraints.len();
         let mut added = false;
-        for (first, second) in candidates(items, solids, &boxes) {
+        let pairs = candidates(items, solids, &boxes);
+        gaps.prepare(
+            pairs
+                .iter()
+                .filter(|&&(first, second)| {
+                    (moved[items[first].body] || moved[items[second].body])
+                        && !known.contains(&(first, second))
+                })
+                .map(|&pair| at_start(items, solids, pair)),
+        );
+        for &(first, second) in &pairs {
             let (p, q) = (items[first], items[second]);
             if !(moved[p.body] || moved[q.body]) || !known.insert((first, second)) {
                 continue;
@@ -1051,6 +1078,22 @@ pub(crate) fn separate(solids: &mut [Solid], effort: Effort, gaps: &mut Gaps) ->
     let mut moves = vec![0_u32; solids.len()];
     let mut cleared: Vec<Option<(u32, u32)>> = vec![None; pairs.len()];
     for _ in 0..effort.separations {
+        gaps.prepare(
+            pairs
+                .iter()
+                .zip(&cleared)
+                .filter_map(|(&(first, second), seen)| {
+                    let (p, q) = (items[first], items[second]);
+                    let (a, b) = (&solids[p.body], &solids[q.body]);
+                    let stale = *seen != Some((moves[p.body], moves[q.body]));
+                    let near = p
+                        .bounds
+                        .swept(a.end, a.end, 0.0)
+                        .overlaps(&q.bounds.swept(b.end, b.end, 0.0));
+                    (stale && near)
+                        .then(|| (p.at(a.end, a.orientation), q.at(b.end, b.orientation)))
+                }),
+        );
         let mut clear = true;
         for (&(first, second), seen) in pairs.iter().zip(&mut cleared) {
             let (p, q) = (items[first], items[second]);

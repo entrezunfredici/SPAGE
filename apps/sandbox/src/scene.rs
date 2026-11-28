@@ -1,7 +1,7 @@
 //! Contenu du bac à sable : la simulation, les pièces et la construction. Aucun
 //! code de rendu ici, pour que la scène se teste sans fenêtre.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
@@ -18,11 +18,11 @@ use crate::build::{Brush, Form, Mesh, Model, model};
 use crate::mesh::{self, Vertex};
 use crate::player::{Player, RADIUS};
 use crate::ray::Hitbox;
+use crate::replay::{Chunk, Pose, STEPS_PER_IMAGE};
+use crate::settings::Precision;
 
 /// Pas fixe de la physique, en secondes.
 pub const TIME_STEP: f64 = 1.0 / 120.0;
-/// Fluidité avant précision : le défaut du moteur (4000) coûte dix fois plus.
-const SOLVER_ITERATIONS: usize = 150;
 /// Une pièce plus loin de l'origine est retirée.
 const FAR: f64 = 40.0;
 /// Portée de la construction, en mètres.
@@ -71,7 +71,8 @@ impl Kind {
 struct Object {
     visual: Visual,
     shape: Arc<dyn Shape>,
-    hitbox: Hitbox,
+    /// Partagée avec les vues, sans copie.
+    hitbox: Arc<Hitbox>,
     volume: f64,
     /// Réglages du joueur ; `None` pour le décor et les boules.
     brush: Option<Brush>,
@@ -158,6 +159,19 @@ pub struct Scene {
     target: DVec3,
     /// Le sol.
     ground: BodyId,
+    /// Enregistrement en cours, pour la relecture.
+    tape: Option<Tape>,
+}
+
+/// Ce qui a été enregistré et pas encore remis.
+#[derive(Default)]
+struct Tape {
+    chunk: Chunk,
+    /// Pas faits depuis le début de l'enregistrement.
+    steps: u64,
+    /// Pièces et maillages dont l'apparence est déjà remise.
+    known: BTreeSet<PartId>,
+    meshes: BTreeSet<u64>,
 }
 
 /// Description d'une pièce à créer.
@@ -276,8 +290,6 @@ impl Scene {
         let mut simulation = Simulation::new(witness, Vec::new(), Time(TIME_STEP))?;
         let id = simulation.bodies().next().expect("le témoin existe");
         simulation.remove_body(id);
-        simulation.use_interactive_contacts(SOLVER_ITERATIONS);
-        simulation.use_sleeping();
         simulation.add_field(Box::new(UniformGravity::new(Acceleration(GRAVITY))?))?;
         let floor =
             Collider::new(Arc::new(Plane::new(DVec3::Z)?), RESTITUTION)?.with_friction(FRICTION)?;
@@ -293,11 +305,25 @@ impl Scene {
             player: None,
             target: DVec3::ZERO,
             ground,
+            tape: None,
         };
+        scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
             scene.add(spawn, &[], Fixing::Resting)?;
         }
         Ok(scene)
+    }
+
+    /// Change la précision du calcul, aussi en cours de simulation.
+    pub fn set_precision(&mut self, precision: Precision) {
+        let effort = precision.effort();
+        self.simulation
+            .set_contact_effort(effort.iterations, effort.separations, effort.slop);
+        if effort.sleeping {
+            self.simulation.use_sleeping();
+        } else {
+            self.simulation.stop_sleeping();
+        }
     }
 
     fn add(
@@ -335,7 +361,7 @@ impl Scene {
                     color: spawn.color,
                 },
                 shape,
-                hitbox,
+                hitbox: Arc::new(hitbox),
                 volume,
                 brush: spawn.brush,
             },
@@ -351,7 +377,7 @@ impl Scene {
     pub fn aim(&self, eye: DVec3, direction: DVec3) -> Option<Aim> {
         let parts = self.objects.iter().filter_map(|(&id, object)| {
             let (position, orientation) = self.placed(id)?;
-            Some((id, position, orientation, &object.hitbox))
+            Some((id, position, orientation, object.hitbox.as_ref()))
         });
         nearest(eye, direction, parts)
     }
@@ -534,7 +560,53 @@ impl Scene {
             }
             self.structures.remove(&mut self.simulation, id)?;
         }
+        if let Some(tape) = &mut self.tape {
+            tape.steps += 1;
+            if tape.steps.is_multiple_of(u64::from(STEPS_PER_IMAGE)) {
+                self.picture();
+            }
+        }
         Ok(())
+    }
+
+    /// Enregistre désormais ce qui est calculé, à partir de l'état présent.
+    /// Sans effet si l'enregistrement a déjà commencé.
+    pub fn record(&mut self) {
+        if self.tape.is_none() {
+            self.tape = Some(Tape::default());
+            self.picture();
+        }
+    }
+
+    /// Les images calculées depuis la dernière remise.
+    pub fn take_chunk(&mut self) -> Chunk {
+        self.tape
+            .as_mut()
+            .map(|tape| std::mem::take(&mut tape.chunk))
+            .unwrap_or_default()
+    }
+
+    fn picture(&mut self) {
+        let Some(tape) = &mut self.tape else {
+            return;
+        };
+        let mut image = Vec::with_capacity(self.objects.len());
+        for (&id, object) in &self.objects {
+            let Some((position, orientation)) = self.structures.pose(&self.simulation, id) else {
+                continue;
+            };
+            image.push(Pose::new(id, position, orientation));
+            if tape.known.insert(id) {
+                tape.chunk.looks.push((id, object.visual));
+            }
+            if let Mesh::Fragment(number) = object.visual.mesh
+                && tape.meshes.insert(number)
+                && let Some(mesh) = self.fragments.get(&number)
+            {
+                tape.chunk.meshes.push((number, mesh.clone()));
+            }
+        }
+        tape.chunk.images.push(image);
     }
 
     /// Remplace l'apparence d'une pièce fendue par celles de ses deux morceaux.
@@ -558,7 +630,7 @@ impl Scene {
                         color: whole.visual.color,
                     },
                     shape: Arc::new(ConvexHull::new(fragment.vertices)?),
-                    hitbox: Hitbox::triangles(&triangles),
+                    hitbox: Arc::new(Hitbox::triangles(&triangles)),
                     volume: fragment.volume,
                     brush: whole.brush,
                 },
@@ -584,6 +656,7 @@ impl Scene {
 
     /// Copie de ce qui se voit, pour l'affichage.
     pub fn view(&self) -> View {
+        let stresses = self.structures.stresses();
         let parts = self
             .objects
             .iter()
@@ -591,7 +664,7 @@ impl Scene {
                 let (position, orientation) = self.placed(id)?;
                 // Le pire des fixations et de la section la plus sollicitée.
                 let worst = [
-                    self.structures.stress(id),
+                    stresses.get(&id).copied(),
                     self.structures.section_stress(id),
                 ]
                 .into_iter()
@@ -666,7 +739,7 @@ fn nearest<'a>(
 struct Seen {
     id: PartId,
     drawn: Drawn,
-    hitbox: Hitbox,
+    hitbox: Arc<Hitbox>,
     /// Taux de travail le plus élevé, si la pièce en a un.
     stress: Option<f64>,
 }
@@ -712,10 +785,14 @@ impl View {
 
     /// La forme du pinceau, là où elle serait posée.
     pub fn preview(&self, brush: &Brush, eye: DVec3, direction: DVec3) -> Option<Drawn> {
-        let parts = self
-            .parts
-            .iter()
-            .map(|p| (p.id, p.drawn.position, p.drawn.orientation, &p.hitbox));
+        let parts = self.parts.iter().map(|p| {
+            (
+                p.id,
+                p.drawn.position,
+                p.drawn.orientation,
+                p.hitbox.as_ref(),
+            )
+        });
         let aim = nearest(eye, direction, parts)?;
         let model = brush.model().ok()?;
         Some(Drawn {
@@ -855,6 +932,12 @@ mod tests {
             run(&mut scene, 60);
             let broke = scene.take_broken();
             assert_eq!(broke.is_none(), holds, "{name} : {broke:?}");
+            // Le relevé en un seul parcours vaut celui pièce par pièce.
+            let all = scene.structures.stresses();
+            assert!(!holds || !all.is_empty());
+            for &id in scene.objects.keys() {
+                assert_eq!(all.get(&id).copied(), scene.structures.stress(id));
+            }
         }
     }
 
@@ -882,13 +965,12 @@ mod tests {
             Fixing::Resting,
         );
         run(&mut scene, 60);
-        let mut heavy = Brush {
+        let heavy = Brush {
             size: DVec3::splat(0.4),
             material: Material::named("ACIER").unwrap(),
             snap: false,
             ..Brush::default()
         };
-        heavy.yaw = 0.0;
         place(
             &mut scene,
             &heavy,
@@ -1142,6 +1224,65 @@ mod tests {
             times[479],
             total
         );
+    }
+
+    #[test]
+    fn a_tower_stands_at_every_precision() {
+        for level in 1..=Precision::LEVELS {
+            let mut scene = Scene::new(Kind::Tower).unwrap();
+            scene.set_precision(Precision::new(level));
+            run(&mut scene, 600);
+            assert_eq!(scene.take_broken(), None, "niveau {level}");
+            let mut heights: Vec<f64> = scene.view().drawn(false).map(|b| b.position.z).collect();
+            heights.sort_by(f64::total_cmp);
+            // Sept cubes de 40 cm : le plus haut reste à 2,6 m.
+            let top = heights[heights.len() - 1];
+            assert!((top - 2.6).abs() < 0.05, "niveau {level} : {top}");
+        }
+    }
+
+    #[test]
+    fn precision_can_change_while_parts_sleep() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        run(&mut scene, 240);
+        assert!(scene.view().asleep() > 0, "rien ne dort");
+        scene.set_precision(Precision::new(Precision::LEVELS));
+        assert_eq!(scene.view().asleep(), 0);
+        run(&mut scene, 240);
+        assert_eq!(scene.view().asleep(), 0);
+        scene.set_precision(Precision::default());
+        run(&mut scene, 240);
+        assert!(scene.view().asleep() > 0);
+    }
+
+    /// Mesure, pas un test : coût et recouvrements selon la précision.
+    /// `cargo test --release -p sandbox precision_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "mesure de performance"]
+    fn precision_cost() {
+        for kind in [Kind::Tower, Kind::Shapes] {
+            for level in 1..=Precision::LEVELS {
+                let mut scene = Scene::new(kind).unwrap();
+                scene.set_precision(Precision::new(level));
+                let start = std::time::Instant::now();
+                run(&mut scene, 480);
+                let millis = 1e3 * start.elapsed().as_secs_f64() / 480.0;
+                let lowest = scene
+                    .view()
+                    .drawn(false)
+                    .map(|b| b.position.z)
+                    .fold(f64::INFINITY, f64::min);
+                let highest = scene
+                    .view()
+                    .drawn(false)
+                    .map(|b| b.position.z)
+                    .fold(0.0, f64::max);
+                println!(
+                    "{} niveau {level} : {millis:.2} ms par pas, hauteurs {lowest:.4} a {highest:.4} m",
+                    kind.name()
+                );
+            }
+        }
     }
 
     #[test]

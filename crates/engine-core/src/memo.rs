@@ -7,8 +7,13 @@
 
 use std::collections::HashMap;
 
+use rayon::prelude::*;
+
 use crate::Collider;
 use crate::geometry::{self, Gap, Piece};
+
+/// En dessous, répartir les paires coûte plus que les calculer à la suite.
+const SHARED: usize = 32;
 
 /// Adresses des deux formes et bits de leurs positions et orientations.
 type Key = ([usize; 2], [u64; 14]);
@@ -31,6 +36,25 @@ impl Gaps {
         self.current.clear();
         self.held.swap(0, 1);
         self.held[1] = colliders;
+    }
+
+    /// Calcule à l'avance, sur plusieurs cœurs, les écarts de ces paires qui
+    /// manquent. Les appels suivants à [`Gaps::gap`] les relisent : le résultat
+    /// est celui qu'ils auraient calculé.
+    pub(crate) fn prepare<'a>(&mut self, pairs: impl Iterator<Item = (Piece<'a>, Piece<'a>)>) {
+        let missing: Vec<(Key, Piece<'a>, Piece<'a>)> = pairs
+            .filter(|&(a, b)| !cheap(a, b))
+            .map(|(a, b)| (key(a, b), a, b))
+            .filter(|(key, ..)| !self.current.contains_key(key) && !self.previous.contains_key(key))
+            .collect();
+        if missing.len() < SHARED {
+            return;
+        }
+        let computed: Vec<(Key, Option<Gap>)> = missing
+            .into_par_iter()
+            .map(|(key, a, b)| (key, geometry::gap(a, b)))
+            .collect();
+        self.current.extend(computed);
     }
 
     /// Comme [`geometry::gap`].
@@ -78,6 +102,27 @@ mod tests {
 
     use super::*;
     use crate::Cuboid;
+
+    #[test]
+    fn gaps_prepared_on_several_cores_are_the_computed_ones() {
+        let cube = Arc::new(Cuboid::new(DVec3::splat(0.5)).unwrap());
+        let piece = |x: f64| Piece {
+            shape: cube.as_ref(),
+            center: DVec3::new(x, 0.3, 0.1),
+            rotation: DQuat::from_rotation_y(x),
+            size: geometry::extent(cube.as_ref()),
+        };
+        let mut gaps = Gaps::default();
+        let places: Vec<f64> = (0..200).map(|i| 0.4 + 0.01 * f64::from(i)).collect();
+        gaps.prepare(places.iter().map(|&x| (piece(x), piece(0.0))));
+        assert_eq!(gaps.current.len(), places.len());
+        for &x in &places {
+            let expected = geometry::gap(piece(x), piece(0.0)).unwrap();
+            let found = gaps.gap(piece(x), piece(0.0)).unwrap();
+            assert_eq!(found.distance.to_bits(), expected.distance.to_bits());
+            assert_eq!(found.normal, expected.normal);
+        }
+    }
 
     #[test]
     fn a_remembered_gap_equals_the_computed_one() {

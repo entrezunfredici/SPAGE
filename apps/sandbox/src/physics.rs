@@ -14,6 +14,10 @@ use engine_core::SimulationError;
 
 use crate::scene::Scene;
 
+/// Au-delà de ce temps, en s, la scène revient avant d'avoir fait tous les pas
+/// demandés : l'affichage et les demandes du joueur n'attendent pas plus.
+const BATCH: f64 = 0.1;
+
 /// Ce qui s'est passé pendant des pas faits sur le fil.
 pub struct Report {
     pub steps: u32,
@@ -51,6 +55,9 @@ fn run(mut scene: Scene, steps: u32) -> (Scene, Report) {
         }
         report.steps += 1;
         report.broken = scene.take_broken().or(report.broken);
+        if start.elapsed().as_secs_f64() > BATCH {
+            break;
+        }
     }
     report.seconds = start.elapsed().as_secs_f64();
     (scene, report)

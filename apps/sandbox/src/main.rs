@@ -4,13 +4,16 @@ mod app;
 mod build;
 mod camera;
 mod hud;
+mod menu;
 mod mesh;
 mod physics;
 mod player;
 mod ray;
 mod render;
+mod replay;
 mod scene;
 mod screenshot;
+mod settings;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,7 +25,11 @@ use scene::{Kind, Scene, TIME_STEP};
 const USAGE: &str = "\
 Usage : sandbox [mur | tour | formes | chantier] [options]
 
+La fenêtre s'ouvre sur le choix du mode : jeu ou laboratoire.
+
 Commandes dans la fenêtre :
+  O ou Échap      paramètres (précision, affichage, menu principal)
+  P puis R        laboratoire : lancer le calcul, puis revoir ce qui est calculé
   clic            capturer la souris, puis regarder autour
   ZQSD            se déplacer (WASD sur un clavier anglais)
   Espace / Maj    monter / descendre
@@ -35,7 +42,6 @@ Commandes dans la fenêtre :
   V               corps physique (pousse) ou caméra libre (traverse)
   1 2 3 4         scènes mur, tour, formes, chantier
   Retour / P / H  recommencer / pause / aide
-  Échap           libérer la souris, puis quitter
 
 Options :
   --screenshot <fichier.png>  image sans ouvrir de fenêtre

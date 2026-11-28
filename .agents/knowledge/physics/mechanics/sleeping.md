@@ -6,7 +6,7 @@
 
 ## Ce qui est conservé
 
-Position et orientation, vitesses mises à zéro, et les **impulsions de contact** du pas d'endormissement, redonnées à chaque pas. Les efforts dans les structures voient donc toujours le poids des corps endormis, et leurs taux de travail ne sont pas recalculés.
+Position et orientation, vitesses mises à zéro, et les **impulsions de contact** du pas d'endormissement, redonnées à chaque pas. Les efforts dans les structures voient donc toujours le poids des corps endormis, et leurs taux de travail ne sont pas recalculés. Les structures ne reclassent pas non plus leurs contacts : les appuis lissés restent ceux de l'endormissement, où ils avaient convergé pendant la durée d'immobilité, et reprennent au réveil.
 
 ## Endormissement
 

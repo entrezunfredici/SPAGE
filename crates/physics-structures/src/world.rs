@@ -10,7 +10,7 @@ use engine_core::{
     Simulation, SimulationError, shape_gap,
 };
 
-use crate::fracture::{Cut, Motion, Spread, cuts, weakest};
+use crate::fracture::{Cut, Motion, Spread, cuts, ratios};
 use crate::{Effort, Fixing, Link, Load, Material, solve, utilization};
 
 /// Identifiant d'une pièce, jamais réutilisé.
@@ -173,11 +173,30 @@ struct Piece {
     body: Option<BodyId>,
     /// Appuis lissés, par face.
     resting: BTreeMap<Face, Patch>,
+    /// Appuis du dernier pas, sans lissage : ils confirment une casse.
+    current: BTreeMap<Face, Patch>,
     /// Chocs du dernier pas, par face.
     impacts: BTreeMap<Face, Patch>,
     cuts: Vec<Cut>,
     /// Taux de travail de la section la plus sollicitée, et sa coupe.
     section: Option<(usize, f64)>,
+}
+
+impl Piece {
+    /// Contacts appliqués à la pièce : les appuis lissés ou ceux du dernier pas
+    /// (`now`), et les chocs.
+    fn patches(&self, now: bool) -> impl Iterator<Item = &Patch> {
+        let resting = if now { &self.current } else { &self.resting };
+        resting.values().chain(self.impacts.values())
+    }
+}
+
+/// Efforts d'un ensemble : ses liaisons actives et son mouvement.
+struct Analysis {
+    joints: Vec<usize>,
+    efforts: Vec<Effort>,
+    /// Centre, accélération, accélération et vitesse angulaires ; `None` ancré.
+    motion: Option<(DVec3, DVec3, DVec3, DVec3)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -366,6 +385,23 @@ impl Structures {
             .reduce(f64::max)
     }
 
+    /// [`Structures::stress`] de toutes les pièces liées, en un seul parcours
+    /// des liaisons.
+    pub fn stresses(&self) -> BTreeMap<PartId, f64> {
+        let mut found: BTreeMap<PartId, f64> = BTreeMap::new();
+        for joint in self.joints.iter().filter(|j| j.fixing != Fixing::Resting) {
+            let other = match joint.support {
+                Support::Part(other) => Some(other),
+                Support::Ground => None,
+            };
+            for id in std::iter::once(joint.part).chain(other) {
+                let value = found.entry(id).or_insert(joint.utilization);
+                *value = value.max(joint.utilization);
+            }
+        }
+        found
+    }
+
     /// Taux de la section la plus proche de céder **dans** la pièce : contrainte
     /// rapportée à la résistance, ou au niveau plus élevé qu'exige l'énergie
     /// d'une fissure dans une petite pièce.
@@ -548,6 +584,7 @@ impl Structures {
                 // Donné par le regroupement qui suit.
                 body: None,
                 resting: BTreeMap::new(),
+                current: BTreeMap::new(),
                 impacts: BTreeMap::new(),
                 cuts: cuts(&placed.vertices),
                 section: None,
@@ -806,6 +843,7 @@ impl Structures {
                     rotation: DQuat::IDENTITY,
                     body: None,
                     resting: BTreeMap::new(),
+                    current: BTreeMap::new(),
                     impacts: BTreeMap::new(),
                     cuts: cuts(&side.vertices),
                     section: None,
@@ -845,6 +883,10 @@ impl Structures {
         let mut resting: BTreeMap<(PartId, Face), Patch> = BTreeMap::new();
         let mut impacts: BTreeMap<(PartId, Face), Patch> = BTreeMap::new();
         for contact in simulation.contact_impulses() {
+            // Une pièce endormie garde ses appuis : rien à ranger.
+            if simulation.is_asleep(contact.body) {
+                continue;
+            }
             let Some(&id) = self
                 .assemblies
                 .get(&contact.body)
@@ -877,11 +919,19 @@ impl Structures {
             patch.add(point, back * contact.impulse / time);
         }
         for (&id, piece) in &mut self.pieces {
+            if piece.body.is_some_and(|body| simulation.is_asleep(body)) {
+                piece.impacts.clear();
+                continue;
+            }
             for patch in piece.resting.values_mut() {
                 patch.force *= 1.0 - SMOOTHING;
                 patch.moment *= 1.0 - SMOOTHING;
             }
             let all = (id, (0, 0, 0))..=(id, (u8::MAX, usize::MAX, usize::MAX));
+            piece.current = resting
+                .range(all.clone())
+                .map(|(&(_, face), &patch)| (face, patch))
+                .collect();
             for (&(_, face), new) in resting.range(all.clone()) {
                 let patch = piece.resting.entry(face).or_insert(Patch::EMPTY);
                 patch.force += new.force * SMOOTHING;
@@ -911,7 +961,7 @@ impl Structures {
                 continue;
             }
             // Les appuis au sol d'un corps libre sont déjà des contacts du moteur.
-            let mut joints: Vec<usize> = (0..self.joints.len())
+            let joints: Vec<usize> = (0..self.joints.len())
                 .filter(|&j| {
                     let joint = &self.joints[j];
                     assembly.parts.binary_search(&joint.part).is_ok()
@@ -935,67 +985,8 @@ impl Structures {
             if states.len() != assembly.parts.len() {
                 continue;
             }
-            // Poids et contacts.
-            let mut loads: Vec<Load> = assembly
-                .parts
-                .iter()
-                .zip(&states)
-                .map(|(id, state)| {
-                    let piece = &self.pieces[id];
-                    let (mut force, mut moment) = (DVec3::ZERO, DVec3::ZERO);
-                    for patch in piece.resting.values().chain(piece.impacts.values()) {
-                        force += patch.force;
-                        moment += patch.moment;
-                    }
-                    Load {
-                        center: state.position,
-                        force: self.gravity * piece.mass + state.orientation * force,
-                        moment: state.orientation * moment,
-                    }
-                })
-                .collect();
-            // Mouvement d'ensemble : accélération du centre et angulaire.
-            let motion = if assembly.anchored {
-                None
-            } else {
-                self.add_inertia(assembly, &states, &mut loads)
-            };
-            let link = |j: usize| -> Option<Link> {
-                let joint = &self.joints[j];
-                let a = assembly.parts.binary_search(&joint.part).ok()?;
-                let b = match joint.support {
-                    Support::Ground => None,
-                    Support::Part(other) => Some(assembly.parts.binary_search(&other).ok()?),
-                };
-                let turn = states[a].orientation;
-                Some(Link {
-                    a,
-                    b,
-                    center: states[a].position + turn * joint.center,
-                    axes: joint.axes.map(|axis| turn * axis),
-                    half: joint.half,
-                })
-            };
-            // Un appui simple ne tire pas : on retire ceux qui devraient le faire
-            // et on recalcule.
-            let efforts: Vec<Effort> = loop {
-                let links: Vec<Link> = joints.iter().filter_map(|&j| link(j)).collect();
-                let efforts = solve(&loads, &links);
-                let before = joints.len();
-                let lifting: Vec<usize> = joints
-                    .iter()
-                    .zip(&efforts)
-                    .filter(|&(&j, effort)| {
-                        self.joints[j].fixing == Fixing::Resting && effort.normal > 0.0
-                    })
-                    .map(|(&j, _)| j)
-                    .collect();
-                joints.retain(|j| !lifting.contains(j));
-                if joints.len() == before {
-                    break efforts;
-                }
-            };
-            for (&j, effort) in joints.iter().zip(&efforts) {
+            let analysis = self.analyse(assembly, &states, joints, false);
+            for (&j, effort) in analysis.joints.iter().zip(&analysis.efforts) {
                 let joint = &self.joints[j];
                 if joint.fixing == Fixing::Resting {
                     continue;
@@ -1007,67 +998,30 @@ impl Structures {
                 results.insert(j, utilization(effort, joint.half, &strength));
             }
 
-            // Sections intérieures de chaque pièce.
-            for (index, (&id, state)) in assembly.parts.iter().zip(&states).enumerate() {
-                let piece = &self.pieces[&id];
-                if piece.cuts.is_empty() {
+            // Sections intérieures de chaque pièce. Le lissage retient un moment
+            // des efforts disparus : une coupe n'est dépassée que si les
+            // contacts du pas la dépassent aussi.
+            let mut confirmation: Option<Analysis> = None;
+            for (index, &id) in assembly.parts.iter().enumerate() {
+                if self.pieces[&id].cuts.is_empty() {
                     continue;
                 }
-                let back = state.orientation.inverse();
-                let mut actions: Vec<Spread> = piece
-                    .resting
-                    .values()
-                    .chain(piece.impacts.values())
-                    .map(Patch::spread)
-                    .collect();
-                for (&j, effort) in joints.iter().zip(&efforts) {
-                    let Some(found) = link(j) else {
-                        continue;
-                    };
-                    let sign = if found.a == index {
-                        1.0
-                    } else if found.b == Some(index) {
-                        -1.0
-                    } else {
-                        continue;
-                    };
-                    let point = back * (found.center - state.position);
-                    // Étendue de la section fixée, selon les axes de la pièce.
-                    let reach = (back * found.axes[0]).abs() * self.joints[j].half[0]
-                        + (back * found.axes[1]).abs() * self.joints[j].half[1];
-                    actions.push(Spread {
-                        force: back * effort.force * sign,
-                        couple: back * effort.moment * sign,
-                        point,
-                        low: point - reach,
-                        high: point + reach,
-                        foundation: false,
+                let mut values = self.cut_ratios(assembly, &states, &analysis, index, false);
+                if values.iter().any(|&value| value > 1.0) {
+                    let now = confirmation.get_or_insert_with(|| {
+                        let joints = analysis.joints.clone();
+                        self.analyse(assembly, &states, joints, true)
                     });
+                    let confirmed = self.cut_ratios(assembly, &states, now, index, true);
+                    for (value, other) in values.iter_mut().zip(confirmed) {
+                        *value = value.min(other);
+                    }
                 }
-                let (linear, angular, spin) = motion.map_or(
-                    (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO),
-                    |(center, linear, angular, spin)| {
-                        let arm = state.position - center;
-                        let here = linear + angular.cross(arm) + spin.cross(spin.cross(arm));
-                        (here, angular, spin)
-                    },
-                );
-                let local = Motion {
-                    field: back * (self.gravity - linear),
-                    angular: back * angular,
-                    spin: back * spin,
-                };
-                if let Some(worst) = weakest(
-                    &piece.cuts,
-                    piece.mass,
-                    &local,
-                    &actions,
-                    &piece.material.strength,
-                    (
-                        piece.mass / piece.material.density,
-                        piece.material.characteristic_length(),
-                    ),
-                ) {
+                let worst = values
+                    .into_iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some(worst) = worst {
                     sections.insert(id, worst);
                 }
             }
@@ -1080,6 +1034,150 @@ impl Structures {
                 piece.section = sections.get(id).copied();
             }
         }
+    }
+
+    /// Liaison placée dans le monde, entre des pièces de cet ensemble.
+    fn link(&self, assembly: &Assembly, states: &[State], j: usize) -> Option<Link> {
+        let joint = &self.joints[j];
+        let a = assembly.parts.binary_search(&joint.part).ok()?;
+        let b = match joint.support {
+            Support::Ground => None,
+            Support::Part(other) => Some(assembly.parts.binary_search(&other).ok()?),
+        };
+        let turn = states[a].orientation;
+        Some(Link {
+            a,
+            b,
+            center: states[a].position + turn * joint.center,
+            axes: joint.axes.map(|axis| turn * axis),
+            half: joint.half,
+        })
+    }
+
+    /// Charges, mouvement et efforts des liaisons d'un ensemble, sous les appuis
+    /// lissés ou ceux du dernier pas (`now`).
+    fn analyse(
+        &self,
+        assembly: &Assembly,
+        states: &[State],
+        mut joints: Vec<usize>,
+        now: bool,
+    ) -> Analysis {
+        // Poids et contacts.
+        let mut loads: Vec<Load> = assembly
+            .parts
+            .iter()
+            .zip(states)
+            .map(|(id, state)| {
+                let piece = &self.pieces[id];
+                let (mut force, mut moment) = (DVec3::ZERO, DVec3::ZERO);
+                for patch in piece.patches(now) {
+                    force += patch.force;
+                    moment += patch.moment;
+                }
+                Load {
+                    center: state.position,
+                    force: self.gravity * piece.mass + state.orientation * force,
+                    moment: state.orientation * moment,
+                }
+            })
+            .collect();
+        // Mouvement d'ensemble : accélération du centre et angulaire.
+        let motion = if assembly.anchored {
+            None
+        } else {
+            self.add_inertia(assembly, states, &mut loads)
+        };
+        // Un appui simple ne tire pas : on retire ceux qui devraient le faire
+        // et on recalcule.
+        let efforts = loop {
+            let links: Vec<Link> = joints
+                .iter()
+                .filter_map(|&j| self.link(assembly, states, j))
+                .collect();
+            let efforts = solve(&loads, &links);
+            let before = joints.len();
+            let lifting: Vec<usize> = joints
+                .iter()
+                .zip(&efforts)
+                .filter(|&(&j, effort)| {
+                    self.joints[j].fixing == Fixing::Resting && effort.normal > 0.0
+                })
+                .map(|(&j, _)| j)
+                .collect();
+            joints.retain(|j| !lifting.contains(j));
+            if joints.len() == before {
+                break efforts;
+            }
+        };
+        Analysis {
+            joints,
+            efforts,
+            motion,
+        }
+    }
+
+    /// Taux de travail de chaque coupe d'une pièce de l'ensemble.
+    fn cut_ratios(
+        &self,
+        assembly: &Assembly,
+        states: &[State],
+        analysis: &Analysis,
+        index: usize,
+        now: bool,
+    ) -> Vec<f64> {
+        let (id, state) = (assembly.parts[index], &states[index]);
+        let piece = &self.pieces[&id];
+        let back = state.orientation.inverse();
+        let mut actions: Vec<Spread> = piece.patches(now).map(Patch::spread).collect();
+        for (&j, effort) in analysis.joints.iter().zip(&analysis.efforts) {
+            let Some(found) = self.link(assembly, states, j) else {
+                continue;
+            };
+            let sign = if found.a == index {
+                1.0
+            } else if found.b == Some(index) {
+                -1.0
+            } else {
+                continue;
+            };
+            let point = back * (found.center - state.position);
+            // Étendue de la section fixée, selon les axes de la pièce.
+            let reach = (back * found.axes[0]).abs() * self.joints[j].half[0]
+                + (back * found.axes[1]).abs() * self.joints[j].half[1];
+            actions.push(Spread {
+                force: back * effort.force * sign,
+                couple: back * effort.moment * sign,
+                point,
+                low: point - reach,
+                high: point + reach,
+                foundation: false,
+            });
+        }
+        let (linear, angular, spin) = analysis.motion.map_or(
+            (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO),
+            |(center, linear, angular, spin)| {
+                let arm = state.position - center;
+                let here = linear + angular.cross(arm) + spin.cross(spin.cross(arm));
+                (here, angular, spin)
+            },
+        );
+        let local = Motion {
+            field: back * (self.gravity - linear),
+            angular: back * angular,
+            spin: back * spin,
+        };
+        ratios(
+            &piece.cuts,
+            piece.mass,
+            &local,
+            &actions,
+            &piece.material.strength,
+            (
+                piece.mass / piece.material.density,
+                piece.material.characteristic_length(),
+            ),
+        )
     }
 
     /// Corps libre : retire à chaque pièce sa masse fois son accélération, celle
@@ -1128,5 +1226,76 @@ impl Structures {
             load.moment -= own * angular + spin.cross(own * spin);
         }
         Some((center, linear, angular, spin))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
+    use engine_core::{Collider, Cuboid, Particle, Plane};
+    use physics_dynamics::UniformGravity;
+
+    use super::*;
+
+    #[test]
+    fn a_squeeze_that_has_ended_does_not_break_a_pebble() {
+        let gravity = DVec3::new(0.0, 0.0, -9.81);
+        let far = Particle::new(
+            Position(DVec3::new(9.0, 0.0, 9.0)),
+            Velocity(DVec3::ZERO),
+            Mass(1.0),
+        )
+        .unwrap();
+        let mut simulation = Simulation::new(far, Vec::new(), Time(1.0 / 120.0)).unwrap();
+        let witness = simulation.bodies().next().unwrap();
+        simulation.remove_body(witness);
+        simulation
+            .add_field(Box::new(
+                UniformGravity::new(Acceleration(gravity)).unwrap(),
+            ))
+            .unwrap();
+        let floor = Collider::new(Arc::new(Plane::new(DVec3::Z).unwrap()), 0.0).unwrap();
+        simulation.add_static(Position(DVec3::ZERO), floor).unwrap();
+
+        // Gravat de béton de 10 cm posé au sol.
+        let mut structures = Structures::new(gravity, 0.0, 0.5);
+        let half = 0.05;
+        let corners = (0..8)
+            .map(|i| {
+                let sign = |bit: u8| if i & bit == 0 { -half } else { half };
+                DVec3::new(sign(1), sign(2), sign(4))
+            })
+            .collect();
+        let pebble = Placed {
+            shape: Arc::new(Cuboid::new(DVec3::splat(half)).unwrap()),
+            position: DVec3::new(0.0, 0.0, half),
+            orientation: DQuat::IDENTITY,
+            velocity: DVec3::ZERO,
+            material: Material::named("BETON").unwrap(),
+            mass: 2.7,
+            vertices: corners,
+        };
+        let id = structures
+            .add(&mut simulation, pebble, &[], Fixing::Resting)
+            .unwrap();
+        for _ in 0..30 {
+            assert!(structures.step(&mut simulation).unwrap().is_empty());
+        }
+
+        // Ce que le lissage retient d'un pincement de 100 kN qui vient de
+        // cesser : sous le sol, et sur une face que plus rien ne touche.
+        let squeeze = DVec3::new(40e3, 0.0, 100e3);
+        let piece = structures.pieces.get_mut(&id).unwrap();
+        let (&below, _) = piece.resting.iter().next().unwrap();
+        for (face, force, at) in [
+            (below, squeeze, DVec3::new(-half, 0.0, -half)),
+            ((5, 999, 0), -squeeze, DVec3::new(half, 0.0, half)),
+        ] {
+            let mut patch = Patch::EMPTY;
+            patch.add(at, force);
+            piece.resting.insert(face, patch);
+        }
+        let report = structures.step(&mut simulation).unwrap();
+        assert!(report.fractures.is_empty(), "{:?}", report.fractures);
     }
 }

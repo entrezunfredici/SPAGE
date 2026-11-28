@@ -15,6 +15,10 @@ L'ambition long terme est maintenue. Chaque jalon livre quelque chose d'exécuta
 
 Avant la V0.3, la représentation des corps doit tenir compte des référentiels et des niveaux de détail ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). Jusqu'au mode Optimix, tout est simulé : c'est SimulMax.
 
+## Modes du bac à sable
+
+Menu d'accueil jeu ou laboratoire, précision réglable et relecture en mémoire : faits ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). Ensuite : scénarios et enregistrements sauvegardés, précision adaptative, physique plus fine au laboratoire.
+
 ## Grandes scènes et mode Optimix
 
 Ces jalons sont headless : la zone observée est une donnée du scénario. Ils peuvent donc avancer avant ou après le rendu.

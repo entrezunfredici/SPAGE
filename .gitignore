@@ -5,6 +5,9 @@
 # Résultats de simulation exportés
 /output/
 
+# Scénarios et replays sauvegardés par le bac à sable
+sauvegardes/
+
 # Réglages locaux
 .claude/settings.local.json
 .env

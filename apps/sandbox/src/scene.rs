@@ -20,6 +20,7 @@ use crate::player::{Player, RADIUS};
 use crate::ray::Hitbox;
 use crate::replay::{Chunk, Pose, STEPS_PER_IMAGE};
 use crate::settings::Precision;
+use crate::storage::{Op, Scenario};
 
 /// Pas fixe de la physique, en secondes.
 pub const TIME_STEP: f64 = 1.0 / 120.0;
@@ -161,6 +162,10 @@ pub struct Scene {
     ground: BodyId,
     /// Enregistrement en cours, pour la relecture.
     tape: Option<Tape>,
+    /// La scène de départ et ce qui y a été fait avant le premier pas.
+    kind: Kind,
+    journal: Vec<Op>,
+    started: bool,
 }
 
 /// Ce qui a été enregistré et pas encore remis.
@@ -306,6 +311,9 @@ impl Scene {
             target: DVec3::ZERO,
             ground,
             tape: None,
+            kind,
+            journal: Vec::new(),
+            started: false,
         };
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
@@ -314,9 +322,64 @@ impl Scene {
         Ok(scene)
     }
 
+    fn note(&mut self, op: Op) {
+        if !self.started {
+            self.journal.push(op);
+        }
+    }
+
+    /// L'état de départ, à sauvegarder : la scène et ce qui y a été fait avant
+    /// le premier pas.
+    pub fn scenario(&self, precision: Precision) -> Scenario {
+        Scenario {
+            kind: self.kind,
+            precision,
+            ops: self.journal.clone(),
+        }
+    }
+
+    /// Refait un scénario sur une scène neuve.
+    pub fn from_scenario(scenario: &Scenario) -> Result<Self, SimulationError> {
+        let mut scene = Self::new(scenario.kind)?;
+        scene.set_precision(scenario.precision);
+        for &op in &scenario.ops {
+            match op {
+                Op::Place {
+                    brush,
+                    position,
+                    fixing,
+                } => {
+                    let model = brush.model()?;
+                    let touches = scene.structures.touching(
+                        &scene.simulation,
+                        model.shape.as_ref(),
+                        position,
+                        brush.orientation(),
+                    );
+                    scene.confirm(Pending {
+                        brush,
+                        model,
+                        position,
+                        touches,
+                        choices: vec![fixing],
+                        chosen: 0,
+                    })?;
+                }
+                Op::Remove(rank) => {
+                    if let Some(id) = scene.objects.keys().copied().nth(rank) {
+                        scene.remove_part(id)?;
+                    }
+                }
+                Op::Ball { position, velocity } => scene.ball(position, velocity)?,
+            }
+        }
+        Ok(scene)
+    }
+
     /// Change la précision du calcul, aussi en cours de simulation.
     pub fn set_precision(&mut self, precision: Precision) {
         let effort = precision.effort();
+        self.structures.set_detail(effort.detail);
         self.simulation
             .set_contact_effort(effort.iterations, effort.separations, effort.slop);
         if effort.sleeping {
@@ -438,6 +501,11 @@ impl Scene {
         let fixing = pending.fixing();
         let brush = pending.brush;
         let mass = brush.mass(pending.model.volume);
+        self.note(Op::Place {
+            brush,
+            position: pending.position,
+            fixing,
+        });
         self.add(
             Spawn {
                 position: pending.position,
@@ -459,6 +527,13 @@ impl Scene {
         let Some(id) = self.aim(eye, direction).and_then(|aim| aim.part) else {
             return Ok(false);
         };
+        if let Some(rank) = self.objects.keys().position(|&other| other == id) {
+            self.note(Op::Remove(rank));
+        }
+        self.remove_part(id)
+    }
+
+    fn remove_part(&mut self, id: PartId) -> Result<bool, SimulationError> {
         if let Some(object) = self.objects.remove(&id) {
             self.forget(object.visual.mesh);
         }
@@ -483,13 +558,20 @@ impl Scene {
                 position = eye + direction * (0.6 + 0.1 * f64::from(further));
             }
         }
+        let position = DVec3::new(position.x, position.y, position.z.max(0.16));
+        let velocity = direction * 12.0;
+        self.note(Op::Ball { position, velocity });
+        self.ball(position, velocity)
+    }
+
+    fn ball(&mut self, position: DVec3, velocity: DVec3) -> Result<(), SimulationError> {
         let mut spawn = decor(
-            DVec3::new(position.x, position.y, position.z.max(0.16)),
+            position,
             Form::Sphere,
             DVec3::splat(0.3),
             [0.12, 0.12, 0.14],
         )?;
-        spawn.velocity = direction * 12.0;
+        spawn.velocity = velocity;
         spawn.mass = 4.0;
         spawn.material = material("ACIER");
         self.add(spawn, &[], Fixing::Resting)
@@ -525,6 +607,7 @@ impl Scene {
     /// Avance d'un pas, remplace les pièces fendues par leurs morceaux et
     /// retire les pièces parties trop loin.
     pub fn step(&mut self) -> Result<(), SimulationError> {
+        self.started = true;
         if let Some(player) = &self.player {
             player.drive(&mut self.simulation, self.target, GRAVITY, TIME_STEP)?;
         }
@@ -1253,6 +1336,98 @@ mod tests {
         scene.set_precision(Precision::default());
         run(&mut scene, 240);
         assert!(scene.view().asleep() > 0);
+    }
+
+    /// Poutre de calcaire en porte-à-faux sur une cale, chargée au bout par de
+    /// l'acier : la scène de casse des mesures.
+    fn loaded_beam(precision: Precision) -> Scene {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        scene.set_precision(precision);
+        let mut stone = Brush {
+            material: Material::named("CALCAIRE").unwrap(),
+            size: DVec3::new(0.2, 0.4, 0.3),
+            snap: false,
+            ..Brush::default()
+        };
+        place(
+            &mut scene,
+            &stone,
+            DVec3::new(-2.0, 0.0, 0.0),
+            Fixing::Anchor,
+        );
+        stone.size = DVec3::new(2.0, 0.4, 0.1);
+        place(
+            &mut scene,
+            &stone,
+            DVec3::new(-2.0, 0.0, 0.301),
+            Fixing::Resting,
+        );
+        run(&mut scene, 60);
+        let heavy = Brush {
+            size: DVec3::splat(0.4),
+            material: Material::named("ACIER").unwrap(),
+            snap: false,
+            ..Brush::default()
+        };
+        place(
+            &mut scene,
+            &heavy,
+            DVec3::new(-2.8, 0.0, 0.402),
+            Fixing::Resting,
+        );
+        scene
+    }
+
+    #[test]
+    fn fine_breaking_refines_only_stressed_parts() {
+        let fine = Precision::new(Precision::LEVELS);
+        // Rien de sollicité : aucun plan fin.
+        let mut quiet = Scene::new(Kind::Wall).unwrap();
+        quiet.set_precision(fine);
+        run(&mut quiet, 120);
+        assert_eq!(quiet.take_broken(), None);
+        assert_eq!(quiet.structures.refined(), 0);
+
+        let mut scene = loaded_beam(fine);
+        run(&mut scene, 120);
+        assert!(scene.take_broken().is_some_and(|b| b.starts_with("CASSE")));
+        assert!(scene.structures.refined() > 0);
+        assert!(scene.structures.refined() < scene.len());
+        // Les morceaux restent des solides d'au moins un cube de 2 cm.
+        for object in scene.objects.values() {
+            assert!(object.volume >= 8e-6 - 1e-12, "{}", object.volume);
+        }
+        for body in scene.view().drawn(false) {
+            assert!(body.position.is_finite() && body.position.z > -0.01);
+        }
+        // Revenir à la casse ordinaire retire les plans fins.
+        scene.set_precision(Precision::default());
+        assert_eq!(scene.structures.refined(), 0);
+        run(&mut scene, 60);
+    }
+
+    /// Mesure, pas un test : casse ordinaire contre casse précise.
+    /// `cargo test --release -p sandbox fracture_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "mesure de performance"]
+    fn fracture_cost() {
+        for level in [3, 4, 5] {
+            let mut scene = loaded_beam(Precision::new(level));
+            let start = std::time::Instant::now();
+            let mut worst = 0.0_f64;
+            for _ in 0..480 {
+                let step = std::time::Instant::now();
+                scene.step().unwrap();
+                worst = worst.max(step.elapsed().as_secs_f64());
+            }
+            println!(
+                "niveau {level} : {} pieces, {} affinees, total {:.0} ms, pire pas {:.0} ms",
+                scene.len(),
+                scene.structures.refined(),
+                1e3 * start.elapsed().as_secs_f64(),
+                1e3 * worst
+            );
+        }
     }
 
     /// Mesure, pas un test : coût et recouvrements selon la précision.

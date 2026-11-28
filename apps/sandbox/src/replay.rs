@@ -2,14 +2,17 @@
 //! temps qu'il faut, il se revoit ensuite à vitesse réelle.
 //!
 //! La scène produit des images ([`Chunk`]) que l'application met bout à bout.
-//! Le calcul continue pendant la relecture. Rien n'est écrit sur le disque.
+//! Le calcul continue pendant la relecture. [`Recording::write`] les garde sur
+//! le disque.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use engine_core::{DQuat, DVec3};
 use physics_structures::PartId;
 
+use crate::build::Mesh;
 use crate::mesh::Vertex;
 use crate::scene::{Drawn, TIME_STEP, Visual};
 
@@ -98,6 +101,139 @@ impl Recording {
                 })
             })
             .collect()
+    }
+}
+
+/// En-tête d'un fichier de relecture, version comprise.
+const MAGIC: &[u8] = b"SPAGE REPLAY 1\n";
+
+fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+fn put_floats(out: &mut impl Write, values: &[f32]) -> io::Result<()> {
+    values
+        .iter()
+        .try_for_each(|v| out.write_all(&v.to_le_bytes()))
+}
+
+fn get_u64(input: &mut impl Read) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    input.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn get_floats<const N: usize>(input: &mut impl Read) -> io::Result<[f32; N]> {
+    let mut values = [0.0; N];
+    for value in &mut values {
+        let mut bytes = [0; 4];
+        input.read_exact(&mut bytes)?;
+        *value = f32::from_le_bytes(bytes);
+    }
+    Ok(values)
+}
+
+fn unknown() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "relecture illisible")
+}
+
+/// Genre et numéro d'un maillage.
+fn mesh_code(mesh: Mesh) -> (u64, u64) {
+    match mesh {
+        Mesh::Cube => (0, 0),
+        Mesh::Sphere => (1, 0),
+        Mesh::Cylinder => (2, 0),
+        Mesh::Prism(sides) => (3, u64::from(sides)),
+        Mesh::Pyramid(sides) => (4, u64::from(sides)),
+        Mesh::Fragment(number) => (5, number),
+    }
+}
+
+fn mesh_of(code: (u64, u64)) -> io::Result<Mesh> {
+    let sides = || {
+        u32::try_from(code.1)
+            .ok()
+            .filter(|n| (crate::build::MIN_SIDES..=crate::build::MAX_SIDES).contains(n))
+            .ok_or_else(unknown)
+    };
+    Ok(match code.0 {
+        0 => Mesh::Cube,
+        1 => Mesh::Sphere,
+        2 => Mesh::Cylinder,
+        3 => Mesh::Prism(sides()?),
+        4 => Mesh::Pyramid(sides()?),
+        5 => Mesh::Fragment(code.1),
+        _ => return Err(unknown()),
+    })
+}
+
+impl Recording {
+    pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(MAGIC)?;
+        put_u64(out, self.looks.len() as u64)?;
+        for (part, visual) in &self.looks {
+            let (kind, number) = mesh_code(visual.mesh);
+            for value in [part.index(), kind, number] {
+                put_u64(out, value)?;
+            }
+            put_floats(out, &visual.scale.as_vec3().to_array())?;
+            put_floats(out, &visual.color)?;
+        }
+        put_u64(out, self.meshes.len() as u64)?;
+        for (&number, mesh) in &self.meshes {
+            put_u64(out, number)?;
+            put_u64(out, mesh.len() as u64)?;
+            mesh.iter().try_for_each(|vertex| put_floats(out, vertex))?;
+        }
+        put_u64(out, self.images.len() as u64)?;
+        for image in &self.images {
+            put_u64(out, image.len() as u64)?;
+            for pose in image {
+                put_u64(out, pose.part.index())?;
+                put_floats(out, &pose.position)?;
+                put_floats(out, &pose.orientation)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Relit ce que [`Recording::write`] a écrit. Les tailles annoncées ne
+    /// servent pas à réserver la mémoire : un fichier abîmé échoue en lisant.
+    pub fn read(input: &mut impl Read) -> io::Result<Self> {
+        let mut magic = [0; MAGIC.len()];
+        input.read_exact(&mut magic)?;
+        if magic != MAGIC {
+            return Err(unknown());
+        }
+        let mut recording = Self::default();
+        for _ in 0..get_u64(input)? {
+            let part = PartId::from_index(get_u64(input)?);
+            let mesh = mesh_of((get_u64(input)?, get_u64(input)?))?;
+            let [x, y, z] = get_floats::<3>(input)?.map(f64::from);
+            let color = get_floats(input)?;
+            let scale = DVec3::new(x, y, z);
+            recording.looks.insert(part, Visual { mesh, scale, color });
+        }
+        for _ in 0..get_u64(input)? {
+            let number = get_u64(input)?;
+            let mut mesh: Vec<Vertex> = Vec::new();
+            for _ in 0..get_u64(input)? {
+                mesh.push(get_floats(input)?);
+            }
+            recording.meshes.insert(number, mesh.into());
+        }
+        for _ in 0..get_u64(input)? {
+            let mut image = Vec::new();
+            for _ in 0..get_u64(input)? {
+                image.push(Pose {
+                    part: PartId::from_index(get_u64(input)?),
+                    position: get_floats(input)?,
+                    orientation: get_floats(input)?,
+                });
+            }
+            recording.images.push(image);
+        }
+        Ok(recording)
     }
 }
 

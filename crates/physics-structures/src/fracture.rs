@@ -3,16 +3,43 @@
 //!
 //! Des plans de coupe perpendiculaires aux axes de la pièce sont préparés à sa
 //! création. À chaque pas, ce qui agit d'un côté d'un plan (poids et inertie,
-//! appuis, fixations) donne les efforts dans la section.
+//! appuis, fixations) donne les efforts dans la section. Une [`Detail`] plus
+//! fine ajoute des plans, préparés seulement pour les pièces sollicitées.
 
 use engine_core::{ConvexHull, DMat3, DVec2, DVec3, Shape, convex_triangles};
 
 use crate::{Effort, Strength, utilization};
 
-/// Plus mince morceau qu'une coupe peut produire, en m.
-const THINNEST: f64 = 0.05;
-/// Plans essayés par axe : au huitième, au quart… de la longueur.
-const PLANES: u32 = 8;
+/// Finesse avec laquelle les pièces se fendent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Detail {
+    /// Positions essayées par direction : au 1/`positions`, 2/`positions`…
+    /// de la longueur.
+    pub positions: u32,
+    /// Plus mince morceau qu'une coupe peut produire, en m.
+    pub thinnest: f64,
+    /// Essayer aussi des plans à 45° entre deux axes de la pièce.
+    pub oblique: bool,
+}
+
+impl Detail {
+    /// Huit positions par axe, morceaux d'au moins 5 cm, pas de biais.
+    pub const STANDARD: Self = Self {
+        positions: 8,
+        thinnest: 0.05,
+        oblique: false,
+    };
+}
+
+impl Default for Detail {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+/// Taux atteint par une coupe ordinaire à partir duquel une pièce reçoit les
+/// plans fins.
+pub(crate) const STRESSED: f64 = 0.5;
 
 /// Un morceau obtenu par une coupe, exprimé dans le repère de la pièce.
 #[derive(Debug, Clone)]
@@ -26,18 +53,19 @@ pub(crate) struct Half {
     pub(crate) inertia: DMat3,
 }
 
-/// Plan de coupe préparé.
+/// Plan de coupe préparé : les points `p` tels que `normal · p = at`.
 #[derive(Debug, Clone)]
 pub(crate) struct Cut {
-    /// Axe local perpendiculaire au plan.
-    pub(crate) axis: usize,
+    /// Normale unité, dans le repère de la pièce.
+    pub(crate) normal: DVec3,
     pub(crate) at: f64,
+    /// Directions dans le plan.
+    pub(crate) basis: [DVec3; 2],
     /// Centre de la section.
     pub(crate) middle: DVec3,
-    /// Demi-largeurs d'un rectangle de même aire que la section, selon les deux
-    /// autres axes.
+    /// Demi-largeurs d'un rectangle de même aire que la section, selon `basis`.
     pub(crate) half: [f64; 2],
-    /// Côté des coordonnées inférieures, puis supérieures.
+    /// Côté sous le plan, puis au-delà.
     pub(crate) sides: [Half; 2],
 }
 
@@ -139,9 +167,28 @@ fn half(points: Vec<DVec3>) -> Option<(ConvexHull, Vec<DVec3>)> {
     Some((hull, vertices.into_iter().map(|v| v - shift).collect()))
 }
 
+/// Normales des plans, avec leurs deux directions. Les axes d'abord ; puis,
+/// avec `oblique`, les six diagonales entre deux axes.
+fn directions(oblique: bool) -> Vec<(DVec3, [DVec3; 2])> {
+    let axes = [DVec3::X, DVec3::Y, DVec3::Z];
+    let mut found: Vec<(DVec3, [DVec3; 2])> = (0..3)
+        .map(|k| (axes[k], [axes[(k + 1) % 3], axes[(k + 2) % 3]]))
+        .collect();
+    if oblique {
+        for k in 0..3 {
+            let (first, second) = (axes[(k + 1) % 3], axes[(k + 2) % 3]);
+            for sign in [1.0, -1.0] {
+                let normal = (first + second * sign).normalize();
+                found.push((normal, [axes[k], normal.cross(axes[k])]));
+            }
+        }
+    }
+    found
+}
+
 /// Plans de coupe d'un polyèdre convexe donné par ses sommets, relatifs à son
 /// centre de masse.
-pub(crate) fn cuts(vertices: &[DVec3]) -> Vec<Cut> {
+pub(crate) fn cuts(vertices: &[DVec3], detail: Detail) -> Vec<Cut> {
     if vertices.len() < 4 {
         return Vec::new();
     }
@@ -164,53 +211,62 @@ pub(crate) fn cuts(vertices: &[DVec3]) -> Vec<Cut> {
         }
     }
 
+    // Un plan en biais près d'un coin ne détache qu'un éclat : les morceaux
+    // fins doivent aussi avoir le volume d'un cube de côté `thinnest`.
+    let smallest = if detail == Detail::STANDARD {
+        0.0
+    } else {
+        detail.thinnest.powi(3) / volume
+    };
+    let thinnest = detail.thinnest;
     let mut found = Vec::new();
-    for axis in 0..3 {
-        let low = vertices
-            .iter()
-            .map(|v| v[axis])
-            .fold(f64::INFINITY, f64::min);
-        let high = vertices
-            .iter()
-            .map(|v| v[axis])
-            .fold(f64::NEG_INFINITY, f64::max);
-        for step in 1..PLANES {
-            let at = low + (high - low) * f64::from(step) / f64::from(PLANES);
-            if at - low < THINNEST - 1e-9 || high - at < THINNEST - 1e-9 {
+    for (normal, basis) in directions(detail.oblique) {
+        let heights = vertices.iter().map(|v| v.dot(normal));
+        let low = heights.clone().fold(f64::INFINITY, f64::min);
+        let high = heights.fold(f64::NEG_INFINITY, f64::max);
+        for step in 1..detail.positions {
+            let at = low + (high - low) * f64::from(step) / f64::from(detail.positions);
+            if at - low < thinnest - 1e-9 || high - at < thinnest - 1e-9 {
                 continue;
             }
             let section: Vec<DVec3> = edges
                 .iter()
-                .filter(|(a, b)| (a[axis] - at) * (b[axis] - at) <= 0.0 && a[axis] != b[axis])
-                .map(|&(a, b)| a + (b - a) * ((at - a[axis]) / (b[axis] - a[axis])))
+                .filter_map(|&(a, b)| {
+                    let (from, to) = (a.dot(normal), b.dot(normal));
+                    ((from - at) * (to - at) <= 0.0 && from != to)
+                        .then(|| a + (b - a) * ((at - from) / (to - from)))
+                })
                 .collect();
             if section.len() < 3 {
                 continue;
             }
-            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            let range = |k: usize| {
+            let range = |axis: DVec3| {
                 section
                     .iter()
-                    .map(|p| p[k])
+                    .map(|p| p.dot(axis))
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
                         (a.min(x), b.max(x))
                     })
             };
+            let [u, v] = basis;
             let ((u0, u1), (v0, v1)) = (range(u), range(v));
-            let flat: Vec<DVec2> = section.iter().map(|p| DVec2::new(p[u], p[v])).collect();
+            let flat: Vec<DVec2> = section
+                .iter()
+                .map(|p| DVec2::new(p.dot(u), p.dot(v)))
+                .collect();
             let (width, height) = (u1 - u0, v1 - v0);
             if width <= 0.0 || height <= 0.0 {
                 continue;
             }
             let fill = (area(&flat) / (width * height)).clamp(0.0, 1.0).sqrt();
-            let mut middle = DVec3::ZERO;
-            middle[axis] = at;
-            middle[u] = 0.5 * (u0 + u1);
-            middle[v] = 0.5 * (v0 + v1);
+            let middle = normal * at + u * (0.5 * (u0 + u1)) + v * (0.5 * (v0 + v1));
 
             let side = |keep: &dyn Fn(f64) -> bool| -> Option<Half> {
-                let mut points: Vec<DVec3> =
-                    vertices.iter().copied().filter(|p| keep(p[axis])).collect();
+                let mut points: Vec<DVec3> = vertices
+                    .iter()
+                    .copied()
+                    .filter(|p| keep(p.dot(normal)))
+                    .collect();
                 for &p in &section {
                     if !points.iter().any(|q| q.distance_squared(p) < 1e-18) {
                         points.push(p);
@@ -228,9 +284,13 @@ pub(crate) fn cuts(vertices: &[DVec3]) -> Vec<Cut> {
             let (Some(below), Some(above)) = (side(&|x| x < at), side(&|x| x > at)) else {
                 continue;
             };
+            if below.share < smallest || above.share < smallest {
+                continue;
+            }
             found.push(Cut {
-                axis,
+                normal,
                 at,
+                basis,
                 middle,
                 half: [0.5 * width * fill, 0.5 * height * fill],
                 sides: [below, above],
@@ -240,28 +300,49 @@ pub(crate) fn cuts(vertices: &[DVec3]) -> Vec<Cut> {
     found
 }
 
-/// Efforts dans la section d'une coupe : résultante de ce qui agit du côté des
-/// coordonnées supérieures.
+/// Étendue d'une boîte le long de `normal`.
+fn along(normal: DVec3, low: DVec3, high: DVec3) -> (f64, f64) {
+    let (a, b) = (normal * low, normal * high);
+    (a.min(b).element_sum(), a.max(b).element_sum())
+}
+
+/// `point` ramené à la hauteur `height` le long de `normal`.
+fn raised(point: DVec3, normal: DVec3, height: f64) -> DVec3 {
+    // Le long d'un axe, la coordonnée est posée sans erreur d'arrondi.
+    match (0..3).find(|&k| normal[k] == 1.0) {
+        Some(axis) => {
+            let mut moved = point;
+            moved[axis] = height;
+            moved
+        }
+        None => point + normal * (height - normal.dot(point)),
+    }
+}
+
+/// Efforts dans la section d'une coupe : résultante de ce qui agit au-delà du
+/// plan, dans la base `(normal, basis)`.
 pub(crate) fn section(cut: &Cut, mass: f64, motion: &Motion, actions: &[Spread]) -> Effort {
-    let axis = cut.axis;
+    let normal = cut.normal;
     // Une section posée à plat de part et d'autre sur un sol rigide ne peut ni
     // fléchir ni être cisaillée : le sol réagit là où la charge pousse.
-    let carried = actions
-        .iter()
-        .any(|a| a.foundation && a.low[axis] < cut.at - 1e-3 && a.high[axis] > cut.at + 1e-3);
+    let carried = actions.iter().any(|a| {
+        let (low, high) = along(normal, a.low, a.high);
+        a.foundation && low < cut.at - 1e-3 && high > cut.at + 1e-3
+    });
     let (mut force, mut moment) = (DVec3::ZERO, DVec3::ZERO);
     for action in actions {
-        let (low, high) = (action.low[axis], action.high[axis]);
+        let (low, high) = along(normal, action.low, action.high);
         let (share, point) = if high - low > 1e-6 {
             let share = ((high - cut.at) / (high - low)).clamp(0.0, 1.0);
-            let mut point = action.point;
-            if share < 1.0 {
-                point[axis] = 0.5 * (cut.at.max(low) + high);
-            }
+            let point = if share < 1.0 {
+                raised(action.point, normal, 0.5 * (cut.at.max(low) + high))
+            } else {
+                action.point
+            };
             (share, point)
         } else {
             (
-                f64::from(u8::from(action.point[axis] > cut.at)),
+                f64::from(u8::from(action.point.dot(normal) > cut.at)),
                 action.point,
             )
         };
@@ -283,16 +364,14 @@ pub(crate) fn section(cut: &Cut, mass: f64, motion: &Motion, actions: &[Spread])
     moment += (at - cut.middle).cross(body)
         - (tensor * motion.angular + motion.spin.cross(tensor * motion.spin));
 
-    let mut normal = DVec3::ZERO;
-    normal[axis] = 1.0;
-    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let [u, v] = cut.basis;
     let tension = force.dot(normal);
     let hold = if carried { 0.0 } else { 1.0 };
     Effort {
         normal: tension,
         shear: hold * (force - normal * tension).length(),
-        bending: [hold * moment[u], hold * moment[v]],
-        torsion: hold * moment[axis],
+        bending: [hold * moment.dot(u), hold * moment.dot(v)],
+        torsion: hold * moment.dot(normal),
         force,
         moment,
     }
@@ -348,8 +427,8 @@ mod tests {
     #[test]
     fn cuts_of_a_beam_split_its_volume() {
         // Poutre de 1,6 × 0,2 × 0,1 m.
-        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)));
-        let along: Vec<&Cut> = cuts.iter().filter(|c| c.axis == 0).collect();
+        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), Detail::STANDARD);
+        let along: Vec<&Cut> = cuts.iter().filter(|c| c.normal == DVec3::X).collect();
         assert_eq!(along.len(), 7);
         for cut in along {
             let [below, above] = &cut.sides;
@@ -360,11 +439,18 @@ mod tests {
         // Les morceaux d'un pavé restent des pavés à huit sommets.
         for c in &cuts {
             for s in &c.sides {
-                assert_eq!(s.vertices.len(), 8, "{} {} {:?}", c.axis, c.at, s.vertices);
+                assert_eq!(
+                    s.vertices.len(),
+                    8,
+                    "{} {} {:?}",
+                    c.normal,
+                    c.at,
+                    s.vertices
+                );
             }
         }
         // 10 cm d'épaisseur : une seule coupe laisse au moins 5 cm de chaque côté.
-        assert_eq!(cuts.iter().filter(|c| c.axis == 2).count(), 1);
+        assert_eq!(cuts.iter().filter(|c| c.normal == DVec3::Z).count(), 1);
     }
 
     #[test]
@@ -372,10 +458,13 @@ mod tests {
         // Pavés de section 0,2 × 0,1 m, coupés au milieu de leur longueur ;
         // longueur caractéristique 0,1 m : seuil √(0,6 / L), au moins 1.
         for (length, expected) in [(2.4, 1.0), (0.6, 1.0), (0.3, 2.0_f64.sqrt()), (0.15, 2.0)] {
-            let cuts = cuts(&block(DVec3::new(length / 2.0, 0.1, 0.05)));
+            let cuts = cuts(
+                &block(DVec3::new(length / 2.0, 0.1, 0.05)),
+                Detail::STANDARD,
+            );
             let middle = cuts
                 .iter()
-                .find(|c| c.axis == 0 && c.at.abs() <= 1e-9)
+                .find(|c| c.normal == DVec3::X && c.at.abs() <= 1e-9)
                 .unwrap();
             let found = energy_threshold(middle, length * 0.02, 0.1);
             assert!((found - expected).abs() <= 1e-9, "{length} : {found}");
@@ -386,13 +475,13 @@ mod tests {
     fn a_cantilever_under_its_own_weight_matches_statics() {
         // Encastrée en x = -0,8 : à la section x, M = ρ A g (0,8 - x)² / 2.
         let (mass, length) = (80.0, 1.6);
-        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)));
+        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), Detail::STANDARD);
         let motion = Motion {
             field: DVec3::new(0.0, 0.0, -G),
             angular: DVec3::ZERO,
             spin: DVec3::ZERO,
         };
-        for cut in cuts.iter().filter(|c| c.axis == 0) {
+        for cut in cuts.iter().filter(|c| c.normal == DVec3::X) {
             let effort = section(cut, mass, &motion, &[]);
             let beyond = 0.8 - cut.at;
             let weight = mass * G * beyond / length;
@@ -401,5 +490,56 @@ mod tests {
             assert!((bending - weight * beyond / 2.0).abs() <= 1e-9, "{bending}");
             assert!(effort.normal.abs() <= 1e-9);
         }
+    }
+
+    const FINE: Detail = Detail {
+        positions: 16,
+        thinnest: 0.02,
+        oblique: true,
+    };
+
+    #[test]
+    fn fine_cuts_add_slanted_planes_that_split_the_volume() {
+        // Cube de 20 cm.
+        let found = cuts(&block(DVec3::splat(0.1)), FINE);
+        let slanted: Vec<&Cut> = found
+            .iter()
+            .filter(|c| c.normal.abs().max_element() < 0.9)
+            .collect();
+        assert!(!slanted.is_empty());
+        for cut in &found {
+            let [below, above] = &cut.sides;
+            assert!((below.share + above.share - 1.0).abs() <= 1e-9);
+            // Aucun éclat plus petit qu'un cube de 2 cm.
+            assert!(below.share.min(above.share) >= 0.001 - 1e-12);
+        }
+        // À 45° par le centre : un rectangle de 20 × 20√2 cm.
+        let diagonal = slanted.iter().find(|c| c.at.abs() <= 1e-9).unwrap();
+        let area = 4.0 * diagonal.half[0] * diagonal.half[1];
+        assert!((area - 0.04 * 2.0_f64.sqrt()).abs() <= 1e-9, "{area}");
+        assert!(cuts(&block(DVec3::splat(0.1)), Detail::STANDARD).len() < found.len());
+    }
+
+    #[test]
+    fn a_slanted_section_carries_the_weight_beyond_it() {
+        // Poutre en porte-à-faux : sur un plan en biais, l'effort dans la
+        // section est le poids du morceau au-delà, réparti entre traction et
+        // cisaillement.
+        let mass = 80.0;
+        let found = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), FINE);
+        let motion = Motion {
+            field: DVec3::new(0.0, 0.0, -G),
+            angular: DVec3::ZERO,
+            spin: DVec3::ZERO,
+        };
+        let mut checked = 0;
+        for cut in found.iter().filter(|c| c.normal.abs().max_element() < 0.9) {
+            let effort = section(cut, mass, &motion, &[]);
+            let weight = mass * G * cut.sides[1].share;
+            assert!((effort.force.length() - weight).abs() <= 1e-9);
+            assert!((effort.normal.hypot(effort.shear) - weight).abs() <= 1e-9);
+            checked += 1;
+        }
+        assert!(checked > 10, "{checked}");
     }
 }

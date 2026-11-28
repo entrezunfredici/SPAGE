@@ -1,4 +1,4 @@
-//! Menus d'accueil et des paramètres : leur contenu et ce que font les choix.
+//! Menus d'accueil, des paramètres et des sauvegardes : leur contenu et ce que font les choix.
 //! Aucun code de fenêtre, pour se tester seul. Un nouveau paramètre est une
 //! entrée de plus dans [`Choice`].
 
@@ -8,6 +8,8 @@ use crate::settings::{Play, Precision, Settings};
 pub enum Page {
     Home,
     Settings,
+    /// Liste des sauvegardes à ouvrir.
+    Files,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,13 +18,20 @@ pub enum Choice {
     Precision,
     Help,
     Stress,
+    SaveScenario,
+    SaveReplay,
+    /// Voir les sauvegardes.
+    Browse,
+    /// La sauvegarde de ce rang.
+    File(usize),
+    Back,
     Resume,
     Home,
     Quit,
 }
 
 /// Ce que l'application doit faire après un choix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Rester dans le menu.
     Stay,
@@ -30,6 +39,12 @@ pub enum Outcome {
     Start(Play),
     /// La précision a changé : l'appliquer à la scène.
     Precision,
+    SaveScenario,
+    SaveReplay,
+    Browse,
+    /// Ouvrir cette sauvegarde.
+    Open(String),
+    Back,
     Resume,
     Home,
     Quit,
@@ -37,33 +52,60 @@ pub enum Outcome {
 
 /// Lignes du titre, avant la première entrée.
 const HEADER: usize = 2;
+/// Sauvegardes proposées au plus : les plus récentes.
+const SHOWN: usize = 12;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Menu {
     pub page: Page,
     selected: usize,
+    files: Vec<String>,
+    /// Réponse à la dernière demande, affichée sous la liste.
+    pub note: String,
 }
 
 impl Menu {
     pub fn new(page: Page) -> Self {
-        Self { page, selected: 0 }
+        Self {
+            page,
+            selected: 0,
+            files: Vec::new(),
+            note: String::new(),
+        }
     }
 
-    fn choices(self) -> &'static [Choice] {
+    /// La liste des sauvegardes, la plus récente d'abord.
+    pub fn files(mut files: Vec<String>) -> Self {
+        files.truncate(SHOWN);
+        Self {
+            files,
+            ..Self::new(Page::Files)
+        }
+    }
+
+    fn choices(&self) -> Vec<Choice> {
         match self.page {
-            Page::Home => &[
+            Page::Home => vec![
                 Choice::Start(Play::Game),
                 Choice::Start(Play::Lab),
+                Choice::Browse,
                 Choice::Quit,
             ],
-            Page::Settings => &[
+            Page::Settings => vec![
                 Choice::Precision,
                 Choice::Help,
                 Choice::Stress,
+                Choice::SaveScenario,
+                Choice::SaveReplay,
+                Choice::Browse,
                 Choice::Resume,
                 Choice::Home,
                 Choice::Quit,
             ],
+            Page::Files => (0..self.files.len())
+                .map(Choice::File)
+                .chain([Choice::Back])
+                .collect(),
         }
     }
 
@@ -111,6 +153,11 @@ impl Menu {
     pub fn activate(&self, settings: &mut Settings) -> Outcome {
         match self.choices()[self.selected] {
             Choice::Start(play) => Outcome::Start(play),
+            Choice::SaveScenario => Outcome::SaveScenario,
+            Choice::SaveReplay => Outcome::SaveReplay,
+            Choice::Browse => Outcome::Browse,
+            Choice::File(rank) => Outcome::Open(self.files[rank].clone()),
+            Choice::Back => Outcome::Back,
             // Au bout du curseur, on repart du début.
             Choice::Precision if settings.precision.level() == Precision::LEVELS => {
                 settings.precision = Precision::new(1);
@@ -128,10 +175,12 @@ impl Menu {
         let title = match self.page {
             Page::Home => "SPAGE : CHOISIR UN MODE".to_string(),
             Page::Settings => format!("PARAMETRES - {}", settings.play.name()),
+            Page::Files if self.files.is_empty() => "AUCUNE SAUVEGARDE".to_string(),
+            Page::Files => "OUVRIR UNE SAUVEGARDE".to_string(),
         };
         let yes = |value: bool| if value { "OUI" } else { "NON" };
         let mut lines = vec![title, String::new()];
-        for (index, &choice) in self.choices().iter().enumerate() {
+        for (index, choice) in self.choices().into_iter().enumerate() {
             let text = match choice {
                 Choice::Start(play) => play.name().to_string(),
                 Choice::Precision => {
@@ -147,6 +196,11 @@ impl Menu {
                 }
                 Choice::Help => format!("AIDE AFFICHEE: {}", yes(settings.help)),
                 Choice::Stress => format!("EFFORTS EN COULEUR: {}", yes(settings.stress)),
+                Choice::SaveScenario => "SAUVEGARDER LE SCENARIO DE DEPART".to_string(),
+                Choice::SaveReplay => "SAUVEGARDER LE REPLAY".to_string(),
+                Choice::Browse => "OUVRIR UNE SAUVEGARDE".to_string(),
+                Choice::File(rank) => self.files[rank].to_uppercase(),
+                Choice::Back => "RETOUR".to_string(),
                 Choice::Resume => "REPRENDRE".to_string(),
                 Choice::Home => "MENU PRINCIPAL".to_string(),
                 Choice::Quit => "QUITTER".to_string(),
@@ -168,6 +222,9 @@ impl Menu {
                 lines.push("HAUTE: PLUS FIDELE, PLUS LENT".into());
             }
             _ => {}
+        }
+        if !self.note.is_empty() {
+            lines.push(self.note.clone());
         }
         lines.push(String::new());
         lines.push("FLECHES: CHOISIR ET REGLER   ENTREE OU CLIC: VALIDER".into());
@@ -196,6 +253,28 @@ mod tests {
         assert!(!menu.point(0) && !menu.point(99));
         menu.move_by(-1);
         assert_eq!(menu.activate(&mut settings), Outcome::Quit);
+    }
+
+    #[test]
+    fn the_file_page_opens_the_chosen_save() {
+        let mut settings = Settings::default();
+        let mut menu = Menu::files(vec!["replay-01.spr".into(), "scenario-02.spg".into()]);
+        menu.move_by(1);
+        assert_eq!(
+            menu.activate(&mut settings),
+            Outcome::Open("scenario-02.spg".into())
+        );
+        menu.move_by(1);
+        assert_eq!(menu.activate(&mut settings), Outcome::Back);
+        assert_eq!(
+            Menu::files(Vec::new()).activate(&mut settings),
+            Outcome::Back
+        );
+        let many = (0..40).map(|i| format!("replay-{i}.spr")).collect();
+        assert_eq!(
+            Menu::files(many).lines(&settings).len(),
+            HEADER + (SHOWN + 1) + 3
+        );
     }
 
     #[test]

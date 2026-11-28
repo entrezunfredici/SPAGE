@@ -14,6 +14,7 @@ mod replay;
 mod scene;
 mod screenshot;
 mod settings;
+mod storage;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

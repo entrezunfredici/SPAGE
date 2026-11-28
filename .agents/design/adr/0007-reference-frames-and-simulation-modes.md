@@ -60,8 +60,8 @@ Décisions de l'auteur :
 2. La **précision** se règle (curseur à cinq crans) et sera à terme **adaptative** : fine seulement là où ça casse ou se déforme.
 3. Le laboratoire ne vise pas le temps réel : on construit un scénario, on lance le calcul, puis on le **revoit**, y compris pendant qu'il continue.
 
-**Implémenté.** Les crans règlent l'effort des contacts (itérations, tours de correction des recouvrements, recouvrement toléré) et le sommeil ; le cran 5 reprend les valeurs par défaut du moteur, sans sommeil. Le pas de temps, la finesse de la casse et les modèles physiques sont les mêmes dans les deux modes : le laboratoire réduit des erreurs numériques, il n'ajoute pas de physique. Le critère d'influence et les niveaux de détail décrits plus haut ne sont pas faits.
+**Implémenté.** Les crans règlent l'effort des contacts (itérations, tours de correction des recouvrements, recouvrement toléré) et le sommeil ; le cran 5 reprend les valeurs par défaut du moteur, sans sommeil. Les crans 4 et 5 cassent plus finement, de façon **adaptative** : plans supplémentaires pour les seules pièces sollicitées ([fiche](../../knowledge/physics/mechanics/structures.md)). Scénarios de départ et relectures se sauvegardent dans `sauvegardes/`. Le pas de temps et les modèles physiques sont les mêmes dans les deux modes : le laboratoire réduit des erreurs numériques et casse plus finement, il n'ajoute pas de phénomène. Le critère d'influence et les niveaux de détail décrits plus haut ne sont pas faits.
 
-**À faire.** Précision adaptative, pas de temps réglable, scénarios et enregistrements sauvegardés sur disque, modèles plus fins (déformation, fissures). Le niveau moléculaire n'est pas envisageable à l'échelle d'une construction (de l'ordre de 10²⁸ molécules par mètre cube de béton).
+**À faire.** La **déformation**, prochain chantier, pour les deux modes (décision de l'auteur). Puis pas de temps réglable, précision qui s'adapte au retard de calcul, fissures plus fidèles. Le niveau moléculaire n'est pas envisageable à l'échelle d'une construction (de l'ordre de 10²⁸ molécules par mètre cube de béton).
 
 **Écart admis** entre les deux modes : toujours à fixer.

@@ -17,7 +17,7 @@ Avant la V0.3, la représentation des corps doit tenir compte des référentiels
 
 ## Modes du bac à sable
 
-Menu d'accueil jeu ou laboratoire, précision réglable et relecture en mémoire : faits ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). Ensuite : scénarios et enregistrements sauvegardés, précision adaptative, physique plus fine au laboratoire.
+Menu d'accueil jeu ou laboratoire, précision réglable, casse précise et adaptative, relecture, sauvegarde des scénarios et des relectures : faits ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). **Prochain chantier : la déformation**, pour les deux modes (décision de l'auteur) ; modèle et critères de sortie à définir avec des sources.
 
 ## Grandes scènes et mode Optimix
 

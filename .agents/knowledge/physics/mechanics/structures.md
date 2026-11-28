@@ -21,6 +21,18 @@ Le taux de travail est celui des formules ci-dessous, avec la **résistance du m
 
 **Confirmation sur le pas courant.** Les appuis sont lissés pour ne pas casser sur un tremblement du solveur, mais ce lissage retient quelques pas des forces disparues, et les replace là où la face touche maintenant : un gravat qui n'était plus pincé se fendait sous son propre poids. Une coupe n'est donc dépassée que si les appuis lissés **et** les contacts du seul pas courant la dépassent (le plus faible des deux taux, coupe par coupe ; les chocs comptent dans les deux). Choix propre au projet. Les liaisons n'ont pas cette confirmation.
 
+### Casse précise et adaptative
+
+Aux crans 4 et 5 de précision, des plans **fins** s'ajoutent aux plans ordinaires :
+
+| Cran | Positions par direction | Plus mince morceau | Directions |
+| --- | --- | --- | --- |
+| 1 à 3 | 8 | 5 cm | les 3 axes de la pièce |
+| 4 | 16 | 3 cm | les 3 axes |
+| 5 | 16 | 2 cm | les 3 axes et 6 plans à 45° entre deux axes |
+
+Un plan fin n'est gardé que si chacun des deux morceaux a au moins le volume d'un cube du plus mince autorisé, pour ne pas détacher des éclats d'un coin. Les plans fins ne sont préparés que pour une pièce **sollicitée** (un plan ordinaire au-delà de la moitié de son seuil) ou trop petite pour en avoir d'ordinaires, puis conservés. C'est une heuristique : un plan en biais pourrait dépasser son seuil alors que tous les plans ordinaires restent sous la moitié du leur. Le calcul des efforts, le seuil d'énergie et la section rectangulaire équivalente sont ceux des plans ordinaires. Valeurs et seuils propres au projet.
+
 ## Énergie d'une fissure
 
 Dépasser la résistance ne suffit pas : il faut aussi de quoi créer la nouvelle surface (critère de Griffith). Sans cela, les morceaux se refendaient à toutes les tailles.
@@ -97,7 +109,7 @@ Chaque liaison est limitée par le plus faible des matériaux joints.
 ## Hypothèses et limites
 
 - **Pas une règle de construction réelle** : valeurs indicatives, sans coefficient de sécurité, fatigue, concentration de contraintes ni flambement.
-- Cassures **planes**, perpendiculaires aux axes de la pièce, une par pas et par pièce : pas de fissures obliques, d'éclats ni de plasticité (un métal ductile casse comme une pierre, au lieu de plier).
+- Cassures **planes**, perpendiculaires aux axes de la pièce (ou à 45° au cran 5), une par pas et par pièce : pas d'autres obliques, de fissures courbes, d'éclats ni de plasticité (un métal ductile casse comme une pierre, au lieu de plier).
 - Les sphères ne se fendent pas. L'écrasement local sous un contact n'est pas calculé.
 - **Aucune déformation** : ni élastique, ni permanente. Pas de propagation d'onde de choc, de vitesse de déformation ni de défauts aléatoires.
 - Une section non rectangulaire (cylindre, prisme) est approchée.

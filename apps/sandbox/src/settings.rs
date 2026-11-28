@@ -1,5 +1,7 @@
 //! Réglages choisis par le joueur : mode, précision et affichage.
 
+use physics_structures::Detail;
+
 /// Comment on se sert de la simulation
 /// ([ADR 0007](../../../.agents/design/adr/0007-reference-frames-and-simulation-modes.md)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub struct Effort {
     pub slop: f64,
     /// Les groupes immobiles cessent d'être calculés.
     pub sleeping: bool,
+    /// Finesse de la casse des pièces sollicitées.
+    pub detail: Detail,
 }
 
 /// Curseur entre rapidité (1) et précision (5).
@@ -85,6 +89,19 @@ impl Precision {
             separations,
             slop,
             sleeping: self.0 < Self::LEVELS,
+            detail: match self.0 {
+                1..=3 => Detail::STANDARD,
+                4 => Detail {
+                    positions: 16,
+                    thinnest: 0.03,
+                    oblique: false,
+                },
+                _ => Detail {
+                    positions: 16,
+                    thinnest: 0.02,
+                    oblique: true,
+                },
+            },
         }
     }
 }

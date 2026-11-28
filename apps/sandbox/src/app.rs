@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -28,6 +29,7 @@ use crate::render::{Frame, Renderer};
 use crate::replay::{Playback, Recording};
 use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View};
 use crate::settings::{Play, Precision, Settings};
+use crate::storage::{self, Saved, Scenario};
 
 /// Au-delà, la simulation ralentit au lieu de bloquer l'affichage.
 const MAX_STEPS_PER_FRAME: u32 = 3;
@@ -65,6 +67,8 @@ enum Action {
     Precision(Precision),
     /// Commencer à enregistrer, s'il n'y a pas déjà un enregistrement.
     Record,
+    SaveScenario,
+    OpenScenario(Scenario),
 }
 
 struct Graphics {
@@ -184,10 +188,14 @@ struct App {
     menu: Option<Menu>,
     /// Position de la souris, en pixels de la fenêtre.
     cursor: f64,
+    /// Un mode a été choisi depuis le dernier passage à l'accueil.
+    entered: bool,
     /// Images calculées au laboratoire depuis le chargement de la scène.
     recording: Recording,
     /// Relecture en cours.
     playback: Option<Playback>,
+    /// Relecture ouverte d'un fichier ; sinon on relit le calcul en cours.
+    opened: Option<Recording>,
     /// Le joueur a un corps qui pousse ; sinon la caméra traverse tout.
     solid: bool,
     keys: HashSet<KeyCode>,
@@ -229,7 +237,11 @@ impl App {
                     self.message.clear();
                     self.kind = kind;
                     self.recording = Recording::default();
-                    self.playback = None;
+                    // Un replay ouvert d'un fichier, demandé en même temps que
+                    // la scène, reste à l'écran.
+                    if self.opened.is_none() {
+                        self.playback = None;
+                    }
                     // Au laboratoire, une scène neuve attend d'être lancée.
                     self.paused = self.settings.play == Play::Lab;
                 }
@@ -289,6 +301,67 @@ impl App {
             }
             Action::Precision(precision) => scene.set_precision(precision),
             Action::Record => scene.record(),
+            Action::SaveScenario => {
+                let scenario = scene.scenario(self.settings.precision);
+                let note = match storage::save_scenario(Path::new(storage::FOLDER), &scenario) {
+                    Ok(file) => format!("ENREGISTRE: {}", file.to_uppercase()),
+                    Err(error) => {
+                        eprintln!("scénario non enregistré : {error}");
+                        "ECHEC DE L ENREGISTREMENT".into()
+                    }
+                };
+                self.say(note);
+            }
+            Action::OpenScenario(scenario) => match Scene::from_scenario(&scenario) {
+                Ok(new) => {
+                    *scene = new;
+                    self.camera = Camera::new();
+                    self.kind = scenario.kind;
+                    self.placing = None;
+                    self.recording = Recording::default();
+                    self.playback = None;
+                    self.opened = None;
+                    self.message = "SCENARIO OUVERT : P POUR LANCER".into();
+                }
+                Err(error) => eprintln!("scénario impossible : {error}"),
+            },
+        }
+    }
+
+    /// Réponse à une demande : dans le menu s'il est ouvert.
+    fn say(&mut self, note: String) {
+        match &mut self.menu {
+            Some(menu) => menu.note = note,
+            None => self.message = note,
+        }
+    }
+
+    /// Ouvre un fichier de sauvegarde, au laboratoire.
+    fn open_file(&mut self, file: &str) {
+        let folder = Path::new(storage::FOLDER);
+        let result = match Saved::of(file) {
+            Some(Saved::Scenario) => storage::load_scenario(folder, file).map(|scenario| {
+                self.enter(Play::Lab);
+                self.settings.precision = scenario.precision;
+                self.actions.push(Action::OpenScenario(scenario));
+            }),
+            Some(Saved::Replay) => storage::load_replay(folder, file)
+                .map(|recording| {
+                    if self.settings.play != Play::Lab {
+                        self.start(Play::Lab);
+                    }
+                    self.entered = true;
+                    self.menu = None;
+                    self.paused = true;
+                    self.opened = Some(recording);
+                    self.playback = Some(Playback::default());
+                })
+                .map_err(|error| error.to_string()),
+            None => Err("genre de fichier inconnu".into()),
+        };
+        if let Err(error) = result {
+            eprintln!("{file} : {error}");
+            self.say("FICHIER ILLISIBLE".into());
         }
     }
 
@@ -318,17 +391,25 @@ impl App {
     /// Entre dans un mode avec une scène neuve. Le laboratoire démarre en
     /// pause, caméra libre, pour construire avant de lancer le calcul.
     fn start(&mut self, play: Play) {
+        self.enter(play);
+        self.actions.push(Action::Load(self.kind));
+        if play == Play::Lab {
+            self.message = "EN PAUSE : CONSTRUIRE PUIS P POUR LANCER".into();
+        }
+    }
+
+    /// Passe dans ce mode, sans choisir la scène.
+    fn enter(&mut self, play: Play) {
+        self.entered = true;
         self.menu = None;
+        self.playback = None;
+        self.opened = None;
         self.settings.play = play;
         self.settings.precision = play.precision();
         self.paused = play == Play::Lab;
         self.solid = play == Play::Game;
         self.pending = 0.0;
         self.actions.clear();
-        self.actions.push(Action::Load(self.kind));
-        if play == Play::Lab {
-            self.message = "EN PAUSE : CONSTRUIRE PUIS P POUR LANCER".into();
-        }
     }
 
     fn obey(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
@@ -340,12 +421,50 @@ impl App {
                     .push(Action::Precision(self.settings.precision));
             }
             Outcome::Resume => self.menu = None,
-            Outcome::Home => self.open(Page::Home),
+            Outcome::SaveScenario if self.settings.play == Play::Lab => {
+                self.actions.push(Action::SaveScenario);
+            }
+            Outcome::SaveScenario => self.say("AU LABORATOIRE SEULEMENT".into()),
+            Outcome::SaveReplay if self.recording.is_empty() => {
+                self.say("AUCUN CALCUL A SAUVEGARDER".into());
+            }
+            Outcome::SaveReplay => {
+                let folder = Path::new(storage::FOLDER);
+                let note = match storage::save_replay(folder, &self.recording) {
+                    Ok(file) => format!("ENREGISTRE: {}", file.to_uppercase()),
+                    Err(error) => {
+                        eprintln!("replay non enregistré : {error}");
+                        "ECHEC DE L ENREGISTREMENT".into()
+                    }
+                };
+                self.say(note);
+            }
+            Outcome::Browse => {
+                let files = storage::list(Path::new(storage::FOLDER));
+                self.menu = Some(Menu::files(files));
+            }
+            // Revenir à la page d'où l'on vient : sans scène lancée, l'accueil.
+            Outcome::Back => {
+                let page = if self.entered {
+                    Page::Settings
+                } else {
+                    Page::Home
+                };
+                self.menu = Some(Menu::new(page));
+            }
+            Outcome::Open(file) => self.open_file(&file),
+            Outcome::Home => {
+                self.entered = false;
+                self.open(Page::Home);
+            }
             Outcome::Quit => event_loop.exit(),
         }
     }
 
-    fn menu_key(&mut self, event_loop: &ActiveEventLoop, mut menu: Menu, key: KeyCode) {
+    fn menu_key(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
+        let Some(mut menu) = self.menu.take() else {
+            return;
+        };
         let outcome = match key {
             KeyCode::ArrowUp => {
                 menu.move_by(-1);
@@ -359,6 +478,7 @@ impl App {
             KeyCode::ArrowRight => menu.adjust(1, &mut self.settings),
             KeyCode::Enter | KeyCode::NumpadEnter => menu.activate(&mut self.settings),
             KeyCode::Escape | KeyCode::KeyO if menu.page == Page::Settings => Outcome::Resume,
+            KeyCode::Escape if menu.page == Page::Files => Outcome::Back,
             KeyCode::Escape => Outcome::Quit,
             _ => Outcome::Stay,
         };
@@ -460,10 +580,11 @@ impl App {
             (self.pressed(KeyCode::KeyD) - self.pressed(KeyCode::KeyA)) * speed,
             (self.pressed(KeyCode::Space) - self.pressed(KeyCode::ShiftLeft)) * speed,
         );
+        let length = self.shown().seconds();
         if let Some(playback) = &mut self.playback {
             let scrub = f64::from(u8::from(self.keys.contains(&KeyCode::ArrowRight)))
                 - f64::from(u8::from(self.keys.contains(&KeyCode::ArrowLeft)));
-            playback.advance(elapsed, scrub, self.recording.seconds());
+            playback.advance(elapsed, scrub, length);
         }
         if self.solid && self.playback.is_none() {
             if let Some((body, touching)) = self.view.player() {
@@ -510,8 +631,8 @@ impl App {
     }
 
     fn key(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
-        if let Some(menu) = self.menu {
-            self.menu_key(event_loop, menu, key);
+        if self.menu.is_some() {
+            self.menu_key(event_loop, key);
             return;
         }
         if self.playback.is_some() {
@@ -524,6 +645,7 @@ impl App {
             KeyCode::Escape | KeyCode::KeyO => self.open(Page::Settings),
             KeyCode::KeyP => self.pause_or_run(),
             KeyCode::KeyR if self.settings.play == Play::Lab => {
+                self.opened = None;
                 if self.recording.is_empty() {
                     self.message = "RIEN A REVOIR : P LANCE LE CALCUL".into();
                 } else {
@@ -575,17 +697,28 @@ impl App {
         }
     }
 
+    /// La relecture affichée.
+    fn shown(&self) -> &Recording {
+        self.opened.as_ref().unwrap_or(&self.recording)
+    }
+
     fn replay_key(&mut self, key: KeyCode) {
         if key == KeyCode::KeyC {
-            self.pause_or_run();
+            // Un replay ouvert n'a pas de calcul à poursuivre.
+            if self.opened.is_none() {
+                self.pause_or_run();
+            }
             return;
         }
-        let length = self.recording.seconds();
+        let length = self.shown().seconds();
         let Some(playback) = &mut self.playback else {
             return;
         };
         match key {
-            KeyCode::KeyR | KeyCode::Escape => self.playback = None,
+            KeyCode::KeyR | KeyCode::Escape => {
+                self.playback = None;
+                self.opened = None;
+            }
             KeyCode::KeyP => {
                 // Au bout, relire depuis le début.
                 if !playback.playing && playback.time >= length {
@@ -606,9 +739,8 @@ impl App {
 
     /// Molette : choisit la fixation, le mode (Tab maintenu) ou le réglage.
     fn wheel(&mut self, notches: i32) {
-        if let Some(mut menu) = self.menu {
+        if let Some(menu) = &mut self.menu {
             menu.move_by(-notches);
-            self.menu = Some(menu);
         } else if let Some(playback) = &mut self.playback {
             playback.faster(notches);
         } else if let Some(pending) = &mut self.placing {
@@ -622,9 +754,8 @@ impl App {
     }
 
     fn click(&mut self, event_loop: &ActiveEventLoop, button: MouseButton) {
-        if let Some(mut menu) = self.menu {
+        if let Some(menu) = &mut self.menu {
             if menu.point(hud::line_at(self.cursor as f32)) {
-                self.menu = Some(menu);
                 let outcome = match button {
                     MouseButton::Left => menu.activate(&mut self.settings),
                     MouseButton::Right => menu.adjust(-1, &mut self.settings),
@@ -756,13 +887,14 @@ impl ApplicationHandler for App {
                     help: self.settings.help,
                     stress: self.settings.stress,
                 };
+                let recording = self.opened.as_ref().unwrap_or(&self.recording);
                 let lines = match (&self.menu, &self.playback) {
                     (Some(menu), _) => menu.lines(&self.settings),
-                    (None, Some(playback)) => playback.lines(&self.recording, !self.paused),
+                    (None, Some(playback)) => playback.lines(recording, !self.paused),
                     (None, None) => hud::lines(&self.view, &status),
                 };
                 let (bodies, fragments) = match &self.playback {
-                    Some(playback) => (self.recording.at(playback.time), self.recording.meshes()),
+                    Some(playback) => (recording.at(playback.time), recording.meshes()),
                     None => (
                         self.view.drawn(self.settings.stress).collect(),
                         self.view.fragments(),
@@ -815,6 +947,8 @@ pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
         cursor: 0.0,
         recording: Recording::default(),
         playback: None,
+        opened: None,
+        entered: false,
         solid: true,
         keys: HashSet::new(),
         captured: false,

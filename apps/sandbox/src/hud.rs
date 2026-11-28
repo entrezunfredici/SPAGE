@@ -269,13 +269,13 @@ mod tests {
     #[test]
     fn every_character_of_the_menus_has_a_glyph() {
         let mut settings = Settings::default();
-        for page in [Page::Home, Page::Settings] {
-            let mut menu = Menu::new(page);
+        let files = Menu::files(vec!["scenario-01.spg".into(), "replay-09.spr".into()]);
+        for mut menu in [Menu::new(Page::Home), Menu::new(Page::Settings), files] {
             for level in 1..=Precision::LEVELS {
                 settings.precision = Precision::new(level);
                 for play in [Play::Game, Play::Lab] {
                     settings.play = play;
-                    for _ in 0..6 {
+                    for _ in 0..10 {
                         menu.move_by(1);
                         for line in menu.lines(&settings) {
                             for c in line.chars() {

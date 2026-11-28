@@ -2,7 +2,7 @@
 //! se séparent à la rupture.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use engine_core::quantities::{Mass, Position, Velocity};
 use engine_core::{
@@ -10,12 +10,24 @@ use engine_core::{
     Simulation, SimulationError, shape_gap,
 };
 
-use crate::fracture::{Cut, Motion, Spread, cuts, ratios};
+use crate::fracture::{Cut, Detail, Motion, STRESSED, Spread, cuts, ratios};
 use crate::{Effort, Fixing, Link, Load, Material, solve, utilization};
 
 /// Identifiant d'une pièce, jamais réutilisé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartId(u64);
+
+impl PartId {
+    /// Numéro de la pièce, pour l'écrire dans un fichier.
+    pub fn index(self) -> u64 {
+        self.0
+    }
+
+    /// La pièce de ce numéro, relu d'un fichier.
+    pub fn from_index(index: u64) -> Self {
+        Self(index)
+    }
+}
 
 /// Ce sur quoi une pièce peut s'appuyer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,12 +189,26 @@ struct Piece {
     current: BTreeMap<Face, Patch>,
     /// Chocs du dernier pas, par face.
     impacts: BTreeMap<Face, Patch>,
+    /// Plans ordinaires, préparés à la création.
     cuts: Vec<Cut>,
+    /// Plans fins, préparés la première fois que la pièce est sollicitée.
+    fine: OnceLock<Vec<Cut>>,
+    /// Sommets relatifs au centre, d'où viennent les plans.
+    vertices: Vec<DVec3>,
     /// Taux de travail de la section la plus sollicitée, et sa coupe.
     section: Option<(usize, f64)>,
 }
 
 impl Piece {
+    /// Plan de ce rang : les ordinaires, puis les fins.
+    fn cut(&self, rank: usize) -> Option<&Cut> {
+        self.cuts.get(rank).or_else(|| {
+            self.fine
+                .get()
+                .and_then(|fine| fine.get(rank - self.cuts.len()))
+        })
+    }
+
     /// Contacts appliqués à la pièce : les appuis lissés ou ceux du dernier pas
     /// (`now`), et les chocs.
     fn patches(&self, now: bool) -> impl Iterator<Item = &Patch> {
@@ -239,6 +265,7 @@ pub struct Structures {
     gravity: DVec3,
     restitution: f64,
     friction: f64,
+    detail: Detail,
 }
 
 /// Distance sous laquelle deux surfaces sont en contact à la pose, en m.
@@ -298,7 +325,30 @@ impl Structures {
             gravity,
             restitution,
             friction,
+            detail: Detail::STANDARD,
         }
+    }
+
+    /// Règle la finesse de la casse, aussi en cours de simulation. Les pièces
+    /// gardent leurs plans ordinaires ; une finesse plus grande en ajoute à
+    /// celles qui sont sollicitées.
+    pub fn set_detail(&mut self, detail: Detail) {
+        if detail == self.detail {
+            return;
+        }
+        self.detail = detail;
+        for piece in self.pieces.values_mut() {
+            piece.fine = OnceLock::new();
+            piece.section = None;
+        }
+    }
+
+    /// Nombre de pièces qui ont reçu des plans fins.
+    pub fn refined(&self) -> usize {
+        self.pieces
+            .values()
+            .filter(|piece| piece.fine.get().is_some())
+            .count()
     }
 
     fn state(&self, simulation: &Simulation, id: PartId) -> Option<State> {
@@ -586,7 +636,9 @@ impl Structures {
                 resting: BTreeMap::new(),
                 current: BTreeMap::new(),
                 impacts: BTreeMap::new(),
-                cuts: cuts(&placed.vertices),
+                cuts: cuts(&placed.vertices, Detail::STANDARD),
+                fine: OnceLock::new(),
+                vertices: placed.vertices,
                 section: None,
             },
         );
@@ -812,7 +864,9 @@ impl Structures {
         let (Some(state), Some(piece)) = (states.remove(&id), self.pieces.remove(&id)) else {
             return Ok(None);
         };
-        let cut = &piece.cuts[cut];
+        let Some(cut) = piece.cut(cut) else {
+            return Ok(None);
+        };
         let ids = [PartId(self.next), PartId(self.next + 1)];
         self.next += 2;
         let mut fragments = Vec::new();
@@ -845,7 +899,9 @@ impl Structures {
                     resting: BTreeMap::new(),
                     current: BTreeMap::new(),
                     impacts: BTreeMap::new(),
-                    cuts: cuts(&side.vertices),
+                    cuts: cuts(&side.vertices, Detail::STANDARD),
+                    fine: OnceLock::new(),
+                    vertices: side.vertices.clone(),
                     section: None,
                 },
             );
@@ -853,7 +909,7 @@ impl Structures {
 
         for joint in &mut self.joints {
             if joint.part == id {
-                let index = usize::from(joint.center[cut.axis] > cut.at);
+                let index = usize::from(joint.center.dot(cut.normal) > cut.at);
                 joint.part = ids[index];
                 joint.center -= cut.sides[index].center;
             } else if joint.support == Support::Part(id) {
@@ -863,7 +919,7 @@ impl Structures {
                 };
                 let world = other.position + other.orientation * joint.center;
                 let local = state.orientation.inverse() * (world - state.position);
-                joint.support = Support::Part(ids[usize::from(local[cut.axis] > cut.at)]);
+                joint.support = Support::Part(ids[usize::from(local.dot(cut.normal) > cut.at)]);
             }
         }
         let [Some(first), Some(second)] = [0, 1].map(|i| fragments.get(i).cloned()) else {
@@ -1003,7 +1059,9 @@ impl Structures {
             // contacts du pas la dépassent aussi.
             let mut confirmation: Option<Analysis> = None;
             for (index, &id) in assembly.parts.iter().enumerate() {
-                if self.pieces[&id].cuts.is_empty() {
+                let piece = &self.pieces[&id];
+                let fine = self.detail != Detail::STANDARD;
+                if piece.cuts.is_empty() && !fine {
                     continue;
                 }
                 let mut values = self.cut_ratios(assembly, &states, &analysis, index, false);
@@ -1167,17 +1225,30 @@ impl Structures {
             angular: back * angular,
             spin: back * spin,
         };
-        ratios(
-            &piece.cuts,
-            piece.mass,
-            &local,
-            &actions,
-            &piece.material.strength,
-            (
-                piece.mass / piece.material.density,
-                piece.material.characteristic_length(),
-            ),
-        )
+        let of = |cuts: &[Cut]| {
+            ratios(
+                cuts,
+                piece.mass,
+                &local,
+                &actions,
+                &piece.material.strength,
+                (
+                    piece.mass / piece.material.density,
+                    piece.material.characteristic_length(),
+                ),
+            )
+        };
+        let mut values = of(&piece.cuts);
+        // Une pièce trop petite pour les plans ordinaires reçoit les fins
+        // d'office ; les autres quand elles sont sollicitées.
+        let stressed = piece.cuts.is_empty() || values.iter().any(|&value| value > STRESSED);
+        if self.detail != Detail::STANDARD && (stressed || piece.fine.get().is_some()) {
+            let fine = piece
+                .fine
+                .get_or_init(|| cuts(&piece.vertices, self.detail));
+            values.extend(of(fine));
+        }
+        values
     }
 
     /// Corps libre : retire à chaque pièce sa masse fois son accélération, celle

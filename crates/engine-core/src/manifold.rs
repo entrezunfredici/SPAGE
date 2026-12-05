@@ -132,6 +132,66 @@ fn face_normal(face: &[DVec3], towards: DVec3) -> DVec3 {
     }
 }
 
+/// Ramène les points d'une face contre une face à quatre au plus, sans
+/// doublons.
+///
+/// Le découpage de deux contours presque confondus (écart de l'ordre de `1e-10`
+/// entre les arêtes) ajoute des points parasites : sommets en double, points au
+/// milieu d'une arête. Leur nombre changeait d'un pas à l'autre, et le démarrage
+/// à chaud d'un appui, qui associe chaque point à celui du pas précédent, partait
+/// de valeurs fausses. On garde le point le plus enfoncé, le plus éloigné de lui,
+/// puis le plus éloigné de leur droite de chaque côté (aire maximale).
+fn reduce(mut points: Vec<ContactPoint>, normal: DVec3) -> Vec<ContactPoint> {
+    let diameter = points
+        .iter()
+        .flat_map(|p| {
+            points
+                .iter()
+                .map(move |q| (p.position - q.position).length())
+        })
+        .fold(0.0, f64::max);
+    let mut merged: Vec<ContactPoint> = Vec::with_capacity(points.len());
+    for point in points.drain(..) {
+        match merged
+            .iter_mut()
+            .find(|kept| (kept.position - point.position).length() <= 1e-3 * diameter)
+        {
+            Some(kept) if point.gap < kept.gap => *kept = point,
+            Some(_) => {}
+            None => merged.push(point),
+        }
+    }
+    if merged.len() <= 4 {
+        return merged;
+    }
+
+    let deepest = (0..merged.len())
+        .min_by(|&i, &j| merged[i].gap.total_cmp(&merged[j].gap))
+        .unwrap_or(0);
+    let from = merged[deepest].position;
+    let far = (0..merged.len())
+        .filter(|&i| i != deepest)
+        .max_by(|&i, &j| {
+            let (di, dj) = (merged[i].position - from, merged[j].position - from);
+            di.length_squared().total_cmp(&dj.length_squared())
+        })
+        .unwrap_or(0);
+    let axis = merged[far].position - from;
+    // Aire signée du triangle (deepest, far, i) vue le long de la normale.
+    let area = |i: usize| axis.cross(merged[i].position - from).dot(normal);
+    let rest = || (0..merged.len()).filter(|&i| i != deepest && i != far);
+    let left = rest().max_by(|&i, &j| area(i).total_cmp(&area(j)));
+    let right = rest().min_by(|&i, &j| area(i).total_cmp(&area(j)));
+    let mut kept = vec![deepest, far];
+    for index in left.into_iter().chain(right) {
+        if !kept.contains(&index) {
+            kept.push(index);
+        }
+    }
+    kept.sort_unstable();
+    kept.into_iter().map(|i| merged[i]).collect()
+}
+
 /// `None` si les pièces sont plus éloignées que `margin`, ou sont deux plans.
 /// `gap` est l'écart entre ces deux pièces ([`crate::geometry::gap`]).
 pub(crate) fn manifold(gap: Gap, a: Piece<'_>, b: Piece<'_>, margin: f64) -> Option<Manifold> {
@@ -180,6 +240,7 @@ pub(crate) fn manifold(gap: Gap, a: Piece<'_>, b: Piece<'_>, margin: f64) -> Opt
                 (&on_b, &on_a)
             };
             let plane = face_normal(reference, normal);
+            let first = points.len();
             for point in overlap_points(reference, incident, normal) {
                 let height = plane.dot(point - reference[0]) / plane.dot(normal);
                 let (distance, side) = if a_is_reference {
@@ -191,6 +252,8 @@ pub(crate) fn manifold(gap: Gap, a: Piece<'_>, b: Piece<'_>, margin: f64) -> Opt
                     points.push(between(point, distance, side));
                 }
             }
+            let face = reduce(points.split_off(first), normal);
+            points.extend(face);
         }
     }
 

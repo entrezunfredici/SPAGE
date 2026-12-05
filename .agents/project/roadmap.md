@@ -17,7 +17,7 @@ Avant la V0.3, la représentation des corps doit tenir compte des référentiels
 
 ## Modes du bac à sable
 
-Menu d'accueil jeu ou laboratoire, précision réglable, casse précise et adaptative, relecture, sauvegarde des scénarios et des relectures : faits ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). **Prochain chantier : la déformation**, pour les deux modes (décision de l'auteur) ; modèle et critères de sortie à définir avec des sources.
+Menu d'accueil jeu ou laboratoire, précision réglable, casse précise et adaptative, relecture, sauvegarde des scénarios et des relectures : faits ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). **Prochain chantier : la déformation** (éléments finis en tétraèdres, SimulMax ; modèles légers pour Optimix à voir, [ADR 0013](../design/adr/0013-transformable-matter.md)) ; modèle et critères de sortie à définir avec des sources.
 
 ## Grandes scènes et mode Optimix
 
@@ -60,6 +60,8 @@ Système retenu dans l'[ADR 0013](../design/adr/0013-transformable-matter.md). C
 | --- | --- | --- |
 | V0.6 Rendu minimal (entamé en avance : [ADR 0018](../design/adr/0018-engine-then-game.md)) | Fenêtre, pipeline GPU, caméra, maillages | Une même simulation tourne en CLI et alimente l'affichage |
 | V0.7 Sandbox | Scènes, contrôles, sauvegarde, tracés de débogage | Pas physique indépendant de la fréquence d'affichage ; scène rechargée à l'identique |
+
+Idée notée, non planifiée : inventaire de matériaux façon mode créatif de Minecraft (catégories, puis grille d'icônes). Icônes : symbole chimique sur tuile pour les métaux purs ; symboles combinés pour les alliages ; schéma de molécule pour les corps moléculaires ; bûches pour le bois ; motif répété entre crochets pour les polymères ; structure ou texture pour roches, céramiques, verre, béton et composites. Catégorie et icône sont de la présentation : elles vivent dans l'app, pas dans les crates de physique. À reprendre quand la liste de matériaux justifiera une grille.
 
 ## Horizon long
 

@@ -17,8 +17,8 @@ De très grandes scènes coûtent trop cher à calculer partout avec le même d�
 ## Décision
 
 1. Un **référentiel** définit le repère dans lequel positions et vitesses sont exprimées. Un référentiel accéléré ou en rotation impose les forces fictives correspondantes.
-2. Mode **SimulMax** : tout est simulé au niveau de détail complet. Il sert aussi de référence pour mesurer les erreurs de l'autre mode. C'est le seul mode tant qu'Optimix n'existe pas.
-3. Mode **Optimix** : seul l'essentiel est calculé. Le niveau de détail dépend de la distance **et de l'influence** de l'objet sur ce qui est observé. Un objet proche est simulé en détail ; un objet lointain mais influent (étoile, planète) dans les grandes lignes ; un objet lointain à l'influence négligeable (un caillou à un million de kilomètres) n'est pas simulé.
+2. Mode **SimulMax**, le moteur de **réalisme maximal** : tout est simulé au niveau de détail complet. Il sert aussi de référence pour mesurer les erreurs de l'autre mode. C'est le seul mode tant qu'Optimix n'existe pas.
+3. Mode **Optimix**, le moteur **temps réel** : seul l'essentiel est calculé. Le niveau de détail dépend de la distance **et de l'influence** de l'objet sur ce qui est observé. Un objet proche est simulé en détail ; un objet lointain mais influent (étoile, planète) dans les grandes lignes ; un objet lointain à l'influence négligeable (un caillou à un million de kilomètres) n'est pas simulé.
 4. Les deux modes visent le réalisme. SimulMax est le plus fidèle que permettent les modèles ; il garde leurs hypothèses et des erreurs numériques. Optimix admet un écart supplémentaire, **borné et mesuré** par rapport à SimulMax.
 
 ## Critère d'influence

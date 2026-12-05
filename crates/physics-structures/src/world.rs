@@ -838,6 +838,7 @@ impl Structures {
                 }
             }
         }
+        let strikes = self.strikes(simulation, &bodies);
         self.joints.retain(|joint| joint.utilization <= 1.0);
         for body in bodies {
             simulation.remove_body(body);
@@ -849,7 +850,63 @@ impl Structures {
             }
         }
         self.rebuild(simulation, states)?;
+        self.share_strikes(simulation, strikes)?;
         Ok(report)
+    }
+
+    /// Chocs reçus pendant ce pas par des pièces d'ensembles **ancrés** parmi
+    /// `bodies` : (pièce, corps qui frappe, impulsion reçue par la pièce).
+    fn strikes(
+        &self,
+        simulation: &Simulation,
+        bodies: &BTreeSet<BodyId>,
+    ) -> Vec<(PartId, BodyId, DVec3)> {
+        simulation
+            .contact_impulses()
+            .iter()
+            .filter(|contact| contact.impact && bodies.contains(&contact.body))
+            .filter_map(|contact| {
+                let assembly = self.assemblies.get(&contact.body)?;
+                let part = *assembly.parts.get(contact.part)?;
+                assembly
+                    .anchored
+                    .then_some((part, contact.other.0, contact.impulse))
+            })
+            .collect()
+    }
+
+    /// Un ensemble ancré se comporte comme le sol pendant un choc : le corps qui
+    /// frappe a rebondi sur une masse infinie. Si les liaisons cèdent à ce pas,
+    /// les pièces libérées reçoivent ce que le sol leur a pris : le choc est
+    /// refait entre le corps qui frappe, de masse `m`, et le groupe libéré, de
+    /// masse `M` : l'impulsion devient `J / (1 + m / M)` (même vitesse relative
+    /// et même restitution). Le corps qui frappe reçoit la différence, donc la
+    /// quantité de mouvement de l'ensemble est conservée.
+    fn share_strikes(
+        &mut self,
+        simulation: &mut Simulation,
+        strikes: Vec<(PartId, BodyId, DVec3)>,
+    ) -> Result<(), SimulationError> {
+        let mut totals: BTreeMap<(BodyId, BodyId), DVec3> = BTreeMap::new();
+        for (part, striker, impulse) in strikes {
+            let Some(body) = self.pieces.get(&part).and_then(|piece| piece.body) else {
+                continue;
+            };
+            *totals.entry((body, striker)).or_insert(DVec3::ZERO) += impulse;
+        }
+        for ((body, striker), impulse) in totals {
+            let Some(assembly) = self.assemblies.get(&body).filter(|a| !a.anchored) else {
+                continue;
+            };
+            let group_mass: f64 = assembly.parts.iter().map(|id| self.pieces[id].mass).sum();
+            let Some(hitter) = simulation.body(striker) else {
+                continue;
+            };
+            let shared = impulse / (1.0 + hitter.mass().0 / group_mass);
+            simulation.apply_impulse(body, shared)?;
+            simulation.apply_impulse(striker, impulse - shared)?;
+        }
+        Ok(())
     }
 
     /// Remplace une pièce par ses deux morceaux ; les liaisons suivent le morceau

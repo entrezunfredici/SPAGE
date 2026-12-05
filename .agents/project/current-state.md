@@ -15,11 +15,11 @@ Critère de sortie : voir la [feuille de route](roadmap.md). La V0.4 (corps rigi
 
 - [x] Frottement de Coulomb ; plan incliné comparé à la référence
 - [x] Liaisons qui cèdent ([ADR 0019](../design/adr/0019-structures.md))
-- [ ] Pile de boîtes stable sur une durée fixée
-- [ ] Articulations ; pendule comparé à une référence
-- [ ] Démonstration du mur frappé qui se brise aux liaisons
+- [x] Pile de boîtes stable sur une durée fixée : **20 cubes de `10 kg` pendant 15 s** (et 10 cubes, ou décalés de 1 cm, 30 s) à `h = 1/120 s`, `μ = 0.5` (`1e-5 m`), sans pas non convergé ; limite connue : la tour de 20 cubes décroche vers 20 s (voir « Notes en cours »)
+- [x] Articulations ; pendule comparé à une référence ([fiche](../knowledge/physics/mechanics/joints.md)) : rotule, ordre 2, période à `1e-5`
+- [x] Démonstration du mur frappé qui se brise aux liaisons : 17 joints de mortier sur 27 rompus, briques entières
 
-**Prochaine étape :** essai à la main de la casse par l'auteur, puis le reste de la V0.5.
+**Prochaine étape :** essai à la main de la casse par l'auteur ; clôture de la V0.5 (documentation générale, ADR des rotules) une fois les critères relus. Les rotules ne sont pas encore dans le bac à sable.
 
 ## Ce qui existe
 
@@ -27,11 +27,15 @@ Critère de sortie : voir la [feuille de route](roadmap.md). La V0.4 (corps rigi
 | --- | --- |
 | Outils | Rust 1.100.0, fixé par `rust-toolchain.toml`, avec rustfmt et Clippy |
 | Workspace | `crates/engine-core`, `crates/physics-dynamics`, `crates/physics-structures`, `apps/simulation-cli` et `apps/sandbox` ; `glam` 0.34.3, `hecs` 0.11.2, `rayon` 1.12 (calcul parallèle dans `engine-core`, qui reste sans rendu), et pour le bac à sable `wgpu` 30, `winit` 0.30 |
-| Moteur | Particule, gravité uniforme, ressort linéaire, traînées (quadratique et sphère), poussée d'Archimède, flottaison d'une sphère, masse ajoutée, trois intégrateurs à pas fixe (Verlet vitesse par défaut), validation des entrées et des pas ; formes convexes, assemblages et plans ; chocs sans traversée en translation, appuis, rotation et frottement de Coulomb ; référentiel accéléré ou en rotation ; mise en sommeil des groupes immobiles ([fiche](../knowledge/physics/mechanics/sleeping.md)) |
+| Moteur | Rotules (`pin_to_world`, `pin_bodies`), particule, gravité uniforme, ressort linéaire, traînées (quadratique et sphère), poussée d'Archimède, flottaison d'une sphère, masse ajoutée, trois intégrateurs à pas fixe (Verlet vitesse par défaut), validation des entrées et des pas ; formes convexes, assemblages et plans ; chocs sans traversée en translation, appuis, rotation et frottement de Coulomb ; référentiel accéléré ou en rotation ; mise en sommeil des groupes immobiles ([fiche](../knowledge/physics/mechanics/sleeping.md)) |
 | CLI | Scénarios `free-motion`, `free-fall`, `projectile`, `oscillator`, `quadratic-drag`, `sphere-drag`, `water-sink`, `float`, `drop-race` (trois corps), `bounce` (rebond, Verlet), `stack` (empilement), `tumble` (pavé qui culbute, avec colonnes de rotation), `carousel` (mouvement libre vu d'un repère tournant), export CSV. Conditions initiales fixées par scénario ; `--dt`, `--steps`, `--mass`, `--integrator` et `--out` réglables |
 | Jalons terminés | V0.0 à V0.4 (V0.2 à V0.4 en local seulement) |
 
 ## Dernières vérifications
+
+- 5 décembre 2026, local (Windows), V0.5 : formatage et Clippy réussis. `cargo test --workspace` : tout réussi sauf **un** échec lors de la première exécution, `physics::tests::the_thread_gives_the_same_bits_as_direct_steps` (bac à sable, `report.steps != 3`). Il réussit seul (`2.6 s`) et la suite du bac à sable relancée seule réussit (`36` tests) : sensible à la charge, car le fil de calcul ne lance qu'un pas quand un pas dépasse `50 ms` ; non reproduit, cause non établie plus avant. Nouveaux tests : pendule, double pendule, corps liés (`joints.rs`, 6 tests), joint (2 tests unitaires), pile de 5 cubes, mur frappé ; piles de 7 cubes (60 s) et décalée (30 s) en `--release`, ignorées par défaut.
+- Pendule pesant (`2 kg`, bras `1 m`), erreur d'angle à `T = 3 s` pour `h = 20, 10, 5, 2.5, 1.25 ms` : `-1.9e-3`, `-4.7e-4`, `-1.2e-4`, `-3.0e-5`, `-7.4e-6 rad` (ordre 2). Avant d'ajouter le terme de vitesse de SHAKE, le schéma était d'ordre 1 : `6.6e-2`, `3.3e-2`, `1.7e-2 rad`.
+- Pile de cubes (`10 kg`, `μ = 0.5` partout, `h = 1/120 s`, 600 pas) : 6 cubes `7 ms/pas`, 7 `15`, 8 `30` (7 pas non convergés), 9 `86` (671 non convergés), 10 `42-47 ms/pas` (`dx = 0.8 mm` en 5 s, `1 cm` en 60 s, vitesse parasite `3e-2 m/s`). 10 cubes avec 40 000 passages : `dx = 2e-7 m`, `189 ms/pas`.
 
 - 28 novembre 2026, local (Windows) : formatage, Clippy et 183 tests réussis, 3 mesures ignorées (`--release`). `carousel` à `t = 1 s` : `6e-5 m` de la valeur exacte.
 - Sommeil, `breaking_cost` : après la casse, 37 pièces sur 37 endormies, `0.22 ms/pas` contre `2.12` sans sommeil. Pendant la casse, total `4.7-4.8 s` (sans sommeil `5.2 s`), pire pas inchangé (`~255 ms`). Image de l'état final contrôlée : aucun débris en l'air.
@@ -57,6 +61,12 @@ Avec contacts, environ deux fois plus lent qu'avant la rotation.
 - Tas en boîte (mesure unique, exploration non conservée, `h = 5 ms`, `μ = 0.5`) : 60 cubes `74 ms/pas` ; 60 sphères `121 ms` ; 40 formes mêlées `154 ms`. Avant la rotation : 2 à 20 ms. Aucune création d'énergie ni fuite.
 
 ## Notes en cours
+
+- **Points de contact parasites (corrigé)** : le découpage de deux faces presque confondues (écart `1e-10`) ajoutait des sommets en double et des points au milieu d'une arête (5 à 6 points au lieu de 4), dont le nombre changeait d'un pas à l'autre et faussait le démarrage à chaud. `manifold.rs` garde désormais 4 points au plus (aire maximale). Tour de 8 cubes : `30 ms/pas` avec 7 pas non convergés → `20 ms/pas`, aucun non convergé ; 10 cubes : toujours non convergé. Les 183+ tests passent.
+- **Hautes piles (résolu en grande partie, 5 décembre 2026)** : la tour est une poutre rigide qui bascule d'un bloc ; Gauss-Seidel y converge presque pas, aussi bien en normale qu'en cisaillement (le glissement tangentiel est identique en tous les points d'une face, très loin du cône de Coulomb). Remède : `refine` dans `solver.rs`, une résolution **exacte** (Cholesky dense, ensemble actif) de la poussée et du frottement adhérent des contacts qui poussent, relancée toutes les 64 passes tant que Gauss-Seidel stagne (8 fois au plus par appel, arrêt si elle n'avance plus), au plus 800 inconnues. 10, 14, 20 et 40 cubes tiennent 10 s (dérive `< 1e-8 m`, aucun pas non convergé) ; la suite de collisions passe de 110 s à 10 s. **Limite** : la tour de 20 cubes décroche vers 20-40 s (état dégénéré où l'ensemble actif ne converge pas, repli sur Gauss-Seidel) ; 40 cubes coûtent `~40 ms/pas`. Un pas plus petit n'aide pas (essayé : 1/240, 1/480).
+- **Hautes piles avec frottement (historique)** : avant `refine`, Gauss-Seidel seul ne convergeait plus en 4000 passages au-delà de 8 cubes ; sans frottement la même tour convergeait sans effort.
+- **Rotules et contacts (point 3, 5 décembre 2026)** : la séparation des contacts et la fermeture des rotules alternent 6 fois par pas, en finissant par les rotules. Test `a_pendulum_stopped_by_an_obstacle_keeps_its_pivot_and_gains_no_energy` (pendule contre une sphère fixe, `e = 0` et `0.5`) : écart du pivot `< 1e-13 m` (`2.5e-5 m` avant), pénétration `< 1e-9 m`, aucun gain d'énergie. Reste approché : les impulsions de contact et de rotule ne sont pas résolues dans un même système. **Charnière avec le monde, butées et moteur (point 4)** : `hinge_to_world` (deux rotules sur l'axe), `set_hinge_limits`, `set_hinge_motor`, validés par les tests de `joints.rs` ; pas de butées ni de moteur pour `hinge_bodies`, pas de frottement dans l'articulation. Rotule seulement en repère inertiel et sur un corps qui a une forme.
+- **Mur frappé** : le choc sur un mur **ancré** est partagé : l'élan reçu par le groupe ancré est rendu aux morceaux qui se libèrent (`J' = J/(1 + m_boulet/M_groupe)`, le boulet garde `J - J'`, élan conservé). Test `an_anchored_wall_passes_the_impact_to_the_bricks_it_frees` : mur ancré 5×4, boulet `r = 0.08 m` à `12 m/s`, ≥10 liaisons rompues, briques projetées à ≥1 m, boulet qui ne repart plus à `2.5 m/s`. La démonstration principale garde un mur libre (`608 kg` contre `16.7 kg`) : il se brise sur place.
 
 - **Prochain chantier : la déformation**, pour le jeu et le laboratoire (demande de l'auteur).
 - **Casse précise et adaptative** (crans 4 et 5, [fiche](../knowledge/physics/mechanics/structures.md)) : cran 3 inchangé (empreinte `breaking_cost` `85b665897404fca6`). `fracture_cost` (poutre chargée, 480 pas) : crans 3, 4, 5 : `7`, `6`, `7` pièces, total `295`, `183`, `1778 ms` (au cran 5, surtout l'effort des contacts au maximum). Pas mesuré sur un gros effondrement, où plus de plans peuvent donner plus de morceaux.

@@ -39,6 +39,10 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 5. **Recouvrements** restants : écartés en translation seule, pour ne pas changer l'énergie de rotation.
 6. **Bilan d'énergie**, pour les corps qui viennent de **rebondir** : `ΔE = Δ(énergie cinétique) - Σ F·(x - x_libre)` doit être négatif ou nul, avec `x_libre = x₀ + (v₀ + v₁) h / 2`. L'excès est retiré des vitesses. Il ne s'applique **pas** aux appuis ni aux basculements : appliqué partout, il retirait la vitesse donnée par la gravité et **figeait des corps en plein déséquilibre** (bug corrigé le 28 novembre 2026).
 
+## Hautes piles : résolution exacte
+
+Gauss-Seidel converge lentement pour les modes globaux (une tour qui bascule ou cisaille d'un bloc). Quand il stagne, `refine` résout exactement, toutes les 64 passes, le système `A Δ = b` (`A = J M⁻¹ Jᵀ`, régularisée à `1e-9`) des contacts qui poussent : inconnues = poussée normale et, pour ceux qui adhèrent (`|F_t| < 0,999 μ F_n`), deux impulsions tangentes ; équations = vitesse normale à la cible et glissement nul. Méthode d'**ensemble actif** : on avance jusqu'à la première borne (`F_n = 0` : contact gelé ; cône atteint : contact glissant), puis on résout de nouveau. Gauss-Seidel reprend ensuite. Sources : Silcowitz-Abel, Niebe, Erleben, « Interactive rigid body dynamics using a projected Gauss-Seidel subspace minimization method », 2010 (idée : Gauss-Seidel trouve l'ensemble actif, une résolution directe en affine les valeurs ; à vérifier dans l'article) ; Nocedal et Wright, *Numerical Optimization*, ch. 16 (méthodes d'ensemble actif).
+
 ## Précision des groupes serrés
 
 Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre 4000 passages complets, erreurs rapportées à la plus grande vitesse : pire approche en trop `5.5e-4` (identique), moyenne quadratique `6.3e-5` au lieu de `7.1e-5`, séparation en trop `1.0e-3` au lieu de `9.4e-4`, énergie égale à `0.004 %`, temps `21 ms` au lieu de `340`. Les résultats ne sont **pas** identiques au bit près.
@@ -66,7 +70,7 @@ Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre
 - Un objet posé le centre exactement sur une arête est en équilibre théorique : il met quelques secondes à basculer, ou reste.
 - Sans frottement, une pile glisse lentement : le moindre bruit l'incline.
 - Un groupe serré non convergé qui repart du pas précédent n'offre pas de garantie sur l'énergie (aucune hausse sur les cas mesurés ; le bilan ne porte que sur les rebonds).
-- Hautes piles avec frottement et tas denses : convergence lente et **coûteuse** (voir [l'état actuel](../../../project/current-state.md)), signalée par `unconverged_steps`.
+- Hautes piles avec frottement et tas denses : convergence lente et **coûteuse** (voir [l'état actuel](../../../project/current-state.md)), signalée par `unconverged_steps`. Mesuré le 5 décembre 2026 sur une tour de cubes de `10 kg`, `μ = 0.5`, `h = 1/120 s` : 7 cubes tiennent (`15 ms/pas`), 8 sont limites (`30 ms`), 9 et 10 ne convergent plus en 4000 passages. À 40 000 passages la tour de 10 est immobile à `2e-7 m`, mais à `189 ms/pas` : le résidu décroît régulièrement (facteur `0.985` par 250 passages), il ne cycle pas. Sans frottement, la même tour converge sans effort (`1.7 ms/pas`) ; une sur-relaxation de la seule impulsion normale (`ω = 1.3` à `1.9`) aggrave le bruit. La cause probable est le couplage entre les impulsions de frottement aux quatre coins et la rotation des cubes ; un frottement porté par le centre du contact, ou un solveur accéléré (gradient projeté de Mazhar et al.), reste à essayer.
 - Loin de l'origine, la précision de `f64` limitera les contacts.
 
 ## Cas de référence

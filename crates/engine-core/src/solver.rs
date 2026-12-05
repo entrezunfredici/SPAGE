@@ -240,13 +240,236 @@ const WORTH: usize = 20_000;
 /// Les groupes de contacts qui ne partagent aucun corps mobile sont répartis sur
 /// les cœurs quand le calcul est long. Le résultat est le même au bit près que sur
 /// un seul cœur.
+///
+/// Un mode lent global (une haute pile qui bascule d'un bloc) fait stagner
+/// Gauss-Seidel : toutes les [`BURST`] passes, les contacts qui poussent sont
+/// donc résolus **exactement** ([`refine`]), puis Gauss-Seidel reprend pour
+/// les bornes et le frottement.
 pub(crate) fn iterate(
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     tolerance: f64,
     limit: usize,
 ) -> f64 {
-    iterate_on(solids, constraints, tolerance, limit, cores())
+    let cores = cores();
+    let mut change = iterate_on(solids, constraints, tolerance, limit.min(BURST), cores);
+    let mut spent = BURST;
+    let mut refined = 0;
+    while change > tolerance && spent < limit {
+        // La résolution exacte coûte cher : on s'en sert tant qu'elle avance.
+        if refined == REFINES || !refine(solids, constraints) {
+            return iterate_on(solids, constraints, tolerance, limit - spent, cores);
+        }
+        refined += 1;
+        let burst = BURST.min(limit - spent);
+        let before = change;
+        change = iterate_on(solids, constraints, tolerance, burst, cores);
+        spent += burst;
+        if change > 0.5 * before {
+            refined = REFINES;
+        }
+    }
+    change
+}
+
+/// Résolutions exactes au plus par appel.
+const REFINES: usize = 8;
+
+/// Passes de Gauss-Seidel entre deux résolutions exactes.
+const BURST: usize = 64;
+/// Inconnues au-delà desquelles la matrice dense coûte trop cher.
+const DENSE: usize = 800;
+
+/// Part du cône de Coulomb au-delà de laquelle un contact est tenu pour glissant.
+const EDGE: f64 = 0.999;
+
+/// Résout exactement, sous l'hypothèse d'adhérence, les contacts qui poussent :
+/// inconnues = poussée normale, plus les deux impulsions tangentes des contacts
+/// qui n'ont pas atteint le cône de Coulomb ; équations = vitesse normale à la
+/// cible et glissement nul. Système `A Δ = b` avec `A = J M⁻¹ Jᵀ` (symétrique,
+/// régularisée), par Cholesky.
+///
+/// Méthode d'ensemble actif : on avance jusqu'à la première borne atteinte ; le
+/// contact dont la poussée s'annule est **gelé** (poussée et frottement
+/// inchangés), celui qui touche le cône est tenu pour **glissant** (frottement
+/// inchangé). On résout de nouveau sans lui, jusqu'à ce que le pas entier soit
+/// permis. Retourne `false` s'il n'y avait rien à faire ou si rien n'a pu être
+/// résolu.
+fn refine(solids: &mut [Solid], constraints: &mut [Constraint]) -> bool {
+    let mut frozen = vec![false; constraints.len()];
+    let mut sliding = vec![false; constraints.len()];
+    let mut progress = false;
+    for _ in 0..ROUNDS {
+        // Inconnues : (contrainte, direction).
+        let mut unknowns: Vec<(usize, DVec3)> = Vec::new();
+        for (index, c) in constraints.iter().enumerate() {
+            if c.push <= 0.0 || frozen[index] {
+                continue;
+            }
+            unknowns.push((index, c.normal));
+            if c.friction > 0.0 && !sliding[index] && c.drag.length() < EDGE * c.friction * c.push {
+                let (u, v) = c.normal.any_orthonormal_pair();
+                unknowns.push((index, u));
+                unknowns.push((index, v));
+            }
+        }
+        let n = unknowns.len();
+        if n == 0 || n > DENSE {
+            return false;
+        }
+        let Some(delta) = solve_dense(solids, constraints, &unknowns) else {
+            return false;
+        };
+        // Par contrainte : poussée et frottement avant, et variation du pas complet.
+        let mut moves: Vec<(usize, f64, DVec3, f64, DVec3)> = Vec::new();
+        for (&(i, d), &step) in unknowns.iter().zip(&delta) {
+            if moves.last().is_none_or(|r| r.0 != i) {
+                moves.push((
+                    i,
+                    constraints[i].push,
+                    constraints[i].drag,
+                    0.0,
+                    DVec3::ZERO,
+                ));
+            }
+            let entry = moves.last_mut().expect("entrée ajoutée ci-dessus");
+            if d == constraints[i].normal {
+                entry.3 += step;
+            } else {
+                entry.4 += d * step;
+            }
+        }
+        // Fraction du pas à laquelle chaque contrainte atteint sa borne.
+        let reach = |&(i, push, drag, d_push, d_drag): &(usize, f64, DVec3, f64, DVec3)| {
+            let mu = constraints[i].friction;
+            let mut first = f64::INFINITY;
+            if push + d_push < 0.0 {
+                first = push / -d_push;
+            }
+            // |drag + t d_drag|² = (μ (push + t d_push))², plus petite racine.
+            let a = d_drag.length_squared() - mu * mu * d_push * d_push;
+            let b = 2.0 * (drag.dot(d_drag) - mu * mu * push * d_push);
+            let c = drag.length_squared() - mu * mu * push * push;
+            let end = drag + d_drag;
+            let outside = end.length() > mu * (push + d_push) * (1.0 + 1e-12);
+            if outside {
+                let root = if a.abs() < 1e-300 {
+                    -c / b
+                } else {
+                    let disc = (b * b - 4.0 * a * c).max(0.0).sqrt();
+                    let (r1, r2) = ((-b - disc) / (2.0 * a), (-b + disc) / (2.0 * a));
+                    [r1, r2]
+                        .into_iter()
+                        .filter(|r| *r >= 0.0)
+                        .fold(f64::INFINITY, f64::min)
+                };
+                first = first.min(root.clamp(0.0, 1.0));
+            }
+            first
+        };
+        let reaches: Vec<f64> = moves.iter().map(reach).collect();
+        let scale = reaches.iter().copied().fold(1.0, f64::min).max(0.0);
+        for (&(i, push, drag, d_push, d_drag), &at) in moves.iter().zip(&reaches) {
+            if at <= scale * (1.0 + 1e-9) && at < 1.0 {
+                if (push + d_push < 0.0 && push / -d_push <= scale * (1.0 + 1e-9)) || sliding[i] {
+                    // Poussée nulle, ou frottement fixé que la poussée ne couvre plus.
+                    frozen[i] = true;
+                } else {
+                    sliding[i] = true;
+                }
+            }
+            let (new_push, new_drag) = (push + scale * d_push, drag + d_drag * scale);
+            let c = &mut constraints[i];
+            let impulse = c.normal * (new_push.max(0.0) - c.push) + (new_drag - c.drag);
+            (c.push, c.drag) = (new_push.max(0.0), new_drag);
+            let c = c.clone();
+            c.apply(solids, impulse);
+        }
+        if scale >= 1.0 {
+            return true;
+        }
+        progress = true;
+    }
+    progress
+}
+
+/// Essais d'ensemble actif avant d'y renoncer.
+const ROUNDS: usize = 60;
+
+/// Résout `A Δ = b` pour les `unknowns` : impulsion selon chaque direction qui
+/// amène la vitesse normale à la cible et annule le glissement.
+fn solve_dense(
+    solids: &[Solid],
+    constraints: &[Constraint],
+    unknowns: &[(usize, DVec3)],
+) -> Option<Vec<f64>> {
+    let n = unknowns.len();
+    // Effet, selon `di` en `ci`, d'une impulsion `dj` en `cj`.
+    let coupling = |ci: &Constraint, di: DVec3, cj: &Constraint, dj: DVec3| {
+        let mut sum = 0.0;
+        for (bi, si, ri) in [(ci.a, 1.0, ci.arm_a), (ci.b, -1.0, ci.arm_b)] {
+            for (bj, sj, rj) in [(cj.a, 1.0, cj.arm_a), (cj.b, -1.0, cj.arm_b)] {
+                if bi != bj {
+                    continue;
+                }
+                let body = &solids[bi];
+                sum += si
+                    * sj
+                    * (body.inverse_mass * di.dot(dj)
+                        + ri.cross(di).dot(body.inverse_inertia * rj.cross(dj)));
+            }
+        }
+        sum
+    };
+    let mut matrix = vec![0.0; n * n];
+    for (row, &(i, di)) in unknowns.iter().enumerate() {
+        for (column, &(j, dj)) in unknowns.iter().enumerate().take(row + 1) {
+            let value = coupling(&constraints[i], di, &constraints[j], dj);
+            matrix[row * n + column] = value;
+            matrix[column * n + row] = value;
+        }
+    }
+    let mut rhs: Vec<f64> = unknowns
+        .iter()
+        .map(|&(i, d)| {
+            let c = &constraints[i];
+            let goal = if d == c.normal { c.target } else { 0.0 };
+            goal - c.relative(solids).dot(d)
+        })
+        .collect();
+    // Cholesky `L Lᵀ`, en place dans le triangle inférieur.
+    for k in 0..n {
+        let diagonal = matrix[k * n + k];
+        let mut pivot = diagonal * (1.0 + 1e-9);
+        for m in 0..k {
+            pivot -= matrix[k * n + m].powi(2);
+        }
+        if pivot <= diagonal * 1e-12 || pivot.is_nan() {
+            return None;
+        }
+        let root = pivot.sqrt();
+        matrix[k * n + k] = root;
+        for i in k + 1..n {
+            let mut value = matrix[i * n + k];
+            for m in 0..k {
+                value -= matrix[i * n + m] * matrix[k * n + m];
+            }
+            matrix[i * n + k] = value / root;
+        }
+    }
+    for i in 0..n {
+        for m in 0..i {
+            rhs[i] -= matrix[i * n + m] * rhs[m];
+        }
+        rhs[i] /= matrix[i * n + i];
+    }
+    for i in (0..n).rev() {
+        for m in i + 1..n {
+            rhs[i] -= matrix[m * n + i] * rhs[m];
+        }
+        rhs[i] /= matrix[i * n + i];
+    }
+    rhs.iter().all(|d| d.is_finite()).then_some(rhs)
 }
 
 fn cores() -> usize {

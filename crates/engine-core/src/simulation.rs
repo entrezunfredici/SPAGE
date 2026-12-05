@@ -4,6 +4,10 @@ use glam::{DMat3, DQuat, DVec3};
 
 use crate::balance::{self, Motion};
 use crate::contact::{self, Cache, ContactImpulse, Effort, Log};
+use crate::joint::{self, Pin, Rigid, Target};
+
+/// Alternances de séparation des contacts et de fermeture des rotules.
+const PIN_ROUNDS: usize = 6;
 use crate::memo::Gaps;
 use crate::quantities::{Acceleration, Energy, Force, Mass, Position, Time, Velocity};
 use crate::rotation::{Spin, world_inverse};
@@ -49,6 +53,38 @@ pub struct Simulation {
     impulses: Vec<ContactImpulse>,
     /// Corps endormis ; `None` tant que le sommeil n'est pas demandé.
     sleep: Option<Sleeping>,
+    /// Rotules entre corps, ou entre un corps et le monde.
+    pins: Vec<Pinned>,
+    hinges: Vec<Hinge>,
+}
+
+/// Ce à quoi une rotule attache un corps.
+#[derive(Debug, Clone, Copy)]
+enum PinTarget {
+    World(DVec3),
+    Body(BodyId, DVec3),
+}
+
+/// Rotule : le point `local` du corps `body` reste confondu avec la cible.
+#[derive(Debug, Clone, Copy)]
+struct Pinned {
+    body: BodyId,
+    local: DVec3,
+    target: PinTarget,
+}
+
+/// Charnière avec le monde, et ce qui la pilote : butées et moteur.
+#[derive(Debug, Clone, Copy)]
+struct Hinge {
+    body: BodyId,
+    point: DVec3,
+    axis: DVec3,
+    /// Orientation du corps quand l'angle de la charnière est nul.
+    zero: DQuat,
+    /// Butées `(bas, haut)` en radians.
+    limits: Option<(f64, f64)>,
+    /// Vitesse angulaire visée (rad/s) et couple maximal (N·m).
+    motor: Option<(f64, f64)>,
 }
 
 /// Corps endormi pris comme obstacle fixe pendant un pas.
@@ -126,6 +162,8 @@ impl Simulation {
             report: ContactReport::default(),
             impulses: Vec::new(),
             sleep: None,
+            pins: Vec::new(),
+            hinges: Vec::new(),
         })
     }
 
@@ -172,6 +210,191 @@ impl Simulation {
     /// Nombre de corps endormis.
     pub fn sleeping_bodies(&self) -> usize {
         self.sleep.as_ref().map_or(0, Sleeping::count)
+    }
+
+    /// Attache à un point fixe du monde le point du corps qui s'y trouve
+    /// maintenant : une **rotule**, qui laisse le corps tourner librement autour
+    /// de ce point (pendule). Le point peut être hors de la forme : le corps est
+    /// alors prolongé rigidement jusqu'à lui.
+    ///
+    /// Le corps doit avoir une forme de contact. Un corps attaché ne s'endort pas.
+    /// Voir la [fiche](../../../.agents/knowledge/physics/mechanics/joints.md).
+    pub fn pin_to_world(&mut self, body: BodyId, point: DVec3) -> Result<(), SimulationError> {
+        let local = self.local_point(body, point)?;
+        self.pins.push(Pinned {
+            body,
+            local,
+            target: PinTarget::World(point),
+        });
+        self.wake(body);
+        Ok(())
+    }
+
+    /// Attache l'un à l'autre les points des deux corps qui se trouvent
+    /// maintenant en `point` : une rotule entre `a` et `b`.
+    pub fn pin_bodies(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        point: DVec3,
+    ) -> Result<(), SimulationError> {
+        if a == b {
+            return Err(SimulationError::IncompatibleModel(
+                "une rotule relie deux corps différents",
+            ));
+        }
+        let (local_a, local_b) = (self.local_point(a, point)?, self.local_point(b, point)?);
+        self.pins.push(Pinned {
+            body: a,
+            local: local_a,
+            target: PinTarget::Body(b, local_b),
+        });
+        self.wake(a);
+        self.wake(b);
+        Ok(())
+    }
+
+    /// Charnière entre le corps et le monde : le corps ne peut que tourner autour
+    /// de la droite passant par `point` et dirigée par `axis`. Ce sont deux
+    /// rotules, à `point` et à un mètre de là le long de l'axe.
+    pub fn hinge_to_world(
+        &mut self,
+        body: BodyId,
+        point: DVec3,
+        axis: DVec3,
+    ) -> Result<(), SimulationError> {
+        let axis = Self::hinge_axis(axis)?;
+        self.pin_to_world(body, point)?;
+        if let Err(error) = self.pin_to_world(body, point + axis) {
+            self.pins.pop();
+            return Err(error);
+        }
+        let zero = self
+            .world
+            .spin(body)
+            .map_or(DQuat::IDENTITY, |s| s.orientation);
+        self.hinges.push(Hinge {
+            body,
+            point,
+            axis,
+            zero,
+            limits: None,
+            motor: None,
+        });
+        Ok(())
+    }
+
+    /// Butées de la charnière avec le monde du corps : angle (rad) entre `lower`
+    /// et `upper`, compté depuis l'orientation qu'avait le corps à la pose de la
+    /// charnière, positif autour de l'axe. Les bornes sont dans `(-π, π)`. Une
+    /// butée est inélastique.
+    pub fn set_hinge_limits(
+        &mut self,
+        body: BodyId,
+        lower: f64,
+        upper: f64,
+    ) -> Result<(), SimulationError> {
+        let pi = std::f64::consts::PI;
+        let valid = lower.is_finite() && upper.is_finite() && -pi < lower && lower <= upper;
+        if !(valid && upper < pi) {
+            return Err(SimulationError::IncompatibleModel(
+                "butées : -π < bas ≤ haut < π",
+            ));
+        }
+        self.hinge_mut(body)?.limits = Some((lower, upper));
+        self.wake(body);
+        Ok(())
+    }
+
+    /// Moteur de la charnière avec le monde du corps : vise la vitesse angulaire
+    /// `speed` (rad/s autour de l'axe) sans dépasser le couple `max_torque` (N·m).
+    pub fn set_hinge_motor(
+        &mut self,
+        body: BodyId,
+        speed: f64,
+        max_torque: f64,
+    ) -> Result<(), SimulationError> {
+        if !(speed.is_finite() && max_torque.is_finite() && max_torque >= 0.0) {
+            return Err(SimulationError::IncompatibleModel(
+                "moteur : vitesse finie, couple maximal fini et positif",
+            ));
+        }
+        self.hinge_mut(body)?.motor = Some((speed, max_torque));
+        self.wake(body);
+        Ok(())
+    }
+
+    fn hinge_mut(&mut self, body: BodyId) -> Result<&mut Hinge, SimulationError> {
+        self.hinges
+            .iter_mut()
+            .find(|hinge| hinge.body == body)
+            .ok_or(SimulationError::IncompatibleModel(
+                "ce corps n'a pas de charnière avec le monde",
+            ))
+    }
+
+    /// Charnière entre deux corps, d'axe `axis` passant par `point`.
+    pub fn hinge_bodies(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        point: DVec3,
+        axis: DVec3,
+    ) -> Result<(), SimulationError> {
+        let axis = Self::hinge_axis(axis)?;
+        self.pin_bodies(a, b, point)?;
+        if let Err(error) = self.pin_bodies(a, b, point + axis) {
+            self.pins.pop();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Axe de charnière normalisé ; refuse un axe nul ou non fini.
+    fn hinge_axis(axis: DVec3) -> Result<DVec3, SimulationError> {
+        if !axis.is_finite() || axis.length() == 0.0 {
+            return Err(SimulationError::IncompatibleModel(
+                "l'axe d'une charnière doit être fini et non nul",
+            ));
+        }
+        Ok(axis.normalize())
+    }
+
+    /// Nombre de rotules.
+    pub fn pin_count(&self) -> usize {
+        self.pins.len()
+    }
+
+    /// Point d'un corps mobile, dans son repère, qui est en `point` dans le monde.
+    fn local_point(&self, body: BodyId, point: DVec3) -> Result<DVec3, SimulationError> {
+        if !point.is_finite() {
+            return Err(SimulationError::NonFiniteInput("point de la rotule"));
+        }
+        let Some(particle) = self.world.particle(body) else {
+            return Err(SimulationError::IncompatibleModel("corps mobile inconnu"));
+        };
+        if self.world.collider(body).is_none() {
+            return Err(SimulationError::IncompatibleModel(
+                "une rotule demande une forme de contact",
+            ));
+        }
+        if !self.frame.is_inertial() {
+            return Err(SimulationError::IncompatibleModel(
+                "rotule dans un référentiel non inertiel",
+            ));
+        }
+        let orientation = self
+            .world
+            .spin(body)
+            .map_or(DQuat::IDENTITY, |s| s.orientation);
+        Ok(orientation.inverse() * (point - particle.position().0))
+    }
+
+    /// Vrai si une rotule tient ce corps.
+    fn is_pinned(&self, id: BodyId) -> bool {
+        self.pins.iter().any(|pin| {
+            pin.body == id || matches!(pin.target, PinTarget::Body(other, _) if other == id)
+        })
     }
 
     /// Donne une impulsion (N·s) au centre d'un corps mobile entre deux pas, et
@@ -355,6 +578,10 @@ impl Simulation {
         let removed = self.world.despawn(id);
         if removed {
             self.loads[id.index()].clear();
+            self.hinges.retain(|hinge| hinge.body != id);
+            self.pins.retain(|pin| {
+                pin.body != id && !matches!(pin.target, PinTarget::Body(other, _) if other == id)
+            });
         }
         removed
     }
@@ -471,7 +698,9 @@ impl Simulation {
                     },
                     velocity: body.particle.velocity().0,
                     angular: body.spin.map_or(DVec3::ZERO, |s| s.angular_velocity()),
-                    may_sleep: may_sleep && self.loads[body.id.index()].is_empty(),
+                    may_sleep: may_sleep
+                        && self.loads[body.id.index()].is_empty()
+                        && !self.is_pinned(body.id),
                 })
             })
             .collect();
@@ -660,8 +889,18 @@ impl Simulation {
                     solid.orientation = spin.orientation;
                 }
             }
-            if !contact::separate(&mut solids, self.effort, gaps) {
-                report.unconverged_steps += 1;
+            self.drive_hinges(&mut solids, next, &owners);
+            // Rotules et contacts se défont l'une l'autre : on les alterne, en
+            // finissant par les rotules (qui sont exactes).
+            self.close_pins(&mut solids, next, &owners);
+            let rounds = if self.pins.is_empty() { 1 } else { PIN_ROUNDS };
+            for round in 0..rounds {
+                if !contact::separate(&mut solids, self.effort, gaps) && round + 1 == rounds {
+                    report.unconverged_steps += 1;
+                }
+                if !self.pins.is_empty() {
+                    self.close_pins(&mut solids, next, &owners);
+                }
             }
         }
 
@@ -695,6 +934,124 @@ impl Simulation {
             .map_err(|_| SimulationError::NonFiniteStep(step, body.id))?;
         }
         Ok(cache)
+    }
+
+    /// Referme les rotules sur les états de fin de pas : positions et
+    /// orientations d'abord, puis vitesses. Les contacts ont déjà agi ; une
+    /// rotule qui s'oppose à un contact n'est pas résolue avec lui (voir la fiche).
+    /// Moteur puis butées des charnières : changements de la rotation **autour
+    /// du pivot**, donc compatibles avec les rotules qui suivent.
+    fn drive_hinges(&self, solids: &mut [Solid], next: &mut [Next], owners: &[usize]) {
+        let h = self.time_step.0;
+        for hinge in &self.hinges {
+            if hinge.limits.is_none() && hinge.motor.is_none() {
+                continue;
+            }
+            let Some(rank) = owners
+                .iter()
+                .position(|&index| next[index].id == hinge.body)
+            else {
+                continue;
+            };
+            let solid = &mut solids[rank];
+            let Some(spin) = &mut next[owners[rank]].spin else {
+                continue;
+            };
+            let axis = hinge.axis;
+            let inertia = world_inverse(spin.orientation, spin.inverse_inertia).inverse();
+            let mass = 1.0 / solid.inverse_mass;
+            // Inertie autour de l'axe passant par le pivot.
+            let arm = solid.end - hinge.point;
+            let about = axis.dot(inertia * axis) + mass * axis.cross(arm).length_squared();
+            let rate = |spin: &Spin| {
+                (world_inverse(spin.orientation, spin.inverse_inertia) * spin.momentum).dot(axis)
+            };
+            // Ajoute `change` à la vitesse angulaire autour de l'axe.
+            let kick = |solid: &mut Solid, spin: &mut Spin, change: f64, arm: DVec3| {
+                let inertia = world_inverse(spin.orientation, spin.inverse_inertia).inverse();
+                spin.momentum += inertia * (axis * change);
+                solid.velocity += (axis * change).cross(arm);
+            };
+            if let Some((target, torque)) = hinge.motor {
+                let most = torque * h / about;
+                let change = (target - rate(spin)).clamp(-most, most);
+                kick(solid, spin, change, arm);
+            }
+            if let Some((lower, upper)) = hinge.limits {
+                let twist = spin.orientation * hinge.zero.inverse();
+                let raw = 2.0 * twist.xyz().dot(axis).atan2(twist.w);
+                let pi = std::f64::consts::PI;
+                let angle = (raw + pi).rem_euclid(2.0 * pi) - pi;
+                let over = if angle > upper {
+                    angle - upper
+                } else if angle < lower {
+                    angle - lower
+                } else {
+                    0.0
+                };
+                if over != 0.0 {
+                    let turn = DQuat::from_axis_angle(axis, -over);
+                    spin.orientation = (turn * spin.orientation).normalize();
+                    solid.orientation = spin.orientation;
+                    solid.end = hinge.point + turn * (solid.end - hinge.point);
+                    let arm = solid.end - hinge.point;
+                    let speed = rate(spin);
+                    if speed * over > 0.0 {
+                        kick(solid, spin, -speed, arm);
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_pins(&self, solids: &mut [Solid], next: &mut [Next], owners: &[usize]) {
+        if self.pins.is_empty() {
+            return;
+        }
+        // Rang, parmi les corps de la résolution, de chaque corps mobile.
+        let rank = |id: BodyId| owners.iter().position(|&index| next[index].id == id);
+        let mut bodies: Vec<Rigid> = Vec::with_capacity(owners.len());
+        for (solid, &index) in solids.iter().zip(owners) {
+            let spin = next[index].spin;
+            bodies.push(Rigid {
+                position: solid.end,
+                velocity: solid.velocity,
+                orientation: spin.map_or(DQuat::IDENTITY, |s| s.orientation),
+                // L'état enregistré est celui du début du pas.
+                start_orientation: self
+                    .world
+                    .spin(next[index].id)
+                    .map_or(DQuat::IDENTITY, |s| s.orientation),
+                momentum: spin.map_or(DVec3::ZERO, |s| s.momentum),
+                inverse_mass: solid.inverse_mass,
+                inverse_inertia: spin.map_or(DMat3::ZERO, |s| s.inverse_inertia),
+            });
+        }
+        let pins: Vec<Pin> = self
+            .pins
+            .iter()
+            .filter_map(|pin| {
+                let to = match pin.target {
+                    PinTarget::World(point) => Target::World(point),
+                    PinTarget::Body(other, local) => Target::Body(rank(other)?, local),
+                };
+                Some(Pin {
+                    a: rank(pin.body)?,
+                    local_a: pin.local,
+                    to,
+                })
+            })
+            .collect();
+        joint::project(&mut bodies, &pins, self.time_step.0);
+        for ((solid, &index), body) in solids.iter_mut().zip(owners).zip(&bodies) {
+            solid.end = body.position;
+            solid.velocity = body.velocity;
+            if let Some(spin) = &mut next[index].spin {
+                spin.orientation = body.orientation;
+                spin.momentum = body.momentum;
+                solid.orientation = body.orientation;
+            }
+        }
     }
 
     fn next_state(&self, id: BodyId, step: u64) -> Result<Next, SimulationError> {

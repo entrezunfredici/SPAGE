@@ -39,6 +39,15 @@ Choisi par le responsable du projet le 27 novembre 2026. Le choix s'appuie sur u
 - Dans un assemblage, c'est la partie la plus faible qui cède d'abord, liaison ou matière, selon le calcul.
 - Les deux modes diffèrent par la finesse (résolution, suivi de la fissure), à préciser.
 
+## Décision du 6 décembre 2026 : déformation des solides
+
+Choisie par le responsable du projet : **éléments finis en tétraèdres, le plus réaliste**, pour la déformation élastique et plastique. **SimulMax** est le moteur de réalisme maximal ; **Optimix** est le moteur temps réel (précision du responsable du projet, 6 décembre 2026). Si ce modèle se révèle trop coûteux pour le temps réel, il est **réservé à SimulMax**. Optimix recevrait alors des modèles plus légers, à comparer à SimulMax sur des cas de référence (écart borné et mesuré, [ADR 0007](0007-reference-frames-and-simulation-modes.md)) :
+
+1. plasticité des liaisons d'une construction (une liaison plie ou s'étire avant de rompre) ;
+2. poutres élastiques et plastiques (flexion d'Euler-Bernoulli, puis plasticité).
+
+Ces deux modèles légers sont **à voir** : ils ne sont pas engagés. Le jalon M0 doit d'abord confirmer le choix sur des sources lues.
+
 ## Méthodes examinées
 
 | Méthode | Convient à | Difficulté |
@@ -70,3 +79,10 @@ La V0.3 reste limitée aux sphères et aux plans, mais sa représentation des co
 - W. Solowski et al., « Material point method: Overview and challenges ahead », *Advances in Applied Mechanics* 54, 2021 ([résumé seul consulté](https://research.tudelft.nl/en/publications/material-point-method-overview-and-challenges-ahead)).
 - T. Ju et al., [*Dual contouring of Hermite data*](https://www.cs.wustl.edu/~taoju/research/dualContour.pdf), 2002.
 - E. Sifakis et J. Barbič, [cours sur les éléments finis](https://viterbi-web.usc.edu/~jbarbic/femdefo/).
+
+### Sources repérées pour le jalon M0 (résultats de recherche seulement, pas encore lues en entier)
+
+- M. Müller, M. Gross, « Interactive Virtual Materials », Graphics Interface 2004 : tétraèdres à déplacement linéaire, rigidité « warped » (rotation par élément), élastoplasticité et rupture en temps réel ([PDF](https://matthias-research.github.io/pages/publications/GI2004.pdf)). Limite signalée par la littérature : la rigidité « warped » néglige des différentielles de rotation et peut être instable.
+- E. Sifakis, J. Barbič, *FEM Simulation of 3D Deformable Solids*, cours SIGGRAPH 2012 et livre Springer 2016 : mesures de déformation, lois de comportement non linéaires, discrétisation en tétraèdres ([page du cours](https://viterbi-web.usc.edu/~jbarbic/femdefo/)).
+- J. F. O'Brien, A. W. Bargteil, J. K. Hodgins, « Graphical Modeling and Animation of Ductile Fracture », ACM TOG 21(3), 2002 : plasticité de von Mises, écrouissage cinématique simple, limite d'élasticité finie, couplée à la rupture ([page](https://ri.cmu.edu/publications/graphical-modeling-and-animation-of-ductile-fracture)).
+- Validation envisagée : poutre en porte-à-faux (flèche `F L³ / 3 E I`, fréquence propre d'Euler-Bernoulli), barre en traction, convergence en maillage ; à fixer en M0.

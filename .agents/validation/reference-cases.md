@@ -149,6 +149,7 @@ Voir la [fiche](../knowledge/physics/mechanics/contacts.md).
 - **Piles avec frottement** (`μ = 0.5`) — 10 pavés, 500 pas : `1e-4 m`. Trois cubes lâchés : colonne à `1e-5 m`.
 - **Formes** — six formes se posent sur un sol à `1e-4 m` ; les 36 paires se heurtent à 100 m/s sans se traverser, quantité de mouvement à `1e-9`, énergie à `1e-4`.
 - **Géométrie** — écarts exacts à `1e-8 m` (pavés, sphère-pavé) ; pour toute paire convexe, séparation le long de la normale à `2e-3 m`.
+- **Piles de cubes à `h = 1/120 s`** (V0.5) — cubes de 10 cm, `10 kg`, `μ = 0.5` entre eux et avec le sol : 5 cubes, 10 s ; 10 cubes, 5 s ; 20 cubes, 15 s ; 10 cubes décalés alternativement de 1 cm, 30 s. Écart maximal à la pose `1e-5 m`, vitesse au plus `1e-4 m/s`, aucun pas non convergé. Les cas longs : `cargo test --release -p physics-dynamics --test collisions tower -- --ignored`. **Limite mesurée** : 20 cubes décrochent vers 20-40 s ; 40 cubes tiennent 10 s (`~40 ms/pas`). Sans la résolution exacte (`refine`), 8 cubes était la limite.
 - **Tas denses** — 40 corps : aucune création d'énergie, aucune fuite (`1e-4 m`).
 - **Colonne élastique lâchée** — Verlet, 5 s, `h = 10, 5, 1 ms` : gain au plus `1 %` (observé : `0.36 %` au pic à `1 ms`) ; énergie finale au moins `90 %` (`10` et `5 ms`) et `96 %` (`1 ms`).
 - **Bilan d'énergie** — un excès est retiré en conservant la quantité de mouvement ; un contact passif n'est pas modifié.
@@ -203,6 +204,32 @@ Voir la [fiche](../knowledge/physics/mechanics/structures.md). Dans `crates/phys
 - **Chute** — rien en chute libre ; la dalle se brise sur une cale.
 - **Aucune fausse casse** — les quatre scènes et une colonne de huit blocs, plusieurs secondes.
 - **Régression** — un objet simplement posé en déséquilibre ou contre une face tombe jusqu'en bas.
+
+## Articulations
+
+Voir la [fiche](../knowledge/physics/mechanics/joints.md). Dans `crates/physics-dynamics/tests/joints.rs`. Pendule pesant : boule de `2 kg` et `0.1 m` de rayon, centre à `1 m` du pivot, `I = I_boule + m L²`, `g = 9.81 m/s²`.
+
+- **Période** (`h = 1 ms`) — `T = 4 K(sin(θ₀/2)) / k`, `K` par moyenne arithmético-géométrique : écart relatif au plus `1e-5` pour `θ₀ = 0.1, 1, 2 rad`.
+- **Angle** (`θ₀ = 1 rad`, `T = 3 s`) comparé à `I θ'' = -m g L sin θ` intégré par Runge-Kutta d'ordre 4 à `0.1 ms` : erreur `-1.9e-3`, `-4.7e-4`, `-1.2e-4`, `-3.0e-5`, `-7.4e-6 rad` pour `h = 20, 10, 5, 2.5, 1.25 ms` ; ordre 2 (rapports entre `3.8` et `4.2` vérifiés à `h = 10, 5, 2.5 ms`, erreur finale au plus `5e-5 rad`).
+- **Pivot et énergie** (`θ₀ = 1.5 rad`, `h = 1 ms`, 10 s) — distance au pivot à `1e-9 m`, énergie à `1e-5` en relatif.
+- **Double pendule** (`h = 0.5 ms`, 5 s) — distances à `1e-9 m`, énergie à `2e-3` en relatif.
+- **Corps libres liés** — quantité de mouvement à `1e-9`, moment cinétique à `1e-4`.
+- **Pendule contre un obstacle fixe** (`e = 0` et `0.5`, 3 s) — écart du pivot `1e-6 m` au plus (mesuré `< 1e-13`), pénétration `1e-3 m` au plus (mesuré `< 1e-9`), aucun gain d'énergie.
+- **Charnière** — pendule plan comme la référence (erreur d'angle `3e-3 rad` au plus à `h = 1 ms`), vitesse le long de l'axe supprimée (`1e-9 m`).
+- **Butée** — le pendule ne dépasse pas `φ = 0.5` (à `1e-6`), l'atteint, écart du pivot `1e-9 m`, aucun gain d'énergie.
+- **Moteur** — sans gravité, `ω = (τ / I) t` à `1e-3` relatif, puis vitesse visée tenue à `1e-6`.
+- **Refus** — corps sans forme de contact, point non fini, deux fois le même corps ; une rotule disparaît avec son corps.
+- **Avant correction** : sans le terme `déplacement / h` de SHAKE, le même schéma n'était que d'ordre 1 (`6.6e-2`, `3.3e-2`, `1.7e-2 rad`).
+
+## Mur frappé
+
+Voir la [fiche](../knowledge/physics/mechanics/structures.md). Dans `crates/physics-structures/tests/structures.rs`, démonstration de la V0.5 : mur libre de 20 briques (`0.4 × 0.2 × 0.2 m`, `608 kg`) liées au mortier, boulet d'acier de `16.7 kg` à `12 m/s` à mi-hauteur.
+
+- **Avant le choc** — aucune rupture, un seul groupe de 20.
+- **Après** — `17` joints de mortier rompus sur `27`, `10` restent ; groupes `[1, 1, 1, 1, 2, 2, 2, 2, 4, 4]` ; aucune brique fendue ; déplacement maximal `1.8 cm`.
+- **Seuils vérifiés** — joints rompus au moins `10`, tous de mortier ; liaisons restantes au moins `5` ; au moins 5 groupes, le plus grand de 2 à 19 briques ; pas de fente ; déplacement au plus `10 cm`.
+
+Un mur ancré cède aussi à ses joints, et l'élan du choc est transmis aux briques libérées (`J' = J/(1 + m/M)`).
 
 ## Référentiels
 

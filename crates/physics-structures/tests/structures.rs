@@ -477,3 +477,152 @@ fn a_dropped_stone_slab_breaks() {
         "la dalle n'a pas cassé"
     );
 }
+
+// ---- Mur frappé (V0.5) ----
+
+/// Mur de `columns × rows` briques de 0,4 × 0,2 × 0,2 m, liées entre elles au
+/// mortier, la rangée du bas ancrée au sol. Retourne les briques, rangée par
+/// rangée.
+fn mortared_wall(columns: u32, rows: u32, base: Fixing) -> (World, Vec<PartId>) {
+    let mut world = World::new();
+    let mut bricks = Vec::new();
+    for row in 0..rows {
+        for column in 0..columns {
+            let at = DVec3::new(
+                (f64::from(column) - 0.5 * f64::from(columns - 1)) * 0.401,
+                0.0,
+                0.101 + 0.201 * f64::from(row),
+            );
+            let fixing = if row == 0 { base } else { Fixing::Mortar };
+            bricks.push(world.block(at, DVec3::new(0.2, 0.1, 0.1), "BRIQUE", fixing));
+        }
+    }
+    (world, bricks)
+}
+
+/// Boulet d'acier de `radius` m lancé à `speed` m/s contre le mur, à mi-hauteur,
+/// depuis 2 m. Retourne son identifiant et sa masse.
+fn throw_steel_ball(world: &mut World, radius: f64, speed: f64, height: f64) -> (PartId, f64) {
+    let steel = Material::named("ACIER").unwrap();
+    let shape: Arc<dyn Shape> = Arc::new(Sphere::new(radius).unwrap());
+    let mass = steel.density * shape.volume().unwrap();
+    let ball = Placed {
+        shape,
+        position: DVec3::new(0.0, -2.0, height),
+        orientation: DQuat::IDENTITY,
+        velocity: DVec3::new(0.0, speed, 0.0),
+        material: steel,
+        mass,
+        vertices: Vec::new(),
+    };
+    let id = world
+        .structures
+        .add(&mut world.simulation, ball, &[], Fixing::Resting)
+        .unwrap();
+    (id, mass)
+}
+
+/// Pièces regroupées, sans le boulet : taille de chaque groupe, du plus petit au
+/// plus grand.
+fn group_sizes(world: &World, ball: Option<PartId>) -> Vec<usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut sizes = Vec::new();
+    for id in world.structures.parts().filter(|&id| Some(id) != ball) {
+        if seen.contains(&id) {
+            continue;
+        }
+        let group = world.structures.group(id);
+        seen.extend(group.iter().copied());
+        sizes.push(group.len());
+    }
+    sizes.sort_unstable();
+    sizes
+}
+
+/// Démonstration de la V0.5 : un boulet de 17 kg à 12 m/s frappe un mur libre de
+/// 20 briques (608 kg) liées au mortier. Le mur se brise **aux liaisons** : les
+/// briques restent entières, les joints cèdent là où le choc passe et le reste
+/// du mur tient en blocs. Le mur est trop lourd pour être projeté : il reste en
+/// place, en morceaux.
+///
+/// `cargo test -p physics-structures --test structures struck_mortared --
+/// --nocapture` affiche le bilan.
+#[test]
+fn a_struck_mortared_wall_breaks_at_its_joints() {
+    let (mut world, bricks) = mortared_wall(5, 4, Fixing::Resting);
+    let joints = world.structures.joints();
+    let mass = bricks.len() as f64 * Material::named("BRIQUE").unwrap().density * 0.4 * 0.2 * 0.2;
+    // Avant le choc, rien ne cède et le mur ne fait qu'un.
+    assert_eq!(world.run(30), []);
+    assert_eq!(group_sizes(&world, None), [20]);
+    let homes: Vec<DVec3> = bricks.iter().map(|&id| world.position(id)).collect();
+
+    let (ball, ball_mass) = throw_steel_ball(&mut world, 0.08, 12.0, 0.5);
+    let broken = world.run(90);
+    let sizes = group_sizes(&world, Some(ball));
+    let remaining = world.structures.joints();
+    let shift = bricks
+        .iter()
+        .zip(&homes)
+        .map(|(&id, home)| (world.position(id) - *home).length())
+        .fold(0.0, f64::max);
+    println!(
+        "mur de {} briques ({mass:.0} kg), {joints} liaisons ; boulet de {ball_mass:.1} kg à 12 m/s",
+        bricks.len()
+    );
+    println!(
+        "{} liaisons rompues, {remaining} restent, groupes {sizes:?}, {} fentes, déplacement maximal {shift:.3} m",
+        broken.len(),
+        world.fractures.len(),
+    );
+
+    // Les briques sont entières : ce sont les liaisons qui ont cédé.
+    assert!(
+        world.fractures.is_empty(),
+        "{} fentes",
+        world.fractures.len()
+    );
+    assert_eq!(world.structures.parts().count(), bricks.len() + 1);
+    assert!(
+        broken.iter().all(|b| b.fixing == Fixing::Mortar),
+        "{broken:?}"
+    );
+    assert!(broken.len() >= 10, "{} joints rompus", broken.len());
+    // Pas tout le mur : des liaisons tiennent encore, des briques sont détachées.
+    assert_eq!(remaining + broken.len(), joints);
+    assert!(remaining >= 5, "{remaining} liaisons restantes");
+    assert!(sizes.len() >= 5, "{sizes:?}");
+    let largest = *sizes.last().unwrap();
+    assert!((2..bricks.len()).contains(&largest), "{sizes:?}");
+    // 17 kg contre 608 kg : le mur ne part pas.
+    assert!(shift <= 0.1, "déplacement {shift} m");
+}
+
+/// Un mur **ancré** n'absorbe pas le choc comme un sol : les briques qui cèdent
+/// reçoivent l'élan du boulet, qui rebondit moins qu'il ne le ferait sur une
+/// masse infinie (avant : il repartait à `2.5 m/s`, les briques libérées restaient
+/// sur place).
+#[test]
+fn an_anchored_wall_passes_the_impact_to_the_bricks_it_frees() {
+    let (mut world, bricks) = mortared_wall(5, 4, Fixing::Anchor);
+    assert_eq!(world.run(30), []);
+    let homes: Vec<DVec3> = bricks.iter().map(|&id| world.position(id)).collect();
+    let (ball, _) = throw_steel_ball(&mut world, 0.08, 12.0, 0.5);
+    let broken = world.run(90);
+    assert!(broken.len() >= 10, "{} liaisons rompues", broken.len());
+    assert!(world.fractures.is_empty());
+    let thrown = bricks
+        .iter()
+        .zip(&homes)
+        .filter(|&(&id, home)| (world.position(id) - *home).length() > 0.2)
+        .count();
+    assert!(thrown >= 2, "{thrown} briques projetées");
+    let farthest = bricks
+        .iter()
+        .zip(&homes)
+        .map(|(&id, home)| (world.position(id) - *home).length())
+        .fold(0.0, f64::max);
+    assert!(farthest >= 1.0, "brique la plus loin : {} m", farthest);
+    // Le boulet ne repart pas comme d'un sol : il reste près du mur (avant : à 2,5 m).
+    assert!(world.position(ball).y > -1.5, "{}", world.position(ball).y);
+}

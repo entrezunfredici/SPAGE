@@ -11,6 +11,7 @@ mod force;
 mod frame;
 mod geometry;
 mod integrator;
+mod joint;
 mod manifold;
 mod mass;
 mod memo;

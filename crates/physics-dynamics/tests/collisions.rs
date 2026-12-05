@@ -742,3 +742,102 @@ fn impossible_associations_are_refused() {
     // Un champ incompatible avec un corps existant.
     refused(simulation.add_field(Box::new(floating())));
 }
+
+// ---- Pile stable sur une durée fixée (V0.5) ----
+
+/// Tour de `levels` cubes de 10 cm de côté, `10 kg` chacun, frottement `0.5`,
+/// posée avec des décalages horizontaux alternés de `offset`, pas de `1/120 s`.
+fn leaning_tower(levels: usize, offset: f64) -> (Simulation, Vec<(BodyId, DVec3)>) {
+    let place = |index: usize| {
+        // Décalage alterné : la tour n'est pas parfaitement alignée.
+        let sign = if index.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let shift = if index == 0 { 0.0 } else { sign * offset };
+        DVec3::new(shift, 0.0, 0.05 + 0.1 * index as f64)
+    };
+    let mut simulation = Simulation::new(
+        particle(place(0), DVec3::ZERO, 10.0),
+        Vec::new(),
+        Time(1.0 / 120.0),
+    )
+    .unwrap();
+    for index in 1..levels {
+        simulation
+            .add_body(particle(place(index), DVec3::ZERO, 10.0), Vec::new())
+            .unwrap();
+    }
+    simulation.add_field(gravity()).unwrap();
+    let ids: Vec<BodyId> = simulation.bodies().collect();
+    let rough = cube(0.05, 0.0).with_friction(0.5).unwrap();
+    for &id in &ids {
+        simulation.set_collider(id, rough.clone()).unwrap();
+    }
+    let ground = floor(0.0).with_friction(0.5).unwrap();
+    simulation
+        .add_static(Position(DVec3::ZERO), ground)
+        .unwrap();
+    let placed = ids
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, place(index)))
+        .collect();
+    (simulation, placed)
+}
+
+/// Plus grand écart à la pose et plus grande vitesse, sur `seconds` secondes.
+fn drift(simulation: &mut Simulation, placed: &[(BodyId, DVec3)], seconds: f64) -> (f64, f64) {
+    let steps = (seconds * 120.0).round() as u64;
+    let (mut offset, mut speed) = (0.0_f64, 0.0_f64);
+    for _ in 0..steps {
+        simulation.advance().unwrap();
+        for &(id, home) in placed {
+            offset = offset.max((position(simulation, id) - home).length());
+            speed = speed.max(velocity(simulation, id).length());
+        }
+    }
+    (offset, speed)
+}
+
+/// Critère de la V0.5, long : `cargo test --release -p physics-dynamics --test
+/// collisions tower -- --ignored`. Vingt cubes : une résolution par Gauss-Seidel
+/// seul n'en tenait que huit.
+#[test]
+#[ignore = "long : à lancer avec --release"]
+fn a_twenty_box_tower_stands_for_fifteen_seconds() {
+    let (mut simulation, placed) = leaning_tower(20, 0.0);
+    let (offset, speed) = drift(&mut simulation, &placed, 15.0);
+    assert!(offset <= 1e-5, "écart maximal {offset} m");
+    assert!(speed <= 1e-4, "vitesse maximale {speed} m/s");
+    let report = simulation.contact_report();
+    assert_eq!(report.arrested_bodies, 0);
+    assert_eq!(report.unconverged_steps, 0, "{report:?}");
+}
+
+#[test]
+fn a_ten_box_tower_stands_for_five_seconds() {
+    let (mut simulation, placed) = leaning_tower(10, 0.0);
+    let (offset, speed) = drift(&mut simulation, &placed, 5.0);
+    assert!(offset <= 1e-5, "écart maximal {offset} m");
+    assert!(speed <= 1e-4, "vitesse maximale {speed} m/s");
+    assert_eq!(simulation.contact_report().unconverged_steps, 0);
+}
+
+#[test]
+fn a_five_box_tower_stands_for_ten_seconds() {
+    let (mut simulation, placed) = leaning_tower(5, 0.0);
+    let (offset, speed) = drift(&mut simulation, &placed, 10.0);
+    assert!(offset <= 1e-4, "écart maximal {offset} m");
+    assert!(speed <= 1e-3, "vitesse maximale {speed} m/s");
+    assert_eq!(simulation.contact_report().unconverged_steps, 0);
+}
+
+#[test]
+#[ignore = "long : à lancer avec --release"]
+fn an_off_centre_tower_stands_for_thirty_seconds() {
+    // Décalages de 1 cm sur des cubes de 10 cm : le centre de masse de tout ce
+    // qui est au-dessus reste dans l'appui, la tour est en équilibre.
+    let (mut simulation, placed) = leaning_tower(10, 0.01);
+    let (offset, speed) = drift(&mut simulation, &placed, 30.0);
+    assert!(offset <= 1e-5, "écart maximal {offset} m");
+    assert!(speed <= 1e-4, "vitesse maximale {speed} m/s");
+    assert_eq!(simulation.contact_report().unconverged_steps, 0);
+}

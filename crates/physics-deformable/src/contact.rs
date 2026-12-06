@@ -228,6 +228,9 @@ struct Pass {
     impulses: Vec<(DVec3, DVec3)>,
 }
 
+/// Passes du point fixe qui repartent de la solution de la passe précédente.
+const WARM_PASSES: usize = 12;
+
 /// Itérations au plus du couplage avec les corps rigides.
 const BODY_ITERATIONS: usize = 80;
 
@@ -305,7 +308,9 @@ impl Solid {
         let mut previous: Vec<Option<[f64; 6]>> = vec![None; bodies.len()];
         let mut relax = vec![0.5_f64; bodies.len()];
         let mut result = None;
-        for _ in 0..BODY_ITERATIONS.max(1) {
+        // Solution de la passe précédente : point de départ de la suivante.
+        let mut warm: Option<Vec<DVec3>> = None;
+        for pass_index in 0..BODY_ITERATIONS.max(1) {
             let mut surfaces: Vec<Surface> = obstacles
                 .iter()
                 .map(|o| Surface {
@@ -330,8 +335,20 @@ impl Solid {
                 });
             }
             let pass = self.contact_pass(
-                state, loads, fixed, time_step, scheme, &surfaces, &motions, friction,
+                state,
+                loads,
+                fixed,
+                time_step,
+                scheme,
+                &surfaces,
+                &motions,
+                friction,
+                warm.as_deref(),
             )?;
+            // Passé WARM_PASSES, retour au calcul à froid : le résultat ne dépend
+            // plus de l'historique (l'ensemble de contacts d'un départ à chaud peut
+            // différer de celui d'un départ à froid et empêcher le point fixe).
+            warm = (pass_index < WARM_PASSES).then(|| pass.next.positions.clone());
             // Vitesses obtenues sous les impulsions reçues.
             let mut worst = 0.0_f64;
             let mut mapped = Vec::with_capacity(bodies.len());
@@ -390,6 +407,7 @@ impl Solid {
         surfaces: &[Surface],
         motions: &[Motion],
         friction: f64,
+        warm: Option<&[DVec3]>,
     ) -> Result<Pass, DeformableError> {
         let n = state.positions.len();
         self.check(&state.positions)?;
@@ -427,13 +445,16 @@ impl Solid {
         let started: Vec<bool> = active.iter().map(Option::is_some).collect();
         let mut result = None;
         let mut reactions = Vec::new();
+        let mut warm = warm.map(<[DVec3]>::to_vec);
         for _ in 0..CONTACT_ROUNDS {
             let mut trial = state.clone();
             let held: Vec<Option<(DVec3, f64)>> = active
                 .iter()
                 .map(|a| a.map(|a| (a.normal, a.shift)))
                 .collect();
-            let forces = self.step_constrained(&mut trial, loads, fixed, h, scheme, &held)?;
+            let forces =
+                self.step_constrained(&mut trial, loads, fixed, h, scheme, &held, warm.as_deref())?;
+            warm = Some(trial.positions.clone());
             let scale = forces.iter().map(|f| f.length()).fold(0.0, f64::max);
             let mut changed = false;
             for i in 0..n {

@@ -270,7 +270,7 @@ impl Solid {
         time_step: f64,
         scheme: Scheme,
     ) -> Result<(), DeformableError> {
-        self.step_constrained(state, loads, fixed, time_step, scheme, &[])
+        self.step_constrained(state, loads, fixed, time_step, scheme, &[], None)
             .map(|_| ())
     }
 
@@ -279,6 +279,11 @@ impl Solid {
     /// pendant le pas (`0` pour une surface fixe, `u·n h` pour une surface qui
     /// avance à la vitesse `u`). Retourne la force nette (N) sur chaque sommet **hors** de cette
     /// contrainte : `n · F > 0` signifie que le sommet tire sur la surface.
+    ///
+    /// `warm` : positions de fin de pas d'un calcul voisin, point de départ de
+    /// Newton à la place du prédicteur (le résultat ne change qu'à la tolérance
+    /// près, le nombre d'itérations baisse).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_constrained(
         &self,
         state: &mut State,
@@ -287,6 +292,7 @@ impl Solid {
         time_step: f64,
         scheme: Scheme,
         normals: &[Option<(DVec3, f64)>],
+        warm: Option<&[DVec3]>,
     ) -> Result<Vec<DVec3>, DeformableError> {
         let n = self.mesh.rest.len();
         if !normals.is_empty() && normals.len() != n {
@@ -390,6 +396,23 @@ impl Solid {
             .zip(&drift)
             .map(|(p, d)| *p + *d)
             .collect();
+        if let Some(guess) = warm.filter(|g| g.len() == n && g.iter().all(|p| p.is_finite())) {
+            x.copy_from_slice(guess);
+            // Le départ respecte les contraintes de ce pas : sommets bloqués
+            // immobiles, sommets tenus au déplacement normal imposé.
+            for (xi, (p, mask)) in x.iter_mut().zip(state.positions.iter().zip(&free)) {
+                for axis in 0..3 {
+                    if !mask[axis] {
+                        xi[axis] = p[axis];
+                    }
+                }
+            }
+            for ((xi, p), held) in x.iter_mut().zip(&state.positions).zip(normals) {
+                if let Some((nrm, shift)) = held {
+                    *xi += *nrm * (*shift - nrm.dot(*xi - *p));
+                }
+            }
+        }
         let mut residual = vec![DVec3::ZERO; n];
         let mut last_force = vec![DVec3::ZERO; n];
         let mut converged = false;

@@ -382,6 +382,11 @@ impl Structures {
             .map(|state| (state.position, state.orientation))
     }
 
+    /// Corps de la simulation qui porte la pièce (avec le reste de son ensemble).
+    pub fn body(&self, id: PartId) -> Option<BodyId> {
+        self.pieces.get(&id)?.body
+    }
+
     /// Vrai si la pièce dort avec son ensemble.
     pub fn asleep(&self, simulation: &Simulation, id: PartId) -> bool {
         self.pieces

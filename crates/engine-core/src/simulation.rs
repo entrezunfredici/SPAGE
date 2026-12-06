@@ -167,6 +167,11 @@ impl Simulation {
         })
     }
 
+    /// Méthode d'intégration en cours.
+    pub fn integrator(&self) -> Integrator {
+        self.integrator
+    }
+
     /// Choisit la méthode d'intégration (Verlet vitesse par défaut).
     pub fn with_integrator(mut self, integrator: Integrator) -> Self {
         self.integrator = integrator;

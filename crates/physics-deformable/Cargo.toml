@@ -1,0 +1,13 @@
+[package]
+name = "physics-deformable"
+description = "Solides déformables : éléments finis en tétraèdres, élasticité corotationnelle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam.workspace = true
+
+[lints]
+workspace = true

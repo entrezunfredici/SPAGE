@@ -1,0 +1,277 @@
+//! Cas « Couplage solide déformable et simulation » de
+//! `.agents/validation/reference-cases.md`.
+
+use std::sync::Arc;
+
+use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
+use engine_core::{
+    BodyId, Collider, Cuboid, DVec3, ForceModel, Integrator, Particle, Simulation, Sphere,
+};
+use physics_coupling::Coupling;
+use physics_deformable::{BodyShape, Material, Solid, TetMesh};
+use physics_dynamics::UniformGravity;
+
+const G: f64 = 9.81;
+const H: f64 = 5e-3;
+
+fn solid(size: DVec3, divisions: (usize, usize, usize), young: f64) -> Coupling {
+    let mesh = TetMesh::block(size, divisions).unwrap();
+    let solid = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap());
+    let state = solid.rest_state();
+    Coupling::new(solid, state, H)
+}
+
+fn gravity(g: f64) -> Vec<Box<dyn ForceModel>> {
+    let field = Acceleration(DVec3::new(0.0, 0.0, -g));
+    vec![Box::new(UniformGravity::new(field).unwrap())]
+}
+
+fn simulation(mass: f64, at: DVec3, velocity: DVec3, g: f64) -> (Simulation, BodyId) {
+    let particle = Particle::new(Position(at), Velocity(velocity), Mass(mass)).unwrap();
+    let simulation = Simulation::new(particle, gravity(g), Time(H))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
+    let id = simulation.bodies().next().unwrap();
+    (simulation, id)
+}
+
+#[test]
+fn a_box_of_the_simulation_rests_on_a_deformable_column() {
+    // Même cas que `rigid.rs` de `physics-deformable`, mais le corps appartient à la
+    // simulation, qui lui donne sa gravité et son intégration.
+    let mut coupling = solid(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6), 1e9);
+    coupling.loads = coupling
+        .solid
+        .masses()
+        .iter()
+        .map(|m| DVec3::new(0.0, 0.0, -m * G))
+        .collect();
+    coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+    let mass = 2000.0;
+    let (mut simulation, id) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    let half = DVec3::new(0.15, 0.15, 0.1);
+    simulation
+        .set_collider(
+            id,
+            Collider::new(Arc::new(Cuboid::new(half).unwrap()), 0.0).unwrap(),
+        )
+        .unwrap();
+    coupling.attach(id, BodyShape::Box { half }, DVec3::new(0.0, 0.0, -mass * G));
+    for _ in 0..200 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let body = simulation.body(id).unwrap();
+    let top = body.position().0.z - 0.1;
+    let sunk = 1.0 - top;
+    let expected = (mass * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        (sunk - expected).abs() <= 0.05 * expected,
+        "{sunk} m contre {expected} m"
+    );
+    assert!(body.velocity().0.z.abs() <= 1e-4, "{}", body.velocity().0);
+}
+
+#[test]
+fn a_ball_of_the_simulation_hitting_a_free_block_conserves_momentum() {
+    let mut coupling = solid(DVec3::new(0.2, 0.2, 0.2), (2, 2, 2), 1e6);
+    let (mut simulation, id) = simulation(
+        5.0,
+        DVec3::new(0.05, 0.1, 0.3),
+        DVec3::new(0.0, 0.0, -2.0),
+        0.0,
+    );
+    simulation
+        .set_collider(
+            id,
+            Collider::new(Arc::new(Sphere::new(0.1).unwrap()), 0.0).unwrap(),
+        )
+        .unwrap();
+    coupling.attach(id, BodyShape::Sphere { radius: 0.1 }, DVec3::ZERO);
+    let total = |coupling: &Coupling, simulation: &Simulation| {
+        coupling.solid.momentum(&coupling.state) + 5.0 * simulation.body(id).unwrap().velocity().0
+    };
+    let p0 = total(&coupling, &simulation);
+    for _ in 0..400 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let p = total(&coupling, &simulation);
+    assert!((p - p0).length() <= 1e-6 * p0.length(), "{p} contre {p0}");
+    // La boule a bien été freinée par le bloc.
+    assert!(simulation.body(id).unwrap().velocity().0.z > -1.9);
+}
+
+/// Colonne encastrée de `E = 1 GPa` et `Coupling` prêt, comme dans le premier cas.
+fn column() -> Coupling {
+    let mut coupling = solid(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6), 1e9);
+    coupling.loads = coupling
+        .solid
+        .masses()
+        .iter()
+        .map(|m| DVec3::new(0.0, 0.0, -m * G))
+        .collect();
+    coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+    coupling
+}
+
+fn box_collider(half: DVec3) -> Collider {
+    Collider::new(Arc::new(Cuboid::new(half).unwrap()), 0.0).unwrap()
+}
+
+#[test]
+fn a_sleeping_simulation_keeps_the_coupled_body_on_the_solid() {
+    let mut coupling = column();
+    let mass = 2000.0;
+    let (mut simulation, id) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    simulation.use_sleeping();
+    let half = DVec3::new(0.15, 0.15, 0.1);
+    simulation.set_collider(id, box_collider(half)).unwrap();
+    coupling.attach(id, BodyShape::Box { half }, DVec3::new(0.0, 0.0, -mass * G));
+    for _ in 0..300 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let sunk = 1.0 - (simulation.body(id).unwrap().position().0.z - 0.1);
+    let expected = (mass * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        (sunk - expected).abs() <= 0.05 * expected,
+        "{sunk} m contre {expected} m"
+    );
+}
+
+#[test]
+fn two_boxes_stacked_on_the_column_press_it_by_their_total_weight() {
+    // Le corps du haut ne touche pas le solide : il pèse sur le corps du bas, le
+    // seul inscrit, dont la charge doit donc compter le poids qu'il porte (sans
+    // cela, chaque pas laisse un retard de `M₂ g h²/M₁` : compression doublée).
+    let mut coupling = column();
+    let (mass, upper) = (1000.0, 1000.0);
+    let (mut simulation, low) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    let half = DVec3::new(0.15, 0.15, 0.1);
+    simulation.set_collider(low, box_collider(half)).unwrap();
+    let particle = Particle::new(
+        Position(DVec3::new(0.1, 0.1, 1.3)),
+        Velocity(DVec3::ZERO),
+        Mass(upper),
+    )
+    .unwrap();
+    let high = simulation.add_body(particle, gravity(G)).unwrap();
+    simulation.set_collider(high, box_collider(half)).unwrap();
+    let carried = DVec3::new(0.0, 0.0, -(mass + upper) * G);
+    coupling.attach(low, BodyShape::Box { half }, carried);
+    for _ in 0..400 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let bottom = simulation.body(low).unwrap().position().0.z - 0.1;
+    let expected = ((mass + upper) * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        ((1.0 - bottom) - expected).abs() <= 0.05 * expected,
+        "{} m contre {expected} m",
+        1.0 - bottom
+    );
+    let gap = simulation.body(high).unwrap().position().0.z
+        - simulation.body(low).unwrap().position().0.z;
+    assert!((gap - 0.2).abs() <= 1e-3, "{gap}");
+}
+
+#[test]
+fn a_cylinder_rests_on_the_column_and_a_wrong_integrator_is_refused() {
+    let mut coupling = column();
+    let mass = 2000.0;
+    let (mut simulation, id) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    simulation
+        .set_collider(
+            id,
+            Collider::new(
+                Arc::new(engine_core::Cylinder::new(0.1, 0.15).unwrap()),
+                0.0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    coupling.attach(
+        id,
+        BodyShape::Cylinder {
+            half_height: 0.1,
+            radius: 0.15,
+        },
+        DVec3::new(0.0, 0.0, -mass * G),
+    );
+    for _ in 0..200 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let sunk = 1.0 - (simulation.body(id).unwrap().position().0.z - 0.1);
+    let expected = (mass * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        (sunk - expected).abs() <= 0.05 * expected,
+        "{sunk} m contre {expected} m"
+    );
+    let mut verlet = simulation.with_integrator(Integrator::VelocityVerlet);
+    assert_eq!(
+        coupling.advance(&mut verlet),
+        Err(physics_coupling::CouplingError::Integrator)
+    );
+}
+
+#[test]
+fn a_structures_piece_rests_on_a_deformable_column() {
+    use physics_structures::{Fixing, Material as Stuff, Placed, Structures};
+    // Pavé d'acier de `physics-structures` posé sur la colonne : `Structures::step`
+    // avance la simulation, le couplage lui donne avant cela l'impulsion du solide.
+    let field = DVec3::new(0.0, 0.0, -G);
+    let far = Particle::new(
+        Position(DVec3::new(0.0, 0.0, 1e3)),
+        Velocity(DVec3::ZERO),
+        Mass(1.0),
+    )
+    .unwrap();
+    let mut simulation = Simulation::new(far, Vec::new(), Time(H))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
+    let witness = simulation.bodies().next().unwrap();
+    simulation.remove_body(witness);
+    simulation
+        .add_field(Box::new(UniformGravity::new(Acceleration(field)).unwrap()))
+        .unwrap();
+    let mut structures = Structures::new(field, 0.0, 0.0);
+    let half = DVec3::new(0.15, 0.15, 0.1);
+    let material = Stuff::named("ACIER").unwrap();
+    let shape = Arc::new(Cuboid::new(half).unwrap());
+    let mass = material.density * 8.0 * half.x * half.y * half.z;
+    let part = structures
+        .add(
+            &mut simulation,
+            Placed {
+                shape,
+                position: DVec3::new(0.1, 0.1, 1.1),
+                orientation: engine_core::DQuat::IDENTITY,
+                velocity: DVec3::ZERO,
+                material,
+                mass,
+                vertices: Vec::new(),
+            },
+            &[],
+            Fixing::Resting,
+        )
+        .unwrap();
+    let id = structures.body(part).unwrap();
+
+    let mut coupling = solid(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6), 1e9);
+    coupling.loads = coupling
+        .solid
+        .masses()
+        .iter()
+        .map(|m| DVec3::new(0.0, 0.0, -m * G))
+        .collect();
+    coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+    coupling.attach(id, BodyShape::Box { half }, DVec3::new(0.0, 0.0, -mass * G));
+    for _ in 0..200 {
+        coupling.couple(&mut simulation).unwrap();
+        structures.step(&mut simulation).unwrap();
+    }
+    let (center, _) = structures.pose(&simulation, part).unwrap();
+    let sunk = 1.0 - (center.z - half.z);
+    let expected = (mass * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        (sunk - expected).abs() <= 0.05 * expected,
+        "{sunk} m contre {expected} m"
+    );
+}

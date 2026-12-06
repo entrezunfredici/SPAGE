@@ -202,7 +202,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
                 "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
-                "1 2 3 4: SCENES",
+                "1 2 3 4 5: SCENES",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
                 "O OU ECHAP: PARAMETRES   LABORATOIRE: P LANCER, R REVOIR",
             ]

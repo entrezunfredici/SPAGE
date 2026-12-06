@@ -1,0 +1,524 @@
+//! Solide déformable : énergie, forces et équilibre statique.
+
+use glam::DVec3;
+
+use crate::element::{self, Element};
+use crate::{DeformableError, Material, TetMesh};
+
+/// Schéma d'intégration en temps (implicite, résolu par Newton).
+///
+/// - [`Scheme::BackwardEuler`] : ordre 1, très robuste, **amortit** les
+///   vibrations (dissipation numérique).
+/// - [`Scheme::Trapezoidal`] : Newmark `β = 1/4`, `γ = 1/2`, ordre 2 ; conserve
+///   l'énergie d'une vibration élastique linéaire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    /// Euler implicite (Sifakis et Barbič 2012, §4.4).
+    BackwardEuler,
+    /// Règle des trapèzes (Newmark `β = 1/4`, `γ = 1/2`).
+    Trapezoidal,
+}
+
+/// État dynamique : positions (m) et vitesses (m/s) de chaque sommet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    /// Positions (m).
+    pub positions: Vec<DVec3>,
+    /// Vitesses (m/s).
+    pub velocities: Vec<DVec3>,
+}
+
+/// Solide : maillage, matériau et données précalculées.
+#[derive(Debug, Clone)]
+pub struct Solid {
+    pub(crate) mesh: TetMesh,
+    pub(crate) material: Material,
+    pub(crate) elements: Vec<Element>,
+    /// Masse concentrée en chaque sommet (kg) : `ρ W / 4` par élément.
+    pub(crate) masses: Vec<f64>,
+    /// Amortissement de Rayleigh `C = α M + β K` : `(α, β)`.
+    pub(crate) damping: (f64, f64),
+    /// Précision de Newton (pas relatif à la taille) et du gradient conjugué
+    /// (résidu relatif, au carré) : voir [`Self::with_tolerance`].
+    pub(crate) tolerance: (f64, f64),
+}
+
+/// Itérations de Newton au plus par pas de temps.
+const STEP_NEWTON_LIMIT: usize = 30;
+/// Précision relative du résidu de Newton.
+const NEWTON_TOLERANCE: f64 = 1e-11;
+/// Pas de Newton, relatif à la taille du solide, sous lequel on s'arrête.
+const STEP_TOLERANCE: f64 = 1e-13;
+/// Résidu relatif au carré du gradient conjugué.
+const CG_TOLERANCE: f64 = 1e-26;
+/// Itérations de Newton au plus.
+const NEWTON_LIMIT: usize = 60;
+
+impl Solid {
+    /// Solide de `mesh` en `material`.
+    pub fn new(mesh: TetMesh, material: Material) -> Self {
+        let elements = element::elements(&mesh);
+        let mut masses = vec![0.0; mesh.rest.len()];
+        for e in &elements {
+            for &n in &e.nodes {
+                masses[n] += material.density() * e.volume / 4.0;
+            }
+        }
+        Self {
+            mesh,
+            material,
+            elements,
+            masses,
+            damping: (0.0, 0.0),
+            tolerance: (STEP_TOLERANCE, CG_TOLERANCE),
+        }
+    }
+
+    /// Précision des pas de temps : `newton` (pas de Newton relatif à la taille du
+    /// solide sous lequel on s'arrête, `1e-13` par défaut) et `cg` (résidu relatif
+    /// **au carré** du gradient conjugué, `1e-26` par défaut). Les relâcher
+    /// (`1e-9` et `1e-18`) divise le temps de calcul par `~2` pour un pas
+    /// qui reste précis à `~1e-9` : pour le temps réel, pas pour les validations.
+    pub fn with_tolerance(mut self, newton: f64, cg: f64) -> Result<Self, DeformableError> {
+        if !(newton.is_finite() && newton > 0.0 && cg.is_finite() && cg > 0.0) {
+            return Err(DeformableError::InvalidInput("précision : valeurs > 0"));
+        }
+        self.tolerance = (newton, cg);
+        Ok(self)
+    }
+
+    /// Amortissement de Rayleigh `C = α M + β K` (Bathe, *Finite Element
+    /// Procedures*, § 9.3.3) : `alpha` (1/s) freine tout mouvement, y compris
+    /// rigide ; `beta` (s) freine les déformations (`K` est la rigidité à
+    /// rotations gelées, donc un mouvement rigide n'est pas freiné). Un mode de
+    /// pulsation `ω` a le taux d'amortissement `ζ = ½ (α/ω + β ω)`.
+    pub fn with_damping(mut self, alpha: f64, beta: f64) -> Result<Self, DeformableError> {
+        if !(alpha.is_finite() && alpha >= 0.0 && beta.is_finite() && beta >= 0.0) {
+            return Err(DeformableError::InvalidInput(
+                "amortissement : α et β finis, ≥ 0",
+            ));
+        }
+        self.damping = (alpha, beta);
+        Ok(self)
+    }
+
+    /// Maillage au repos.
+    pub fn mesh(&self) -> &TetMesh {
+        &self.mesh
+    }
+
+    /// Matériau.
+    pub fn material(&self) -> &Material {
+        &self.material
+    }
+
+    /// Masse concentrée de chaque sommet (kg).
+    pub fn masses(&self) -> &[f64] {
+        &self.masses
+    }
+
+    /// Masse totale (kg).
+    pub fn mass(&self) -> f64 {
+        self.masses.iter().sum()
+    }
+
+    /// Volume au repos (m³).
+    pub fn volume(&self) -> f64 {
+        self.elements.iter().map(|e| e.volume).sum()
+    }
+
+    pub(crate) fn check(&self, x: &[DVec3]) -> Result<(), DeformableError> {
+        if x.len() != self.mesh.rest.len() || !x.iter().all(|p| p.is_finite()) {
+            return Err(DeformableError::InvalidInput(
+                "positions : une par sommet, valeurs finies",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Énergie élastique (J) pour les positions `x`.
+    pub fn energy(&self, x: &[DVec3]) -> Result<f64, DeformableError> {
+        self.check(x)?;
+        element::energy(&self.elements, &self.material, x)
+    }
+
+    /// Forces élastiques (N) sur chaque sommet pour les positions `x`.
+    pub fn forces(&self, x: &[DVec3]) -> Result<Vec<DVec3>, DeformableError> {
+        self.check(x)?;
+        let mut out = vec![DVec3::ZERO; x.len()];
+        element::forces(&self.elements, &self.material, x, &mut out)?;
+        Ok(out)
+    }
+
+    /// Équilibre statique sous des charges mortes `loads` (N par sommet), avec
+    /// des sommets bloqués : `fixed` donne `(sommet, [x, y, z])`, `true` pour une
+    /// composante bloquée à sa position de repos. Newton à rotations gelées dans
+    /// la rigidité, gradient conjugué sans matrice. Retourne les positions.
+    ///
+    /// Les blocages doivent supprimer les mouvements rigides, sinon le système
+    /// est singulier et le calcul échoue.
+    pub fn solve_static(
+        &self,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+    ) -> Result<Vec<DVec3>, DeformableError> {
+        let n = self.mesh.rest.len();
+        if loads.len() != n || !loads.iter().all(|f| f.is_finite()) {
+            return Err(DeformableError::InvalidInput(
+                "charges : une par sommet, valeurs finies",
+            ));
+        }
+        let mut free = vec![[true; 3]; n];
+        for &(node, mask) in fixed {
+            if node >= n {
+                return Err(DeformableError::InvalidInput("sommet bloqué inconnu"));
+            }
+            for axis in 0..3 {
+                free[node][axis] &= !mask[axis];
+            }
+        }
+        let project = |v: &mut [DVec3]| {
+            for (value, mask) in v.iter_mut().zip(&free) {
+                for axis in 0..3 {
+                    if !mask[axis] {
+                        value[axis] = 0.0;
+                    }
+                }
+            }
+        };
+        let norm = |v: &[DVec3]| v.iter().map(|a| a.length_squared()).sum::<f64>().sqrt();
+        let scale = norm(loads).max(f64::MIN_POSITIVE);
+
+        let extent = self
+            .mesh
+            .rest
+            .iter()
+            .map(|p| p.abs().max_element())
+            .fold(f64::MIN_POSITIVE, f64::max);
+        let mut x = self.mesh.rest.clone();
+        let mut residual = vec![DVec3::ZERO; n];
+        for _ in 0..NEWTON_LIMIT {
+            let rotations = element::forces(&self.elements, &self.material, &x, &mut residual)?;
+            for (r, load) in residual.iter_mut().zip(loads) {
+                *r += *load;
+            }
+            project(&mut residual);
+            if norm(&residual) <= NEWTON_TOLERANCE * scale {
+                return Ok(x);
+            }
+            let step = self.conjugate_gradient(&rotations, &residual, &project, 0.0, 1.0)?;
+            for (p, d) in x.iter_mut().zip(&step) {
+                *p += *d;
+            }
+            // Le résidu plafonne au bruit d'arrondi de l'énergie (de l'ordre de
+            // `1e-16 E L²`) : un pas négligeable devant la taille du solide arrête.
+            if norm(&step) <= STEP_TOLERANCE * extent {
+                return Ok(x);
+            }
+        }
+        Err(DeformableError::NotConverged("équilibre statique"))
+    }
+
+    /// État au repos, immobile.
+    pub fn rest_state(&self) -> State {
+        State {
+            positions: self.mesh.rest.clone(),
+            velocities: vec![DVec3::ZERO; self.mesh.rest.len()],
+        }
+    }
+
+    /// Énergie cinétique (J), masses concentrées.
+    pub fn kinetic_energy(&self, state: &State) -> f64 {
+        self.masses
+            .iter()
+            .zip(&state.velocities)
+            .map(|(m, v)| 0.5 * m * v.length_squared())
+            .sum()
+    }
+
+    /// Quantité de mouvement totale (kg·m/s).
+    pub fn momentum(&self, state: &State) -> DVec3 {
+        self.masses
+            .iter()
+            .zip(&state.velocities)
+            .map(|(m, v)| *m * *v)
+            .sum()
+    }
+
+    /// Moment cinétique total (kg·m²/s) autour de l'origine.
+    pub fn angular_momentum(&self, state: &State) -> DVec3 {
+        self.masses
+            .iter()
+            .zip(state.positions.iter().zip(&state.velocities))
+            .map(|(m, (x, v))| *m * x.cross(*v))
+            .sum()
+    }
+
+    /// Avance l'état d'un pas `time_step` (s, `> 0`) sous des charges `loads`
+    /// (N par sommet, constantes pendant le pas), avec des sommets bloqués à leur
+    /// position de repos et vitesse nulle (`fixed`, comme pour [`Self::solve_static`]).
+    ///
+    /// Newton sur `g(x') = (c/h²) M (x' − x − h v) − f(x') − f₀ = 0`, avec
+    /// `c = 1`, `f₀ = 0` pour Euler implicite et `c = 4`, `f₀ = f(x)` pour la règle
+    /// des trapèzes ; la rigidité est linéarisée à rotations gelées. Une erreur
+    /// laisse l'état inchangé.
+    pub fn step(
+        &self,
+        state: &mut State,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        time_step: f64,
+        scheme: Scheme,
+    ) -> Result<(), DeformableError> {
+        self.step_constrained(state, loads, fixed, time_step, scheme, &[])
+            .map(|_| ())
+    }
+
+    /// Comme [`Self::step`], avec des sommets **tenus sur une surface** : pour chaque
+    /// `Some((n, s))` de `normals`, le déplacement du sommet selon `n` vaut `s`
+    /// pendant le pas (`0` pour une surface fixe, `u·n h` pour une surface qui
+    /// avance à la vitesse `u`). Retourne la force nette (N) sur chaque sommet **hors** de cette
+    /// contrainte : `n · F > 0` signifie que le sommet tire sur la surface.
+    pub(crate) fn step_constrained(
+        &self,
+        state: &mut State,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        time_step: f64,
+        scheme: Scheme,
+        normals: &[Option<(DVec3, f64)>],
+    ) -> Result<Vec<DVec3>, DeformableError> {
+        let n = self.mesh.rest.len();
+        if !normals.is_empty() && normals.len() != n {
+            return Err(DeformableError::InvalidInput("normales : une par sommet"));
+        }
+        self.check(&state.positions)?;
+        if !(time_step.is_finite() && time_step > 0.0) {
+            return Err(DeformableError::InvalidInput(
+                "le pas de temps doit être fini et strictement positif",
+            ));
+        }
+        if state.velocities.len() != n
+            || loads.len() != n
+            || !state.velocities.iter().all(|v| v.is_finite())
+            || !loads.iter().all(|f| f.is_finite())
+        {
+            return Err(DeformableError::InvalidInput(
+                "vitesses et charges : une par sommet, valeurs finies",
+            ));
+        }
+        let mut free = vec![[true; 3]; n];
+        for &(node, mask) in fixed {
+            if node >= n {
+                return Err(DeformableError::InvalidInput("sommet bloqué inconnu"));
+            }
+            for axis in 0..3 {
+                free[node][axis] &= !mask[axis];
+            }
+        }
+        let project = |v: &mut [DVec3]| {
+            for (value, mask) in v.iter_mut().zip(&free) {
+                for axis in 0..3 {
+                    if !mask[axis] {
+                        value[axis] = 0.0;
+                    }
+                }
+            }
+            for (value, normal) in v.iter_mut().zip(normals) {
+                if let Some((nrm, _)) = normal {
+                    *value -= *nrm * value.dot(*nrm);
+                }
+            }
+        };
+        let h = time_step;
+        let (coefficient, trapezoid) = match scheme {
+            Scheme::BackwardEuler => (1.0, false),
+            Scheme::Trapezoidal => (4.0, true),
+        };
+        let shift = coefficient / (h * h);
+        // `d v_fin / d x_fin` : `1/h` (Euler implicite) ou `2/h` (trapèzes).
+        let (alpha, beta) = self.damping;
+        let rate = if trapezoid { 2.0 / h } else { 1.0 / h };
+        let mass_shift = shift + alpha * rate;
+        let stiff_shift = 1.0 + beta * rate;
+        let extent = self
+            .mesh
+            .rest
+            .iter()
+            .map(|p| p.abs().max_element())
+            .fold(f64::MIN_POSITIVE, f64::max);
+
+        // Force au début du pas, pour les trapèzes.
+        let mut start_force = vec![DVec3::ZERO; n];
+        if trapezoid {
+            let rotations = element::forces(
+                &self.elements,
+                &self.material,
+                &state.positions,
+                &mut start_force,
+            )?;
+            for (f, load) in start_force.iter_mut().zip(loads) {
+                *f += *load;
+            }
+            // Amortissement au début du pas : `−C v₀`.
+            if alpha != 0.0 || beta != 0.0 {
+                let mut stiff_v = vec![DVec3::ZERO; n];
+                element::stiffness_apply(
+                    &self.elements,
+                    &self.material,
+                    &rotations,
+                    &state.velocities,
+                    &mut stiff_v,
+                );
+                for i in 0..n {
+                    start_force[i] -=
+                        state.velocities[i] * (alpha * self.masses[i]) + stiff_v[i] * beta;
+                }
+            }
+        }
+        // Prédicteur : mouvement libre à vitesse constante.
+        let mut drift: Vec<DVec3> = state.velocities.iter().map(|v| *v * h).collect();
+        project(&mut drift);
+        for (d, held) in drift.iter_mut().zip(normals) {
+            if let Some((nrm, shift)) = held {
+                *d += *nrm * *shift;
+            }
+        }
+        let mut x: Vec<DVec3> = state
+            .positions
+            .iter()
+            .zip(&drift)
+            .map(|(p, d)| *p + *d)
+            .collect();
+        let mut residual = vec![DVec3::ZERO; n];
+        let mut last_force = vec![DVec3::ZERO; n];
+        let mut converged = false;
+        for _ in 0..STEP_NEWTON_LIMIT {
+            let rotations = element::forces(&self.elements, &self.material, &x, &mut residual)?;
+            // `residual` = f(x') ; on forme `−g = f(x') + f₀ + loads − shift M (x' − x − h v)`.
+            for i in 0..n {
+                let inertia =
+                    shift * self.masses[i] * (x[i] - state.positions[i] - state.velocities[i] * h);
+                let constant = if trapezoid { start_force[i] } else { loads[i] };
+                let extra = if trapezoid { loads[i] } else { DVec3::ZERO };
+                residual[i] += constant + extra - inertia;
+            }
+            // Amortissement à la fin du pas : `−C v'`, `K` aux rotations de `x'`.
+            if alpha != 0.0 || beta != 0.0 {
+                let end_velocity: Vec<DVec3> = x
+                    .iter()
+                    .zip(&state.positions)
+                    .zip(&state.velocities)
+                    .map(|((xi, x0), v0)| {
+                        if trapezoid {
+                            (*xi - *x0) * (2.0 / h) - *v0
+                        } else {
+                            (*xi - *x0) / h
+                        }
+                    })
+                    .collect();
+                let mut stiff_v = vec![DVec3::ZERO; n];
+                element::stiffness_apply(
+                    &self.elements,
+                    &self.material,
+                    &rotations,
+                    &end_velocity,
+                    &mut stiff_v,
+                );
+                for i in 0..n {
+                    residual[i] -= end_velocity[i] * (alpha * self.masses[i]) + stiff_v[i] * beta;
+                }
+            }
+            last_force = residual.clone();
+            project(&mut residual);
+            let mut step =
+                self.conjugate_gradient(&rotations, &residual, &project, mass_shift, stiff_shift)?;
+            project(&mut step);
+            let size = step.iter().map(|d| d.length_squared()).sum::<f64>().sqrt();
+            for (p, d) in x.iter_mut().zip(&step) {
+                *p += *d;
+            }
+            if size <= self.tolerance.0 * extent {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(DeformableError::NotConverged("pas de temps"));
+        }
+        for i in 0..n {
+            let moved = x[i] - state.positions[i];
+            state.velocities[i] = if trapezoid {
+                moved * (2.0 / h) - state.velocities[i]
+            } else {
+                moved / h
+            };
+        }
+        state.positions = x;
+        project(&mut state.velocities);
+        for (v, held) in state.velocities.iter_mut().zip(normals) {
+            if let Some((nrm, shift)) = held {
+                *v += *nrm * (*shift / h);
+            }
+        }
+        Ok(last_force)
+    }
+
+    /// Résout `(mass_shift M + stiff_shift K) δ = rhs` sur les degrés de liberté
+    /// libres (`mass_shift = 0`, `stiff_shift = 1` : équilibre statique).
+    fn conjugate_gradient(
+        &self,
+        rotations: &[glam::DMat3],
+        rhs: &[DVec3],
+        project: &impl Fn(&mut [DVec3]),
+        mass_shift: f64,
+        stiff_shift: f64,
+    ) -> Result<Vec<DVec3>, DeformableError> {
+        let n = rhs.len();
+        let dot = |a: &[DVec3], b: &[DVec3]| a.iter().zip(b).map(|(x, y)| x.dot(*y)).sum::<f64>();
+        let mut solution = vec![DVec3::ZERO; n];
+        let mut r = rhs.to_vec();
+        let mut p = r.clone();
+        let mut k_p = vec![DVec3::ZERO; n];
+        let mut rr = dot(&r, &r);
+        let stop = self.tolerance.1 * rr;
+        for _ in 0..(10 * 3 * n + 100) {
+            if rr <= stop {
+                return Ok(solution);
+            }
+            element::stiffness_apply(&self.elements, &self.material, rotations, &p, &mut k_p);
+            if stiff_shift != 1.0 {
+                for k in k_p.iter_mut() {
+                    *k *= stiff_shift;
+                }
+            }
+            if mass_shift != 0.0 {
+                for ((k, q), m) in k_p.iter_mut().zip(&p).zip(&self.masses) {
+                    *k += *q * (mass_shift * m);
+                }
+            }
+            project(&mut k_p);
+            let curvature = dot(&p, &k_p);
+            if curvature.is_nan() || curvature <= 0.0 {
+                return Err(DeformableError::NotConverged(
+                    "gradient conjugué (rigidité singulière : blocages insuffisants ?)",
+                ));
+            }
+            let alpha = rr / curvature;
+            for i in 0..n {
+                solution[i] += alpha * p[i];
+                r[i] -= alpha * k_p[i];
+            }
+            // Une normale oblique laisse une erreur d'arrondi dans la direction
+            // contrainte : elle ne s'éliminerait jamais d'elle-même.
+            project(&mut r);
+            let next = dot(&r, &r);
+            let beta = next / rr;
+            rr = next;
+            for i in 0..n {
+                p[i] = r[i] + beta * p[i];
+            }
+        }
+        Err(DeformableError::NotConverged("gradient conjugué"))
+    }
+}

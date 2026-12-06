@@ -10,6 +10,8 @@ publish.workspace = true
 engine-core.workspace = true
 physics-dynamics.workspace = true
 physics-structures = { path = "../../crates/physics-structures" }
+physics-deformable = { path = "../../crates/physics-deformable" }
+physics-coupling = { path = "../../crates/physics-coupling" }
 glam.workspace = true
 wgpu = "30"
 winit = "0.30"

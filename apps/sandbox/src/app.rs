@@ -659,6 +659,7 @@ impl App {
             KeyCode::Digit2 => self.actions.push(Action::Load(Kind::Tower)),
             KeyCode::Digit3 => self.actions.push(Action::Load(Kind::Shapes)),
             KeyCode::Digit4 => self.actions.push(Action::Load(Kind::Site)),
+            KeyCode::Digit5 => self.actions.push(Action::Load(Kind::Soft)),
             // Touches à la même place en AZERTY et en QWERTY.
             KeyCode::KeyG => self.brush.snap = !self.brush.snap,
             KeyCode::KeyH => self.settings.help = !self.settings.help,

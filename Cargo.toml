@@ -4,6 +4,8 @@ members = [
     "crates/engine-core",
     "crates/physics-dynamics",
     "crates/physics-structures",
+    "crates/physics-deformable",
+    "crates/physics-coupling",
     "apps/simulation-cli",
     "apps/sandbox",
 ]

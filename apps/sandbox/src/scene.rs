@@ -9,6 +9,8 @@ use engine_core::{
     BodyId, Collider, ConvexHull, DQuat, DVec3, Particle, Plane, Shape, Simulation,
     SimulationError, convex_triangles,
 };
+use physics_coupling::Coupling;
+use physics_deformable::{BodyShape, Material as Rubber, Obstacle, Solid, TetMesh};
 use physics_dynamics::UniformGravity;
 use physics_structures::{
     Family, Fixing, Fracture, Material, PartId, Placed, Structures, Support, Touch,
@@ -56,6 +58,8 @@ pub enum Kind {
     Tower,
     Shapes,
     Site,
+    /// Bloc déformable (éléments finis) sous des cubes qui tombent.
+    Soft,
 }
 
 impl Kind {
@@ -65,6 +69,7 @@ impl Kind {
             Self::Tower => "tour",
             Self::Shapes => "formes",
             Self::Site => "chantier",
+            Self::Soft => "mou",
         }
     }
 }
@@ -166,6 +171,105 @@ pub struct Scene {
     kind: Kind,
     journal: Vec<Op>,
     started: bool,
+    /// Le solide déformable de la scène `mou`, couplé aux pièces qu'il porte.
+    soft: Option<Soft>,
+}
+
+/// Numéro réservé au maillage du solide déformable, qui change à chaque image.
+const SOFT_MESH: u64 = u64::MAX;
+
+/// Solide déformable et sa peau.
+struct Soft {
+    coupling: Coupling,
+    /// Triangles de la surface, sens direct vu de l'extérieur.
+    faces: Vec<[usize; 3]>,
+    color: [f32; 3],
+}
+
+impl Soft {
+    /// Bloc de 1 × 1 × 0,3 m posé sur le sol, en mousse (E = 100 kPa).
+    fn block() -> Self {
+        let size = DVec3::new(1.0, 1.0, 0.3);
+        let block = TetMesh::block(size, (4, 4, 2)).expect("maillage du bloc");
+        let rest: Vec<DVec3> = block
+            .rest()
+            .iter()
+            .map(|p| *p - DVec3::new(0.5, 0.5, 0.0))
+            .collect();
+        let tets = block.tets().to_vec();
+        let mesh = TetMesh::new(rest.clone(), tets.clone()).expect("maillage du bloc");
+        let foam = Rubber::new(1.5e4, 0.35, 300.0).expect("matériau du bloc");
+        let solid = Solid::new(mesh, foam)
+            .with_damping(0.0, 2e-3)
+            .and_then(|solid| solid.with_tolerance(1e-9, 1e-18))
+            .expect("amortissement et précision du bloc");
+        let state = solid.rest_state();
+        let mut coupling = Coupling::new(solid, state, TIME_STEP);
+        coupling.loads = coupling
+            .solid
+            .masses()
+            .iter()
+            .map(|m| GRAVITY * *m)
+            .collect();
+        coupling.obstacles = vec![Obstacle::plane(DVec3::ZERO, DVec3::Z).expect("sol")];
+        coupling.friction = FRICTION;
+        coupling.scheme = physics_deformable::Scheme::Trapezoidal;
+        // Faces des tétraèdres vues une seule fois : la peau.
+        let mut seen: BTreeMap<[usize; 3], (u32, [usize; 3])> = BTreeMap::new();
+        for tet in &tets {
+            for opposite in 0..4 {
+                let mut face: Vec<usize> =
+                    (0..4).filter(|&i| i != opposite).map(|i| tet[i]).collect();
+                let apart = rest[tet[opposite]];
+                let normal = (rest[face[1]] - rest[face[0]]).cross(rest[face[2]] - rest[face[0]]);
+                if normal.dot(apart - rest[face[0]]) > 0.0 {
+                    face.swap(1, 2);
+                }
+                let oriented = [face[0], face[1], face[2]];
+                let mut key = oriented;
+                key.sort_unstable();
+                seen.entry(key).or_insert((0, oriented)).0 += 1;
+            }
+        }
+        let faces = seen
+            .into_values()
+            .filter(|(count, _)| *count == 1)
+            .map(|(_, face)| face)
+            .collect();
+        Self {
+            coupling,
+            faces,
+            color: [0.85, 0.45, 0.65],
+        }
+    }
+
+    /// Triangles de la peau dans leur position actuelle, normales par face.
+    fn skin(&self) -> Arc<[Vertex]> {
+        let x = &self.coupling.state.positions;
+        let mut out = Vec::with_capacity(self.faces.len() * 3);
+        for &[a, b, c] in &self.faces {
+            let normal = (x[b] - x[a]).cross(x[c] - x[a]).normalize_or_zero();
+            for i in [a, b, c] {
+                out.push([
+                    x[i].x as f32,
+                    x[i].y as f32,
+                    x[i].z as f32,
+                    normal.x as f32,
+                    normal.y as f32,
+                    normal.z as f32,
+                ]);
+            }
+        }
+        out.into()
+    }
+
+    /// Boîte alignée sur les axes du solide, élargie de `margin`.
+    fn near(&self, point: DVec3, margin: f64) -> bool {
+        let x = &self.coupling.state.positions;
+        let low = x.iter().fold(DVec3::splat(f64::MAX), |m, p| m.min(*p));
+        let high = x.iter().fold(DVec3::splat(f64::MIN), |m, p| m.max(*p));
+        point.cmpge(low - margin).all() && point.cmple(high + margin).all()
+    }
 }
 
 /// Ce qui a été enregistré et pas encore remis.
@@ -260,6 +364,14 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
         }
         // Un seul bloc témoin : le terrain est à construire.
         Kind::Site => spawns.push(cube(DVec3::new(1.4, 0.0, 0.2), 0.4, SAND)?),
+        // Un cube de 60 cm et 30 kg lâché de 15 cm sur le bloc mou (posé au centre, 0,3 m). Le contact ne
+        // tient que par les sommets du bloc : le cube doit en couvrir au moins deux rangées,
+        // sinon il bascule sur la ligne de sommets qui le porte.
+        Kind::Soft => {
+            let mut spawn = cube(DVec3::new(0.0, 0.0, 0.75), 0.6, BRICK)?;
+            spawn.mass = 30.0;
+            spawns.push(spawn);
+        }
     }
     Ok(spawns)
 }
@@ -293,6 +405,10 @@ impl Scene {
             Mass(1.0),
         )?;
         let mut simulation = Simulation::new(witness, Vec::new(), Time(TIME_STEP))?;
+        if kind == Kind::Soft {
+            // Le solide suppose `r₁ = r₀ + h v₁` : voir `physics-coupling`.
+            simulation = simulation.with_integrator(engine_core::Integrator::SemiImplicitEuler);
+        }
         let id = simulation.bodies().next().expect("le témoin existe");
         simulation.remove_body(id);
         simulation.add_field(Box::new(UniformGravity::new(Acceleration(GRAVITY))?))?;
@@ -314,6 +430,7 @@ impl Scene {
             kind,
             journal: Vec::new(),
             started: false,
+            soft: (kind == Kind::Soft).then(Soft::block),
         };
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
@@ -611,6 +728,7 @@ impl Scene {
         if let Some(player) = &self.player {
             player.drive(&mut self.simulation, self.target, GRAVITY, TIME_STEP)?;
         }
+        self.couple_soft();
         let report = self.structures.step(&mut self.simulation)?;
         for broke in report.broken {
             let place = match broke.support {
@@ -650,6 +768,50 @@ impl Scene {
             }
         }
         Ok(())
+    }
+
+    /// Avance le solide déformable d'un pas et transmet ses poussées aux pièces
+    /// qu'il touche, avant que la simulation n'avance. Les pièces sont réinscrites
+    /// à chaque pas : une casse ou un ajout change les corps. Seules comptent les
+    /// pièces libres et seules, de forme standard (le solide les voit en boîte,
+    /// boule ou cylindre) ; le poids qu'une pièce porte n'est pas compté.
+    fn couple_soft(&mut self) {
+        let Some(soft) = &mut self.soft else {
+            return;
+        };
+        soft.coupling.clear_bodies();
+        for (&id, object) in &self.objects {
+            let shape = match object.visual.mesh {
+                Mesh::Cube => BodyShape::Box {
+                    half: object.visual.scale,
+                },
+                Mesh::Sphere => BodyShape::Sphere {
+                    radius: object.visual.scale.x,
+                },
+                Mesh::Cylinder => BodyShape::Cylinder {
+                    half_height: object.visual.scale.z,
+                    radius: object.visual.scale.x,
+                },
+                _ => continue,
+            };
+            if self.structures.anchored(id) || self.structures.group(id).len() != 1 {
+                continue;
+            }
+            let Some(body) = self.structures.body(id) else {
+                continue;
+            };
+            let Some(particle) = self.simulation.body(body) else {
+                continue;
+            };
+            if !soft.near(particle.position().0, 1.0) {
+                continue;
+            }
+            soft.coupling
+                .attach(body, shape, GRAVITY * particle.mass().0);
+        }
+        if let Err(error) = soft.coupling.couple(&mut self.simulation) {
+            self.broken = Some(format!("SOLIDE: {error:?}"));
+        }
     }
 
     /// Enregistre désormais ce qui est calculé, à partir de l'état présent.
@@ -765,9 +927,23 @@ impl Scene {
                 })
             })
             .collect();
+        let mut fragments = self.fragments.clone();
+        let soft = self.soft.as_ref().map(|soft| {
+            fragments.insert(SOFT_MESH, soft.skin());
+            Drawn {
+                position: DVec3::ZERO,
+                orientation: DQuat::IDENTITY,
+                visual: Visual {
+                    mesh: Mesh::Fragment(SOFT_MESH),
+                    scale: DVec3::ONE,
+                    color: soft.color,
+                },
+            }
+        });
         View {
             parts,
-            fragments: self.fragments.clone(),
+            soft,
+            fragments,
             consumed: Family::ALL
                 .into_iter()
                 .map(|family| (family, self.consumed(family)))
@@ -831,6 +1007,8 @@ struct Seen {
 /// scène elle-même avance sur son fil.
 pub struct View {
     parts: Vec<Seen>,
+    /// Le solide déformable, dont le maillage est dans `fragments`.
+    soft: Option<Drawn>,
     fragments: BTreeMap<u64, Arc<[Vertex]>>,
     consumed: Vec<(Family, f64)>,
     count: usize,
@@ -891,13 +1069,16 @@ impl View {
 
     /// Les pièces ; avec `stress`, les pièces liées sont colorées par leurs efforts.
     pub fn drawn(&self, stress: bool) -> impl Iterator<Item = Drawn> {
-        self.parts.iter().map(move |part| {
-            let mut drawn = part.drawn;
-            if stress && let Some(value) = part.stress {
-                drawn.visual.color = stress_color(value);
-            }
-            drawn
-        })
+        self.parts
+            .iter()
+            .map(move |part| {
+                let mut drawn = part.drawn;
+                if stress && let Some(value) = part.stress {
+                    drawn.visual.color = stress_color(value);
+                }
+                drawn
+            })
+            .chain(self.soft)
     }
 }
 
@@ -910,6 +1091,37 @@ mod tests {
         for _ in 0..steps {
             scene.step().unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "long : à lancer avec --release"]
+    fn a_cube_dropped_on_the_soft_block_presses_it_and_comes_to_rest() {
+        let mut scene = Scene::new(Kind::Soft).unwrap();
+        let start = std::time::Instant::now();
+        run(&mut scene, 480);
+        eprintln!("{:?} par pas", start.elapsed() / 480);
+        assert_eq!(scene.broken, None);
+        let cubes: Vec<DVec3> = scene
+            .view()
+            .drawn(false)
+            .filter(|b| b.visual.mesh == Mesh::Cube)
+            .map(|b| b.position)
+            .collect();
+        // 30 kg sur 0,6 × 0,6 m de mousse de 15 kPa : `σ L / E = 0,016 m`.
+        let cube = cubes[0];
+        assert!((0.57..0.6).contains(&cube.z), "{cube}");
+        assert!(cube.x.abs() <= 0.05 && cube.y.abs() <= 0.05, "{cube}");
+        let soft = scene.soft.as_ref().unwrap();
+        let pressed = soft
+            .coupling
+            .state
+            .positions
+            .iter()
+            .zip(soft.coupling.solid.mesh().rest())
+            .filter(|(_, rest)| rest.z > 0.29 && rest.x.abs() < 0.1 && rest.y.abs() < 0.1)
+            .map(|(p, _)| p.z)
+            .fold(f64::MAX, f64::min);
+        assert!((0.275..0.29).contains(&pressed), "{pressed}");
     }
 
     #[test]

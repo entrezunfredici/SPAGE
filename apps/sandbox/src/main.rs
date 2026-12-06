@@ -24,7 +24,7 @@ use camera::Camera;
 use scene::{Kind, Scene, TIME_STEP};
 
 const USAGE: &str = "\
-Usage : sandbox [mur | tour | formes | chantier] [options]
+Usage : sandbox [mur | tour | formes | chantier | mou] [options]
 
 La fenêtre s'ouvre sur le choix du mode : jeu ou laboratoire.
 
@@ -41,7 +41,7 @@ Commandes dans la fenêtre :
   X G F           efforts en couleur, grille, lancer une boule
   Ctrl gauche     courir, pour percuter
   V               corps physique (pousse) ou caméra libre (traverse)
-  1 2 3 4         scènes mur, tour, formes, chantier
+  1 2 3 4 5       scènes mur, tour, formes, chantier, mou
   Retour / P / H  recommencer / pause / aide
 
 Options :
@@ -74,6 +74,10 @@ fn main() -> ExitCode {
             }
             "chantier" => {
                 kind = Kind::Site;
+                true
+            }
+            "mou" => {
+                kind = Kind::Soft;
                 true
             }
             "--screenshot" => {

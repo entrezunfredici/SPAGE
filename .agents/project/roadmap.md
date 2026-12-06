@@ -49,7 +49,7 @@ Système retenu dans l'[ADR 0013](../design/adr/0013-transformable-matter.md). C
 | Jalon | Livrable | Critère de sortie |
 | --- | --- | --- |
 | M0 Étude | Sources lues et prototypes comparés | Système confirmé ou révisé, avec ses cas de validation |
-| M1 Solides et chaleur | Éléments finis en tétraèdres couplés à la température | Poutre et conduction comparées aux solutions analytiques ; dilatation ; bilan d'énergie |
+| M1 Solides et chaleur | Éléments finis en tétraèdres (corotationnel linéaire, Euler implicite) couplés à la température | Barre en traction, poutre en porte-à-faux (statique et vibration) et conduction comparées aux solutions analytiques ; rotation rigide sans énergie ; dilatation ; bilans ; convergence ([fiche](../knowledge/physics/mechanics/deformable-solids.md)) |
 | M2 Rupture | Rupture dans la matière, après les liaisons | Cas publié ; conservation de la masse et de la quantité de mouvement |
 | M3 Fusion | Passage aux particules sur grille près de la fusion | Chaleur latente comptée ; masse et énergie conservées au changement de méthode |
 | M4 Granulats | Grains, puis représentation continue des grandes masses | Angle de talus comparé à des mesures ; coût mesuré selon le nombre de grains |
@@ -81,6 +81,6 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 
 ## Prochaine action
 
-Les jalons V0.0 à V0.4 sont terminés (V0.2 à V0.4 vérifiées en local, pas encore toutes en intégration continue). La V0.5 est entamée. Voir l'[état actuel](current-state.md).
+Les jalons V0.0 à V0.5 sont terminés (V0.2 à V0.5 vérifiées en local, pas encore toutes en intégration continue ; l'essai à la main de la casse par l'auteur reste à faire). Le prochain chantier est la déformation (M0). Voir l'[état actuel](current-state.md).
 
 Les étapes détaillées sont dans la [boucle de simulation](../design/simulation-loop.md) et les [cas de référence](../validation/reference-cases.md). La présentation des phases figure dans le [README](../../README.md).

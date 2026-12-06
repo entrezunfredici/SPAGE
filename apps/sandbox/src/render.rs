@@ -79,7 +79,9 @@ pub struct Renderer {
     /// Les formes de [`kinds`], puis le sol.
     meshes: Vec<Geometry>,
     /// Morceaux de pièces cassées, créés à la demande.
-    fragments: BTreeMap<u64, Geometry>,
+    /// Maillage affiché et sa géométrie : un maillage qui change (même numéro,
+    /// autre `Arc`) est renvoyé à la carte.
+    fragments: BTreeMap<u64, (Arc<[Vertex]>, Geometry)>,
     instances: wgpu::Buffer,
     /// Projection et instances du texte à l'écran.
     screen: wgpu::Buffer,
@@ -291,10 +293,14 @@ impl Renderer {
     ) {
         self.fragments
             .retain(|number, _| fragments.contains_key(number));
-        for (&number, vertices) in fragments {
-            let vertices: &[Vertex] = vertices;
-            if !vertices.is_empty() {
-                self.fragments.entry(number).or_insert_with(|| Geometry {
+        for (&number, shared) in fragments {
+            let vertices: &[Vertex] = shared;
+            let current = self
+                .fragments
+                .get(&number)
+                .is_some_and(|(known, _)| Arc::ptr_eq(known, shared));
+            if !vertices.is_empty() && !current {
+                let geometry = Geometry {
                     buffer: buffer(
                         device,
                         queue,
@@ -302,7 +308,8 @@ impl Renderer {
                         wgpu::BufferUsages::VERTEX,
                     ),
                     count: vertices.len() as u32,
-                });
+                };
+                self.fragments.insert(number, (shared.clone(), geometry));
             }
         }
     }
@@ -346,7 +353,7 @@ impl Renderer {
         let mut pieces = Vec::new();
         for body in frame.bodies {
             if let Mesh::Fragment(number) = body.visual.mesh
-                && let Some(geometry) = self.fragments.get(&number)
+                && let Some((_, geometry)) = self.fragments.get(&number)
             {
                 pieces.push((geometry, instances.len() as u32));
                 instances.push(instance(model(body), body.visual.color, LIT));

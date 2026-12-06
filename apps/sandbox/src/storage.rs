@@ -119,10 +119,16 @@ impl Scenario {
             let word = |index: usize| fields.get(index).copied().ok_or_else(bad);
             match fields[0] {
                 "scene" => {
-                    found.kind = [Kind::Wall, Kind::Tower, Kind::Shapes, Kind::Site]
-                        .into_iter()
-                        .find(|k| Ok(k.name()) == word(1))
-                        .ok_or_else(bad)?;
+                    found.kind = [
+                        Kind::Wall,
+                        Kind::Tower,
+                        Kind::Shapes,
+                        Kind::Site,
+                        Kind::Soft,
+                    ]
+                    .into_iter()
+                    .find(|k| Ok(k.name()) == word(1))
+                    .ok_or_else(bad)?;
                 }
                 "precision" => {
                     found.precision = Precision::new(word(1)?.parse().map_err(|_| bad())?);

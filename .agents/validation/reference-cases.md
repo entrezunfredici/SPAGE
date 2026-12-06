@@ -259,3 +259,62 @@ Voir la [fiche](../knowledge/physics/mechanics/structures.md). Dans `crates/phys
 ## Groupes serrés
 
 Dans `crates/engine-core/src/solver.rs` : piles indépendantes résolues sur les seuls contacts utiles ; sans frottement, approche en trop au plus `1e-3 m/s` ; avec frottement, pas moins bien que 4000 passages complets ; cône de frottement respecté ; résultat reproductible.
+
+## Solides déformables (M1, statique)
+
+Voir la [fiche](../knowledge/physics/mechanics/deformable-solids.md). Dans `crates/physics-deformable/tests/elasticity.rs`. Tétraèdres linéaires (découpage de Kuhn, six par cube), élasticité corotationnelle, équilibre par Newton et gradient conjugué.
+
+- **Mouvement rigide** — bloc tourné de 2,1 rad et translaté : énergie `≤ 1e-9 J`, force parasite `≤ 1e-12 E L²`.
+- **Invariance par rotation** — énergie identique à `1e-11` en relatif, forces tournées avec le solide à `1e-10`.
+- **Conservation** — somme des forces et des moments nulle à `1e-12` de la plus grande force.
+- **Forces = −∇énergie** — différences centrées (`1e-6 m`), écart `≤ 1e-7` de la plus grande force.
+- **Barre en traction** (`E = 210 GPa`, déformation `5e-6`, puis `E = 1 MPa`, déformation `10 %`) — `u_x = σ L / E` et contraction latérale `−ν σ / E` : écart `≤ 1e-8` de l'allongement. Le champ linéaire est exact pour ces éléments et ce modèle quand les axes principaux sont ceux de la barre.
+- **Poutre en porte-à-faux**, `L = 1 m`, section `0,1 × 0,1 m`, `E = 1 GPa`, `ν = 0,3`, charge `100 N` en bout (flèche d'Euler-Bernoulli `4,000 mm`, avec cisaillement de Timoshenko `κ = 5/6` : `4,031 mm`). Flèche mesurée sur la flèche de Timoshenko, par éléments dans l'épaisseur : `1 → 0,219`, `2 → 0,504`, `3 → 0,684`, `4 → 0,787`, `6 → 0,887`, `8 → 0,930`, `12 → 0,963`. **Verrouillage** : les tétraèdres linéaires raidissent la flexion, la flèche approche la théorie par le bas ; ordre de convergence mesuré environ `1,6` (test `≥ 1,4`, long). Ne pas valider de flexion avec moins de 8 éléments dans l'épaisseur à mieux que 10 %.
+- Refus : positions de mauvaise longueur, blocages inconnus, rigidité singulière (sans appuis), élément retourné.
+
+### Dynamique (M1, étape 2)
+
+Dans `crates/physics-deformable/tests/dynamics.rs`. Deux schémas implicites, Newton à rigidité gelée et gradient conjugué : Euler implicite (ordre 1, dissipatif) et règle des trapèzes (Newmark `β = 1/4`, `γ = 1/2`).
+
+- **Corps libre en rotation** (cube de `0,2 m`, 500 pas de `1 ms`, trapèzes) — quantité de mouvement conservée à `1e-9`, centre de masse en ligne droite à `1e-9 m`, moment cinétique à `1e-6`, énergie totale à `1e-6`.
+- **Vibration libre d'une poutre** (porte-à-faux `L = 1 m`, section `0,1 m`, `E = 1 GPa`, `ρ = 1000 kg/m³`, lâchée de sa flèche statique) — trapèzes : énergie totale conservée à `1e-6` (mesuré `1.6e-8` à `2e-4 s`) ; Euler implicite : dissipation `> 1e-3`.
+- **Fréquence propre** (`ω₁ = (1,875)² √(E I / ρ A L⁴) = 101,5 rad/s`, `T = 61,9 ms`) — période mesurée sur la période théorique : `0,571` (1 élément dans l'épaisseur), `0,817` (2), `0,893` (4). Plus courte que la théorie : même verrouillage que la statique. Le pas de temps change la période de moins de `3 %` (`8e-4` à `2e-4 s` : `0,808` à `0,821` à 2 éléments).
+- **Ordre en temps des trapèzes (mesuré le 6 décembre 2026, approché)** : voir le test `the_trapezoidal_period_error_decreases_at_about_second_order` — périodes `0,6015`, `0,5783`, `0,5714` aux pas `4`, `2`, `1 ms`, écarts successifs dans le rapport `3,4` (ordre 2 : `4`) ; sous `1 ms` le bruit de mesure (`~1e-3`) domine. Ancienne mesure à l'instant fixe : La flèche à un instant fixe, comparée à une référence à `2,5e-5 s`, n'est pas monotone en `h` (`1,1e-5`, `5,4e-6`, `2,3e-6`, `1,3e-8`, `3,6e-7` pour `h = 1,6e-3` à `1e-4`) : les modes de haute fréquence non résolus (`ω h ≫ 1`) gardent un déphasage. Euler implicite montre l'ordre 1 à petit pas (erreur divisée par `≈ 2`). Mesure propre à faire avec une condition initiale pure en mode 1.
+
+### Chaleur (M1, étape 3)
+
+Dans `crates/physics-deformable/tests/thermal.rs`. Acier : `E = 210 GPa`, `ν = 0,3`, `ρ = 7800 kg/m³`, `k = 50 W/m/K`, `c = 500 J/kg/K`, `α = 1,2e-5 /K` ; barre `1 × 0,1 × 0,1 m`, bords latéraux isolés.
+
+- **Conservation** — solide isolé : énergie thermique `Σ C_i (T_i − T_ref)` conservée à `1e-10` en relatif ; champ uniforme inchangé ; une source de `100 W` pendant `10 s` ajoute `1000 J` à `1e-9` près.
+- **Régime permanent** entre deux parois à `300 K` et `400 K` — profil linéaire à `1e-8 K`.
+- **Décroissance d'un sinus** `T = T_ref + 10 sin(π x / L) exp(−t / τ)`, `τ = L² / (a π²)`, `a = k / ρ c`, ses extrémités à `T_ref`, à `t = τ / 2` — erreur espace : `2,5e-2 K` (10 éléments), `6,4e-3 K` (20) : **ordre 1,97** (test `≥ 1,8`) ; Euler implicite d'ordre 1 en temps (la part d'erreur due au pas est divisée par `≈ 2` quand le pas est divisé par 2).
+- **Dilatation libre** — barre chauffée de `100 K` : `x = (1 + α ΔT) X` à `1e-12 m`, énergie élastique nulle.
+- **Dilatation contrariée** — barre tenue aux deux bouts, chauffée de `10 K` : force sur l'appui `E α ΔT A` à `1,2e-4` en relatif (test `≤ 5e-4`).
+- Refus : matériau sans propriétés thermiques, pas nul, tailles incohérentes, sommet inconnu, température négative, dilatation donnant un facteur `≤ 0`.
+
+### Contacts avec obstacles fixes (M1, étape 4)
+
+Dans `crates/physics-deformable/tests/contact.rs`. Obstacles à distance signée (plan, boule, boîte), contact sommet par sommet, inélastique.
+
+- **Bloc lâché** (`E = 1 MPa`) — aucun sommet sous le sol, énergie totale (élastique + cinétique + potentielle) sans gain.
+- **Sol sans frottement** — quantité de mouvement horizontale conservée.
+- **Colonne debout** (`E = 100 MPa`, `L = 1 m`, 6 et 12 divisions, 1 s, pas `5 ms`) — contraction `ρ g L² / (2 E) = 4,905e-5 m` à `0,03 %` (à `E = 1 MPa` le poids propre dépasse la charge d'Euler : la colonne flambe).
+- **Frottement** (`E = 1 GPa`, `v₀ = 1 m/s`, `μ = 0,3`, 0,2 s) — vitesse `1 − μ g t` à 5 %.
+- **Boule et boîte** fixes recouvrant le bloc : tout sommet ramené dehors (`≥ −1e-14`) ; refus d'un frottement négatif ou d'une restitution `> 1`.
+
+### Corps rigides mobiles (M1, étape 5)
+
+Dans `crates/physics-deformable/tests/rigid.rs`.
+
+- **Boîte au repos sur une colonne** (colonne `0,2 × 0,2 × 1 m`, `E = 1 GPa`, base encastrée, boîte de `2000 kg`, 1 s, pas `5 ms`) — compression `(M g + m g/2) L/(E A) = 4,95e-4 m` à 5 % (mesuré `4,85e-4`, base encastrée un peu plus raide), vitesse verticale `< 1e-6`, sommet touchant la boîte à `5e-5 m`. Le test sans encastrement (sol sans frottement) bascule : équilibre instable physique, pas un défaut.
+- **Boule sur un bloc libre** (`5 kg`, `2 m/s`, hors centre) — quantité de mouvement totale conservée à `1e-6`, moment cinétique à `1e-4`, énergie totale sans gain, boule freinée.
+- Refus : masse nulle, rayon négatif, centre non fini.
+
+### Couplage avec une simulation (M1, étape 6)
+
+Dans `crates/physics-coupling/tests/coupling.rs`. Les corps appartiennent à une `Simulation` (`Integrator::SemiImplicitEuler`), le solide est avancé par `Coupling::advance`.
+
+- **Boîte de la simulation sur une colonne** (mêmes données que le cas précédent, 200 pas de `5 ms`) — compression à 5 % de `(M g + m g/2) L/(E A)`, vitesse verticale `< 1e-4 m/s`. Avec Verlet vitesse (défaut) : `3,6e-4 m` au lieu de `4,95e-4 m` (corps soulevé de `½ g h²` par pas) ; d'où l'Euler semi-implicite exigé.
+- **Boule de la simulation sur un bloc libre** (`5 kg`, `2 m/s`, sans gravité) — quantité de mouvement totale (simulation + solide) conservée à `1e-6`, boule freinée.
+- **Cylindre** de la simulation sur la colonne : même compression à 5 %. **Simulation avec sommeil** : même résultat. **Deux boîtes empilées** (le corps du bas inscrit avec la charge `(M₁ + M₂) g`) : compression `(M₁ + M₂) g L/(E A)` à 5 %, écart des deux boîtes `0,2 m` à `1e-3`. Avec la charge du seul corps du bas : compression doublée (`9,8e-4 m`), retard d'un pas sur le poids porté.
+- **Intégrateur** : `advance` refuse Verlet vitesse (`CouplingError::Integrator`).

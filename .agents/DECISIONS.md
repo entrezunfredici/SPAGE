@@ -21,6 +21,7 @@
 | [ADR 0017 — Rotation et frottement](design/adr/0017-rotation-and-friction.md) | Acceptée, révisable |
 | [ADR 0018 — Moteur puis jeu, bac à sable `wgpu`](design/adr/0018-engine-then-game.md) | Acceptée |
 | [ADR 0019 — Fixations, efforts et rupture](design/adr/0019-structures.md) | Acceptée, révisable |
+| [ADR 0020 — Articulations et résolution exacte des piles](design/adr/0020-joints-and-solver.md) | Acceptée |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

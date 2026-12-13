@@ -3,6 +3,7 @@
 
 use glam::{DMat3, DQuat, DVec3};
 
+use crate::mass::skew;
 use crate::rotation::world_inverse;
 
 /// Écart (m) et vitesse relative (m/s) sous lesquels une rotule est satisfaite.
@@ -58,15 +59,6 @@ impl Rigid {
     fn angular_velocity(&self) -> DVec3 {
         self.world_inverse() * self.momentum
     }
-}
-
-/// Matrice du produit vectoriel : `skew(a) b = a × b`.
-fn skew(a: DVec3) -> DMat3 {
-    DMat3::from_cols(
-        DVec3::new(0.0, a.z, -a.y),
-        DVec3::new(-a.z, 0.0, a.x),
-        DVec3::new(a.y, -a.x, 0.0),
-    )
 }
 
 /// Vue d'une rotule dans l'état courant : bras de levier, et réponse du point

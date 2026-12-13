@@ -17,5 +17,5 @@ pub use error::DeformableError;
 pub use glam::{DMat3, DVec3};
 pub use material::{Material, Thermal};
 pub use mesh::TetMesh;
-pub use rigid::{BodyShape, RigidBody};
+pub use rigid::RigidBody;
 pub use solve::{Scheme, Solid, State};

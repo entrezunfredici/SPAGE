@@ -7,10 +7,8 @@
 
 use std::collections::HashMap;
 
-use rayon::prelude::*;
-
-use crate::Collider;
 use crate::geometry::{self, Gap, Piece};
+use crate::{Collider, Compute};
 
 /// En dessous, répartir les paires coûte plus que les calculer à la suite.
 const SHARED: usize = 32;
@@ -26,9 +24,21 @@ pub(crate) struct Gaps {
     /// Formes de ces deux pas, retenues pour qu'une adresse ne soit pas
     /// réattribuée à une autre forme tant qu'un écart la désigne.
     held: [Vec<Collider>; 2],
+    /// Politique de calcul parallèle : elle sert aussi aux fonctions qui reçoivent
+    /// cette mémoire (balayage des contacts, résolution des îlots).
+    compute: Compute,
 }
 
 impl Gaps {
+    /// Politique de calcul parallèle de ce pas.
+    pub(crate) fn compute(&self) -> &Compute {
+        &self.compute
+    }
+
+    pub(crate) fn set_compute(&mut self, compute: Compute) {
+        self.compute = compute;
+    }
+
     /// À appeler au début de chaque pas avec les formes qui y participent. Ce
     /// qui n'a pas servi au pas précédent est oublié.
     pub(crate) fn next_step(&mut self, colliders: Vec<Collider>) {
@@ -50,10 +60,10 @@ impl Gaps {
         if missing.len() < SHARED {
             return;
         }
-        let computed: Vec<(Key, Option<Gap>)> = missing
-            .into_par_iter()
-            .map(|(key, a, b)| (key, geometry::gap(a, b)))
-            .collect();
+        let computed: Vec<(Key, Option<Gap>)> = self.compute.map_from(SHARED, missing.len(), |i| {
+            let (key, a, b) = missing[i];
+            (key, geometry::gap(a, b))
+        });
         self.current.extend(computed);
     }
 

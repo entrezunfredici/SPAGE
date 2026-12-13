@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    BodyId, Capsule, Collider, Compound, ContactReport, ConvexHull, Cuboid, Cylinder, DVec3,
-    ForceModel, Integrator, Part, Particle, Plane, Shape, Simulation, SimulationError, Sphere,
+    BodyId, Capsule, Collider, Compound, Compute, ContactReport, ConvexHull, Cuboid, Cylinder,
+    DVec3, ForceModel, Integrator, Part, Particle, Plane, Shape, Simulation, SimulationError,
+    Sphere,
 };
 use physics_dynamics::{
     Buoyancy, Density, DynamicViscosity, FloatingSphere, Fluid, SphereAddedMass, SphereDrag,
@@ -840,4 +841,41 @@ fn an_off_centre_tower_stands_for_thirty_seconds() {
     assert!(offset <= 1e-5, "écart maximal {offset} m");
     assert!(speed <= 1e-4, "vitesse maximale {speed} m/s");
     assert_eq!(simulation.contact_report().unconverged_steps, 0);
+}
+
+/// Cent vingt-cinq billes qui s'entrechoquent : assez de paires pour répartir le
+/// calcul. Le résultat est le même au bit près en série et sur 2, 3 ou 8 fils.
+#[test]
+fn the_number_of_threads_does_not_change_the_result() {
+    let run = |compute: Compute| {
+        let place = |i: usize| {
+            let cell = DVec3::new((i % 5) as f64, (i / 5 % 5) as f64, (i / 25) as f64);
+            let speed = DVec3::new(
+                ((i * 37 % 19) as f64 - 9.0) * 3.0,
+                ((i * 53 % 23) as f64 - 11.0) * 3.0,
+                ((i * 29 % 17) as f64 - 8.0) * 3.0,
+            );
+            particle(cell * 0.7, speed, 1.0 + (i % 3) as f64)
+        };
+        let mut simulation = Simulation::new(place(0), Vec::new(), Time(0.005)).unwrap();
+        for i in 1..125 {
+            simulation.add_body(place(i), Vec::new()).unwrap();
+        }
+        for id in simulation.bodies() {
+            simulation.set_collider(id, ball(0.3, 1.0)).unwrap();
+        }
+        simulation.set_compute(compute);
+        for _ in 0..60 {
+            simulation.advance().unwrap();
+        }
+        simulation
+            .bodies()
+            .map(|id| position(&simulation, id).to_array().map(f64::to_bits))
+            .collect::<Vec<_>>()
+    };
+    let reference = run(Compute::serial());
+    for threads in [2, 3, 8] {
+        assert_eq!(run(Compute::with_threads(threads).unwrap()), reference);
+    }
+    assert_eq!(run(Compute::new()), reference);
 }

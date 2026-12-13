@@ -91,8 +91,8 @@ impl Solid {
 
     /// `out = K_T t` : conductance appliquée à un champ de température.
     fn conduct(&self, k: f64, t: &[f64], out: &mut [f64]) {
-        out.fill(0.0);
-        for e in &self.elements {
+        let parts = self.compute.map(self.elements.len(), |i| {
+            let e = &self.elements[i];
             let rows = [e.dm_inv.x_axis, e.dm_inv.y_axis, e.dm_inv.z_axis];
             let g = [
                 DVec3::new(rows[0].x, rows[1].x, rows[2].x),
@@ -106,10 +106,9 @@ impl Solid {
                 .zip(&gradients)
                 .map(|(&n, grad)| t[n] * *grad)
                 .sum();
-            for (&n, grad) in e.nodes.iter().zip(&gradients) {
-                out[n] += k * e.volume * grad.dot(flux);
-            }
-        }
+            std::array::from_fn(|c| k * e.volume * gradients[c].dot(flux))
+        });
+        self.incidence.gather(&self.compute, &parts, out);
     }
 
     /// Avance les températures `temperatures` (K) d'un pas `time_step` (s) par

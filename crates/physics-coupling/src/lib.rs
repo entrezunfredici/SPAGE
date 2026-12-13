@@ -24,7 +24,7 @@
 //! un pas de retard sur ce poids double la compression (mesuré).
 
 use engine_core::{BodyId, DVec3, Integrator, Simulation, SimulationError};
-use physics_deformable::{BodyShape, DeformableError, Obstacle, RigidBody, Scheme, Solid, State};
+use physics_deformable::{DeformableError, Obstacle, RigidBody, Scheme, Solid, State};
 
 /// Erreur d'un pas couplé.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,7 +54,6 @@ impl From<SimulationError> for CouplingError {
 #[derive(Debug, Clone, Copy)]
 struct Coupled {
     id: BodyId,
-    shape: BodyShape,
     load: DVec3,
 }
 
@@ -97,10 +96,12 @@ impl Coupling {
         }
     }
 
-    /// Inscrit un corps de la simulation : sa forme, vue du solide, et la force
-    /// extérieure constante que la simulation lui applique (N).
-    pub fn attach(&mut self, id: BodyId, shape: BodyShape, load: DVec3) {
-        self.bodies.push(Coupled { id, shape, load });
+    /// Inscrit un corps de la simulation et la force extérieure constante que la
+    /// simulation lui applique (N). Le solide voit la **forme du corps dans la
+    /// simulation** (boule, capsule, cylindre ou pavé) : elle est lue à chaque pas,
+    /// et un corps d'une autre forme est refusé par `couple`.
+    pub fn attach(&mut self, id: BodyId, load: DVec3) {
+        self.bodies.push(Coupled { id, load });
     }
 
     /// Oublie tous les corps inscrits : pour un appelant dont les corps changent
@@ -130,7 +131,13 @@ impl Coupling {
             let particle = simulation
                 .body(coupled.id)
                 .ok_or(CouplingError::Body("corps inconnu de la simulation"))?;
-            let mut body = RigidBody::new(coupled.shape, particle.mass().0, particle.position().0)?;
+            let shape = simulation
+                .shape(coupled.id)
+                .and_then(|shape| shape.primitive())
+                .ok_or(CouplingError::Body(
+                    "forme du corps : boule, capsule, cylindre ou pavé",
+                ))?;
+            let mut body = RigidBody::new(shape, particle.mass().0, particle.position().0)?;
             body.velocity = particle.velocity().0;
             body.load = coupled.load;
             if let Some(spin) = simulation.rotation(coupled.id) {

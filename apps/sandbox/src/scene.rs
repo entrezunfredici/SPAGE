@@ -10,7 +10,7 @@ use engine_core::{
     SimulationError, convex_triangles,
 };
 use physics_coupling::Coupling;
-use physics_deformable::{BodyShape, Material as Rubber, Obstacle, Solid, TetMesh};
+use physics_deformable::{Material as Rubber, Obstacle, Solid, TetMesh};
 use physics_dynamics::UniformGravity;
 use physics_structures::{
     Family, Fixing, Fracture, Material, PartId, Placed, Structures, Support, Touch,
@@ -30,6 +30,22 @@ pub const TIME_STEP: f64 = 1.0 / 120.0;
 const FAR: f64 = 40.0;
 /// Portée de la construction, en mètres.
 const REACH: f64 = 12.0;
+
+/// Politique de calcul du bac à sable : tous les cœurs sauf deux, laissés au rendu
+/// (fil principal, attente du GPU) et au système. Les scènes actuelles sont
+/// petites : la plupart des boucles restent sous les seuils de répartition.
+fn compute() -> engine_core::Compute {
+    // Un seul groupe de fils pour toutes les scènes : en créer un par scène
+    // multiplierait les fils (une scène par test, par chargement).
+    static COMPUTE: std::sync::OnceLock<engine_core::Compute> = std::sync::OnceLock::new();
+    COMPUTE
+        .get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            engine_core::Compute::with_threads(cores.saturating_sub(2).max(1))
+                .unwrap_or_else(|_| engine_core::Compute::serial())
+        })
+        .clone()
+}
 
 const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
 const RESTITUTION: f64 = 0.2;
@@ -200,6 +216,7 @@ impl Soft {
         let mesh = TetMesh::new(rest.clone(), tets.clone()).expect("maillage du bloc");
         let foam = Rubber::new(1.5e4, 0.35, 300.0).expect("matériau du bloc");
         let solid = Solid::new(mesh, foam)
+            .with_compute(compute())
             .with_damping(0.0, 2e-3)
             .and_then(|solid| solid.with_tolerance(1e-9, 1e-18))
             .expect("amortissement et précision du bloc");
@@ -405,6 +422,7 @@ impl Scene {
             Mass(1.0),
         )?;
         let mut simulation = Simulation::new(witness, Vec::new(), Time(TIME_STEP))?;
+        simulation.set_compute(compute());
         if kind == Kind::Soft {
             // Le solide suppose `r₁ = r₀ + h v₁` : voir `physics-coupling`.
             simulation = simulation.with_integrator(engine_core::Integrator::SemiImplicitEuler);
@@ -780,20 +798,7 @@ impl Scene {
             return;
         };
         soft.coupling.clear_bodies();
-        for (&id, object) in &self.objects {
-            let shape = match object.visual.mesh {
-                Mesh::Cube => BodyShape::Box {
-                    half: object.visual.scale,
-                },
-                Mesh::Sphere => BodyShape::Sphere {
-                    radius: object.visual.scale.x,
-                },
-                Mesh::Cylinder => BodyShape::Cylinder {
-                    half_height: object.visual.scale.z,
-                    radius: object.visual.scale.x,
-                },
-                _ => continue,
-            };
+        for &id in self.objects.keys() {
             if self.structures.anchored(id) || self.structures.group(id).len() != 1 {
                 continue;
             }
@@ -803,11 +808,16 @@ impl Scene {
             let Some(particle) = self.simulation.body(body) else {
                 continue;
             };
-            if !soft.near(particle.position().0, 1.0) {
+            // Seules les formes que le solide sait reconstruire (boule, capsule,
+            // cylindre, pavé) : on lit celle du corps, pas celle du dessin.
+            let simple = self
+                .simulation
+                .shape(body)
+                .is_some_and(|shape| shape.primitive().is_some());
+            if !simple || !soft.near(particle.position().0, 1.0) {
                 continue;
             }
-            soft.coupling
-                .attach(body, shape, GRAVITY * particle.mass().0);
+            soft.coupling.attach(body, GRAVITY * particle.mass().0);
         }
         if let Err(error) = soft.coupling.couple(&mut self.simulation) {
             self.broken = Some(format!("SOLIDE: {error:?}"));

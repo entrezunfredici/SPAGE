@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use glam::{DQuat, DVec3};
-use rayon::prelude::*;
 
 use crate::geometry::{self, Bounds, Piece};
 use crate::manifold::manifold;
@@ -351,6 +350,10 @@ fn radius(items: &[Item<'_>], body: usize) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// Premières prédictions de collision : à partir de ce nombre de paires, on les
+/// répartit sur plusieurs cœurs.
+const PARALLEL_PAIRS: usize = 512;
+
 /// Un rapprochement d'au plus `RESTING × Δv`, où `Δv` est la vitesse ajoutée par
 /// les forces en un pas, est un appui : pas de rebond.
 const RESTING: f64 = 4.0;
@@ -588,8 +591,20 @@ fn rest(
     for c in &constraints {
         c.apply(solids, c.normal * c.push + c.drag);
     }
-    let residual = iterate(solids, &mut constraints, 1e-8 * largest, iterations);
-    rebound(solids, &mut constraints, 1e-8 * largest, iterations);
+    let residual = iterate(
+        gaps.compute(),
+        solids,
+        &mut constraints,
+        1e-8 * largest,
+        iterations,
+    );
+    rebound(
+        gaps.compute(),
+        solids,
+        &mut constraints,
+        1e-8 * largest,
+        iterations,
+    );
     // Au-delà d'un millième de la vitesse gagnée par pas, l'écart est signalé.
     let converged = residual <= 1e-3 * largest;
 
@@ -752,8 +767,20 @@ fn collide(
         .iter()
         .map(|c| c.relative(solids).length())
         .fold(0.0, f64::max);
-    iterate(solids, &mut constraints, 1e-13 * fastest, ITERATIONS);
-    rebound(solids, &mut constraints, 1e-13 * fastest, ITERATIONS);
+    iterate(
+        gaps.compute(),
+        solids,
+        &mut constraints,
+        1e-13 * fastest,
+        ITERATIONS,
+    );
+    rebound(
+        gaps.compute(),
+        solids,
+        &mut constraints,
+        1e-13 * fastest,
+        ITERATIONS,
+    );
     for body in [a, b] {
         let later = forced[body] * (1.0 - now);
         solids[body].velocity += later;
@@ -806,11 +833,12 @@ fn sweep(
     let pairs = candidates(items, solids, &boxes);
     let look = |&pair: &(usize, usize)| predict(items, solids, &tracks, &resting, pair, 0.0);
     // En dessous, réveiller les threads coûte plus que le calcul.
-    let first: Vec<Event> = if pairs.len() < 512 {
-        pairs.iter().filter_map(look).collect()
-    } else {
-        pairs.par_iter().with_min_len(64).filter_map(look).collect()
-    };
+    let first: Vec<Event> = gaps
+        .compute()
+        .map_from(PARALLEL_PAIRS, pairs.len(), |i| look(&pairs[i]))
+        .into_iter()
+        .flatten()
+        .collect();
     let mut queue: BinaryHeap<Reverse<Event>> = first.into_iter().map(Reverse).collect();
 
     let mut jam = Jam {
@@ -1035,8 +1063,13 @@ fn unjam(
             .map(|s| s.velocity.length())
             .fold(0.0, f64::max);
         let speed = fastest.max(1.0);
-        residual =
-            iterate_useful(solids, &mut constraints, JAM_ACCURACY * speed, ITERATIONS) / speed;
+        residual = iterate_useful(
+            gaps.compute(),
+            solids,
+            &mut constraints,
+            JAM_ACCURACY * speed,
+            ITERATIONS,
+        ) / speed;
         for c in constraints.iter().filter(|c| c.push > 0.0) {
             moved[c.a] = true;
             moved[c.b] = true;

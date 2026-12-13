@@ -1,12 +1,9 @@
 //! Impulsions de contact avec rotation et frottement de Coulomb.
 //! Voir `.agents/knowledge/physics/mechanics/contacts.md`.
 
-use std::sync::OnceLock;
-
 use glam::{DMat3, DQuat, DVec3};
-use rayon::prelude::*;
 
-use crate::Collider;
+use crate::{Collider, Compute};
 
 /// Corps vu par la résolution. Un corps fixe a une masse inverse nulle.
 #[derive(Clone)]
@@ -246,24 +243,24 @@ const WORTH: usize = 20_000;
 /// donc résolus **exactement** ([`refine`]), puis Gauss-Seidel reprend pour
 /// les bornes et le frottement.
 pub(crate) fn iterate(
+    compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     tolerance: f64,
     limit: usize,
 ) -> f64 {
-    let cores = cores();
-    let mut change = iterate_on(solids, constraints, tolerance, limit.min(BURST), cores);
+    let mut change = iterate_on(compute, solids, constraints, tolerance, limit.min(BURST));
     let mut spent = BURST;
     let mut refined = 0;
     while change > tolerance && spent < limit {
         // La résolution exacte coûte cher : on s'en sert tant qu'elle avance.
         if refined == REFINES || !refine(solids, constraints) {
-            return iterate_on(solids, constraints, tolerance, limit - spent, cores);
+            return iterate_on(compute, solids, constraints, tolerance, limit - spent);
         }
         refined += 1;
         let burst = BURST.min(limit - spent);
         let before = change;
-        change = iterate_on(solids, constraints, tolerance, burst, cores);
+        change = iterate_on(compute, solids, constraints, tolerance, burst);
         spent += burst;
         if change > 0.5 * before {
             refined = REFINES;
@@ -472,27 +469,22 @@ fn solve_dense(
     rhs.iter().all(|d| d.is_finite()).then_some(rhs)
 }
 
-fn cores() -> usize {
-    static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
-}
-
 fn iterate_on(
+    compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     tolerance: f64,
     limit: usize,
-    cores: usize,
 ) -> f64 {
     let prepared: Vec<Prepared> = constraints.iter().map(|c| c.prepare(solids)).collect();
     let mut change = 0.0;
     let remaining = limit.saturating_sub(ALONE);
-    let split = cores > 1 && constraints.len().saturating_mul(remaining) >= WORTH;
+    let split = compute.threads() > 1 && constraints.len().saturating_mul(remaining) >= WORTH;
     for pass in 0..limit {
         if split && pass == ALONE {
             let mut islands = islands(solids, constraints, &prepared);
             if islands.len() > 1 {
-                share(&mut islands, tolerance, limit);
+                share(compute, &mut islands, tolerance, limit);
                 change = islands.iter().map(|i| i.change).fold(0.0, f64::max);
                 for island in islands {
                     island.write_back(solids, constraints);
@@ -611,12 +603,12 @@ fn islands(solids: &[Solid], constraints: &[Constraint], prepared: &[Prepared]) 
 /// Chaque îlot avance jusqu'à son premier passage convergé à partir de la cible ;
 /// la cible devient le plus avancé, et ceux qui sont restés derrière
 /// reprennent. Aucun îlot ne peut dépasser le passage d'arrêt commun.
-fn share(islands: &mut [Island], tolerance: f64, limit: usize) {
+fn share(compute: &Compute, islands: &mut [Island], tolerance: f64, limit: usize) {
     let mut target = ALONE + 1;
     loop {
-        islands
-            .par_iter_mut()
-            .for_each(|island| island.advance(target, tolerance, limit));
+        compute.for_each_mut_from(2, islands, |_, island| {
+            island.advance(target, tolerance, limit);
+        });
         let reached = islands.iter().map(|i| i.passes).max().unwrap_or(target);
         let together = islands.iter().all(|i| i.passes == reached);
         if together {
@@ -646,6 +638,7 @@ const SHARED: usize = 64;
 /// commun sont résolus séparément, sur plusieurs cœurs : le résultat ne dépend
 /// pas de leur nombre.
 pub(crate) fn iterate_useful(
+    compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     accuracy: f64,
@@ -667,7 +660,7 @@ pub(crate) fn iterate_useful(
         );
     };
     if large > 1 {
-        islands.par_iter_mut().for_each(solve);
+        compute.for_each_mut_from(2, &mut islands, |_, island| solve(island));
     } else {
         islands.iter_mut().for_each(solve);
     }
@@ -760,6 +753,7 @@ fn useful(
 /// `v⁺ = -e v⁻` ; à plusieurs points, contrairement à viser `-e v⁻` en chacun,
 /// cela ne crée pas d'énergie.
 pub(crate) fn rebound(
+    compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     tolerance: f64,
@@ -780,7 +774,7 @@ pub(crate) fn rebound(
         c.push = 0.0;
         c.drag = DVec3::ZERO;
     }
-    iterate(solids, constraints, tolerance, limit);
+    iterate(compute, solids, constraints, tolerance, limit);
     for (c, (push, drag)) in constraints.iter_mut().zip(kept) {
         c.push += push * (1.0 + c.restitution);
         c.drag += drag;
@@ -871,10 +865,10 @@ mod tests {
         };
         for friction in [0.0, 0.5] {
             let (mut all, mut every) = piles(&[4, 6, 3, 5, 2], friction);
-            iterate_on(&mut all, &mut every, 0.0, 4_000, 1);
+            iterate_on(&Compute::serial(), &mut all, &mut every, 0.0, 4_000);
             let allowed = f64::max(1e-3, missing(&all, &every));
             let (mut solids, mut constraints) = piles(&[4, 6, 3, 5, 2], friction);
-            let worst = iterate_useful(&mut solids, &mut constraints, 1e-3, 4_000);
+            let worst = iterate_useful(&Compute::new(), &mut solids, &mut constraints, 1e-3, 4_000);
             let lack = missing(&solids, &constraints);
             assert_eq!(worst.to_bits(), lack.to_bits());
             assert!(lack <= allowed, "{friction} : {lack} pour {allowed}");
@@ -885,7 +879,7 @@ mod tests {
             );
             // Même résultat, groupe par groupe ou d'un seul tenant.
             let (mut again, mut repeated) = piles(&[4, 6, 3, 5, 2], friction);
-            iterate_useful(&mut again, &mut repeated, 1e-3, 4_000);
+            iterate_useful(&Compute::new(), &mut again, &mut repeated, 1e-3, 4_000);
             assert_eq!(bits(&again, &repeated), bits(&solids, &constraints));
         }
     }
@@ -905,11 +899,23 @@ mod tests {
             (easy, 0.0, 1e-6, 4_000),
         ] {
             let (mut alone, mut alone_c) = piles(heights, friction);
-            let expected = iterate_on(&mut alone, &mut alone_c, tolerance, limit, 1);
+            let expected = iterate_on(
+                &Compute::serial(),
+                &mut alone,
+                &mut alone_c,
+                tolerance,
+                limit,
+            );
             assert!(alone_c.len() * (limit - ALONE) >= WORTH);
             for cores in [2, 3, 8] {
                 let (mut solids, mut constraints) = piles(heights, friction);
-                let found = iterate_on(&mut solids, &mut constraints, tolerance, limit, cores);
+                let found = iterate_on(
+                    &Compute::with_threads(cores).unwrap(),
+                    &mut solids,
+                    &mut constraints,
+                    tolerance,
+                    limit,
+                );
                 assert_eq!(found.to_bits(), expected.to_bits(), "{tolerance} {limit}");
                 assert_eq!(bits(&solids, &constraints), bits(&alone, &alone_c));
             }

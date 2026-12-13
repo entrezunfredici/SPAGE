@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use glam::{DMat3, DQuat, DVec3};
 
+use crate::Compute;
 use crate::balance::{self, Motion};
 use crate::contact::{self, Cache, ContactImpulse, Effort, Log};
 use crate::joint::{self, Pin, Rigid, Target};
@@ -165,6 +166,12 @@ impl Simulation {
             pins: Vec::new(),
             hinges: Vec::new(),
         })
+    }
+
+    /// Politique de calcul parallèle (tous les cœurs par défaut). Les résultats ne
+    /// dépendent pas du nombre de fils.
+    pub fn set_compute(&mut self, compute: Compute) {
+        self.gaps.set_compute(compute);
     }
 
     /// Méthode d'intégration en cours.
@@ -513,6 +520,11 @@ impl Simulation {
         spin.momentum = inertia * angular_velocity;
         self.world.set_spin(id, Some(spin));
         Ok(())
+    }
+
+    /// Forme d'un corps (mobile ou fixe), si elle en a une.
+    pub fn shape(&self, id: BodyId) -> Option<Arc<dyn Shape>> {
+        self.world.shape(id)
     }
 
     /// Rotation d'un corps mobile, ou `None` s'il ne tourne pas.

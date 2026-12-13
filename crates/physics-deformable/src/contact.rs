@@ -7,14 +7,113 @@
 //! crée pas d'énergie. Les obstacles ne bougent pas : pas de réaction sur un
 //! corps rigide mobile (voir la fiche).
 
+use std::collections::HashMap;
+
 use glam::{DQuat, DVec3};
 
 use crate::DeformableError;
+use crate::mesh::TetMesh;
 use crate::rigid::RigidBody;
 use crate::solve::{Scheme, Solid, State};
 
+/// Pénétration (m) sous laquelle un point de face n'est pas pénalisé : un point
+/// posé sur la surface par l'ensemble actif des sommets y est à l'arrondi près, et
+/// basculerait d'une itération de Newton à l'autre.
+const PENALTY_DEAD_ZONE: f64 = 1e-9;
+
+/// Raideur de pénalité des faces par défaut : `FACE_STIFFNESS_FACTOR · E / h`
+/// (N/m³). Point de départ (10 à 100 selon l'assistant de recherche, sans source)
+/// à calibrer : voir la fiche.
+const FACE_STIFFNESS_FACTOR: f64 = 10.0;
+
 /// Tours d'ensemble actif au plus par pas.
 const CONTACT_ROUNDS: usize = 12;
+
+/// Point d'échantillonnage d'une face de bord : barycentres sur ses trois sommets
+/// et part de la surface de la face (règle de Gauss à trois points, ordre 2).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    pub(crate) nodes: [usize; 3],
+    pub(crate) weights: [f64; 3],
+    /// Surface représentée (m²), au repos.
+    pub(crate) area: f64,
+}
+
+/// Écart d'un point d'échantillonnage à une surface, linéarisé au début du pas :
+/// `g(p) = offset + normal · p` (plan tangent à la surface de fin de pas, au point
+/// le plus proche du point de départ). Normale gelée pendant le pas, comme celle
+/// des sommets tenus : la pénalité est alors linéaire par morceaux et la rigidité
+/// de Newton exacte.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Gap {
+    pub(crate) surface: usize,
+    pub(crate) normal: DVec3,
+    pub(crate) offset: f64,
+    /// Raideur totale (N/m) au-delà de laquelle la surface ne peut pas être tenue
+    /// par pénalité : voir [`BODY_STIFFNESS_LIMIT`].
+    pub(crate) cap: f64,
+}
+
+/// Point d'échantillonnage en pénétration d'une surface.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PenaltyContact {
+    pub(crate) sample: usize,
+    /// Surface touchée (indice dans la liste des surfaces).
+    pub(crate) surface: usize,
+    /// Normale sortante de la surface.
+    pub(crate) normal: DVec3,
+    /// Raideur du point : `κ · surface représentée` (N/m).
+    pub(crate) stiffness: f64,
+    /// Pénétration (m, `> 0`).
+    pub(crate) depth: f64,
+}
+
+/// Faces de bord d'un maillage (celles qui n'appartiennent qu'à un tétraèdre),
+/// trois points de Gauss par face, et la raideur de pénalité par défaut `FACE_STIFFNESS_FACTOR · E / h`
+/// (`h = √(2 S)`, `S` : surface moyenne d'une face).
+pub(crate) fn face_samples(mesh: &TetMesh, young: f64) -> (Vec<Sample>, f64) {
+    let mut faces: HashMap<[usize; 3], usize> = HashMap::new();
+    for tet in mesh.tets() {
+        for skip in 0..4 {
+            let mut face: Vec<usize> = (0..4).filter(|k| *k != skip).map(|k| tet[k]).collect();
+            face.sort_unstable();
+            *faces.entry([face[0], face[1], face[2]]).or_insert(0) += 1;
+        }
+    }
+    let mut boundary: Vec<[usize; 3]> = faces
+        .into_iter()
+        .filter_map(|(face, count)| (count == 1).then_some(face))
+        .collect();
+    boundary.sort_unstable();
+    let rest = mesh.rest();
+    let corner = [
+        [2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0],
+        [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0],
+        [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0],
+    ];
+    let mut samples = Vec::with_capacity(3 * boundary.len());
+    let mut total = 0.0;
+    for face in &boundary {
+        let area = 0.5
+            * (rest[face[1]] - rest[face[0]])
+                .cross(rest[face[2]] - rest[face[0]])
+                .length();
+        total += area;
+        for weights in corner {
+            samples.push(Sample {
+                nodes: *face,
+                weights,
+                area: area / 3.0,
+            });
+        }
+    }
+    let stiffness = if boundary.is_empty() || total <= 0.0 {
+        0.0
+    } else {
+        FACE_STIFFNESS_FACTOR * young / (2.0 * total / boundary.len() as f64).sqrt()
+    };
+    (samples, stiffness)
+}
 
 /// Obstacle rigide fixe.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -203,6 +302,8 @@ struct Motion {
     angular: DVec3,
     /// Centre au début du pas (pour la vitesse d'un point de la surface).
     start: DVec3,
+    /// Masse du corps (kg).
+    mass: f64,
 }
 
 impl Motion {
@@ -234,7 +335,93 @@ const WARM_PASSES: usize = 12;
 /// Itérations au plus du couplage avec les corps rigides.
 const BODY_ITERATIONS: usize = 80;
 
+/// Plafond de la raideur de contact d'un corps, en `m / h²` : au-delà, un pas de
+/// temps contient moins d'une demi-période du ressort que forment le corps et la
+/// surface.
+const BODY_STIFFNESS_LIMIT: f64 = 0.25;
+
+fn gaps_cap(gaps: &[Option<Gap>], sample: usize) -> f64 {
+    gaps[sample].map_or(f64::INFINITY, |g| g.cap)
+}
+
 impl Solid {
+    /// Écart linéarisé de chaque point d'échantillonnage à la surface la plus
+    /// proche, pour les positions de départ `x` (voir [`Gap`]).
+    pub(crate) fn face_gaps(
+        &self,
+        x: &[DVec3],
+        surfaces: &[Obstacle],
+        caps: &[f64],
+    ) -> Vec<Option<Gap>> {
+        self.samples
+            .iter()
+            .map(|sample| {
+                let point: DVec3 = sample
+                    .nodes
+                    .iter()
+                    .zip(&sample.weights)
+                    .map(|(node, w)| x[*node] * *w)
+                    .sum();
+                surfaces
+                    .iter()
+                    .enumerate()
+                    .map(|(k, s)| (k, s.signed_distance(point)))
+                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                    .map(|(surface, (distance, normal))| Gap {
+                        surface,
+                        normal,
+                        offset: distance - normal.dot(point),
+                        cap: caps[surface],
+                    })
+            })
+            .collect()
+    }
+
+    /// Points d'échantillonnage en pénétration, pour les positions `x`.
+    pub(crate) fn penalty_contacts(
+        &self,
+        x: &[DVec3],
+        gaps: &[Option<Gap>],
+    ) -> Vec<PenaltyContact> {
+        let mut touching = Vec::new();
+        for (index, (sample, gap)) in self.samples.iter().zip(gaps).enumerate() {
+            let Some(gap) = gap else { continue };
+            let point: DVec3 = sample
+                .nodes
+                .iter()
+                .zip(&sample.weights)
+                .map(|(node, w)| x[*node] * *w)
+                .sum();
+            let distance = gap.offset + gap.normal.dot(point);
+            if distance < -PENALTY_DEAD_ZONE {
+                touching.push(PenaltyContact {
+                    sample: index,
+                    surface: gap.surface,
+                    normal: gap.normal,
+                    stiffness: self.face_stiffness * sample.area,
+                    depth: -distance,
+                });
+            }
+        }
+        // Un corps léger ne tient pas sur un ressort plus raide que `m / h²` : le
+        // point fixe sur ses vitesses diverge. La raideur totale d'une surface est
+        // donc plafonnée (le corps s'enfonce un peu plus, de `g h²` au repos).
+        let mut total: Vec<f64> = Vec::new();
+        for c in &touching {
+            if total.len() <= c.surface {
+                total.resize(c.surface + 1, 0.0);
+            }
+            total[c.surface] += c.stiffness;
+        }
+        for c in &mut touching {
+            let cap = gaps_cap(gaps, c.sample);
+            if total[c.surface] > cap {
+                c.stiffness *= cap / total[c.surface];
+            }
+        }
+        touching
+    }
+
     /// Avance l'état d'un pas **en tenant compte des contacts dans la résolution** :
     /// un sommet en contact est maintenu sur la surface pendant l'itération de
     /// Newton (ensemble actif), ce qui reste stable pour un solide raide et un
@@ -332,6 +519,7 @@ impl Solid {
                     velocity: v,
                     angular: w,
                     start: b.center,
+                    mass: b.mass,
                 });
             }
             let pass = self.contact_pass(
@@ -443,6 +631,20 @@ impl Solid {
             })
             .collect();
         let started: Vec<bool> = active.iter().map(Option::is_some).collect();
+        let ends: Vec<Obstacle> = surfaces.iter().map(|s| s.end).collect();
+        let gaps = if self.face_stiffness > 0.0 {
+            let caps: Vec<f64> = surfaces
+                .iter()
+                .map(|s| {
+                    s.body.map_or(f64::INFINITY, |k| {
+                        BODY_STIFFNESS_LIMIT * motions[k].mass / (h * h)
+                    })
+                })
+                .collect();
+            self.face_gaps(&state.positions, &ends, &caps)
+        } else {
+            Vec::new()
+        };
         let mut result = None;
         let mut reactions = Vec::new();
         let mut warm = warm.map(<[DVec3]>::to_vec);
@@ -452,8 +654,16 @@ impl Solid {
                 .iter()
                 .map(|a| a.map(|a| (a.normal, a.shift)))
                 .collect();
-            let forces =
-                self.step_constrained(&mut trial, loads, fixed, h, scheme, &held, warm.as_deref())?;
+            let forces = self.step_constrained(
+                &mut trial,
+                loads,
+                fixed,
+                h,
+                scheme,
+                &held,
+                warm.as_deref(),
+                (!gaps.is_empty()).then_some(&gaps[..]),
+            )?;
             warm = Some(trial.positions.clone());
             let scale = forces.iter().map(|f| f.length()).fold(0.0, f64::max);
             let mut changed = false;
@@ -517,7 +727,55 @@ impl Solid {
             }
         }
         // Dernière correction de position (sommets entrés dans un obstacle).
-        let ends: Vec<Obstacle> = surfaces.iter().map(|s| s.end).collect();
+        // Faces (pénalité) : poussée normale `κ S · pénétration`, et frottement de
+        // Coulomb sur la vitesse tangentielle du point d'échantillonnage, borné par
+        // `μ J` (`J` : impulsion normale du pas) comme pour les sommets tenus. La
+        // vitesse retirée au point est répartie sur les trois sommets (poids
+        // barycentriques) ; les corps reçoivent l'opposé.
+        if !gaps.is_empty() {
+            for c in self.penalty_contacts(&next.positions, &gaps) {
+                let sample = self.samples[c.sample];
+                let point: DVec3 = sample
+                    .nodes
+                    .iter()
+                    .zip(&sample.weights)
+                    .map(|(node, w)| next.positions[*node] * *w)
+                    .sum();
+                let push = c.stiffness * c.depth * h;
+                let mut on_solid = c.normal * push;
+                if friction > 0.0 {
+                    let velocity: DVec3 = sample
+                        .nodes
+                        .iter()
+                        .zip(&sample.weights)
+                        .map(|(node, w)| next.velocities[*node] * *w)
+                        .sum();
+                    let relative = velocity - speed_of(c.surface, point);
+                    let tangential = relative - c.normal * relative.dot(c.normal);
+                    let speed = tangential.length();
+                    if speed > 0.0 {
+                        // Masse vue par le point : `1 / Σ wᵢ² / mᵢ`.
+                        let effective = 1.0
+                            / sample
+                                .nodes
+                                .iter()
+                                .zip(&sample.weights)
+                                .map(|(node, w)| w * w / masses[*node])
+                                .sum::<f64>();
+                        let removed = (friction * push / effective).min(speed);
+                        let impulse = -tangential * (effective * removed / speed);
+                        for (node, w) in sample.nodes.iter().zip(&sample.weights) {
+                            next.velocities[*node] += impulse * (*w / masses[*node]);
+                        }
+                        on_solid += impulse;
+                    }
+                }
+                if let Some(k) = surfaces[c.surface].body {
+                    impulses[k].0 -= on_solid;
+                    impulses[k].1 -= (point - ends[c.surface].center()).cross(on_solid);
+                }
+            }
+        }
         self.collide(&mut next, &ends, friction, 0.0)?;
         let touching = active.iter().filter(|a| a.is_some()).count();
         Ok(Pass {

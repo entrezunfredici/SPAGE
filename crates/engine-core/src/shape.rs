@@ -13,6 +13,36 @@ use glam::{DMat3, DQuat, DVec3};
 use crate::SimulationError;
 use crate::mass::{self, MassProperties};
 
+/// Forme simple décrite par ses dimensions : celles que les autres modules
+/// (solide déformable, rendu) savent reconstruire sans connaître le trait [`Shape`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Primitive {
+    /// Boule pleine.
+    Sphere {
+        /// Rayon (m).
+        radius: f64,
+    },
+    /// Capsule d'axe `z` : segment `[−l, l]` élargi du rayon.
+    Capsule {
+        /// Demi-longueur du segment, hors calottes (m).
+        half_length: f64,
+        /// Rayon (m).
+        radius: f64,
+    },
+    /// Cylindre plein d'axe `z`.
+    Cylinder {
+        /// Demi-hauteur (m).
+        half_height: f64,
+        /// Rayon (m).
+        radius: f64,
+    },
+    /// Pavé droit aligné sur les axes de la forme.
+    Box {
+        /// Demi-côtés (m).
+        half: DVec3,
+    },
+}
+
 /// Forme d'un corps, centrée sur sa position. Dimensions en mètres.
 pub trait Shape: Debug + Send + Sync {
     /// Point du cœur convexe le plus éloigné dans cette direction, relatif au
@@ -28,6 +58,12 @@ pub trait Shape: Debug + Send + Sync {
 
     /// Normale unitaire, si la forme est un plan infini.
     fn plane_normal(&self) -> Option<DVec3> {
+        None
+    }
+
+    /// Description par dimensions, si la forme est une boule, une capsule, un
+    /// cylindre ou un pavé.
+    fn primitive(&self) -> Option<Primitive> {
         None
     }
 
@@ -119,6 +155,12 @@ impl Sphere {
 }
 
 impl Shape for Sphere {
+    fn primitive(&self) -> Option<Primitive> {
+        Some(Primitive::Sphere {
+            radius: self.radius,
+        })
+    }
+
     fn support(&self, _direction: DVec3) -> Option<DVec3> {
         Some(DVec3::ZERO)
     }
@@ -157,6 +199,10 @@ impl Cuboid {
 }
 
 impl Shape for Cuboid {
+    fn primitive(&self) -> Option<Primitive> {
+        Some(Primitive::Box { half: self.half })
+    }
+
     fn support(&self, direction: DVec3) -> Option<DVec3> {
         Some(corner(direction, self.half))
     }
@@ -202,6 +248,13 @@ impl Capsule {
 }
 
 impl Shape for Capsule {
+    fn primitive(&self) -> Option<Primitive> {
+        Some(Primitive::Capsule {
+            half_length: self.half_length,
+            radius: self.radius,
+        })
+    }
+
     fn support(&self, direction: DVec3) -> Option<DVec3> {
         Some(DVec3::new(0.0, 0.0, self.half_length.copysign(direction.z)))
     }
@@ -255,6 +308,13 @@ impl Cylinder {
 }
 
 impl Shape for Cylinder {
+    fn primitive(&self) -> Option<Primitive> {
+        Some(Primitive::Cylinder {
+            half_height: self.half_height,
+            radius: self.radius,
+        })
+    }
+
     fn support(&self, direction: DVec3) -> Option<DVec3> {
         let side = DVec3::new(direction.x, direction.y, 0.0).normalize_or_zero() * self.radius;
         Some(side + DVec3::new(0.0, 0.0, self.half_height.copysign(direction.z)))
@@ -415,6 +475,15 @@ impl Compound {
 }
 
 impl Shape for Compound {
+    /// Seulement pour une pièce unique au centre du corps : un assemblage n'a pas
+    /// de description par dimensions seules.
+    fn primitive(&self) -> Option<Primitive> {
+        match self.parts.as_slice() {
+            [part] if part.offset.length_squared() <= 1e-24 => part.shape.primitive(),
+            _ => None,
+        }
+    }
+
     fn parts(&self) -> &[Part] {
         &self.parts
     }
@@ -451,6 +520,19 @@ impl Oriented {
 }
 
 impl Shape for Oriented {
+    /// Seulement si la rotation est l'identité : une pièce tournée n'a pas de
+    /// description par dimensions seules.
+    fn primitive(&self) -> Option<Primitive> {
+        let identity = self
+            .rotation
+            .x
+            .abs()
+            .max(self.rotation.y.abs())
+            .max(self.rotation.z.abs())
+            <= 1e-12;
+        identity.then(|| self.shape.primitive()).flatten()
+    }
+
     fn support(&self, direction: DVec3) -> Option<DVec3> {
         let local = self.rotation.inverse() * direction;
         self.shape.support(local).map(|point| self.rotation * point)

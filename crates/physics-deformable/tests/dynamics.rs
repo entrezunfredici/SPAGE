@@ -288,3 +288,92 @@ fn rayleigh_damping_makes_the_energy_decay_at_the_modal_rate() {
         "β : {measured} contre {expected} (ω = {omega})"
     );
 }
+
+/// Forces et pas sur un gros maillage : le calcul parallèle donne les mêmes bits
+/// que le calcul en série, et va plus vite (mesure affichée, non testée).
+#[test]
+fn the_parallel_solid_gives_the_same_bits_as_the_serial_one() {
+    use engine_core::Compute;
+    use std::time::Instant;
+    let size = DVec3::new(1.0, 1.0, 1.0);
+    let build = |compute: Compute| {
+        let mesh = TetMesh::block(size, (16, 16, 16)).unwrap();
+        Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap()).with_compute(compute)
+    };
+    let serial = build(Compute::serial());
+    let parallel = build(Compute::new());
+    let mut a = serial.rest_state();
+    let mut b = parallel.rest_state();
+    // Une déformation quelconque pour que les forces soient non nulles.
+    for (k, p) in a.positions.iter_mut().enumerate() {
+        *p += DVec3::new(
+            (k as f64 * 0.7).sin(),
+            (k as f64 * 1.3).cos(),
+            (k as f64 * 0.3).sin(),
+        ) * 1e-3;
+    }
+    b.positions.clone_from(&a.positions);
+    let t = Instant::now();
+    let fa = serial.forces(&a.positions).unwrap();
+    let serial_time = t.elapsed();
+    let t = Instant::now();
+    let fb = parallel.forces(&b.positions).unwrap();
+    let parallel_time = t.elapsed();
+    assert!(
+        fa.iter()
+            .zip(&fb)
+            .all(|(x, y)| x.to_array().map(f64::to_bits) == y.to_array().map(f64::to_bits))
+    );
+    eprintln!(
+        "forces ({} tétraèdres) : série {serial_time:?}, parallèle {parallel_time:?}",
+        serial.mesh().tets().len()
+    );
+    // Un pas complet : mêmes positions au bit près.
+    let loads = vec![DVec3::new(0.0, 0.0, -9.81 * 1000.0 / 4913.0); a.positions.len()];
+    let fixed: Vec<(usize, [bool; 3])> = (0..a.positions.len())
+        .filter(|&i| a.positions[i].z < 1e-9)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let t = Instant::now();
+    serial
+        .step(&mut a, &loads, &fixed, 1e-3, Scheme::BackwardEuler)
+        .unwrap();
+    let serial_step = t.elapsed();
+    let t = Instant::now();
+    parallel
+        .step(&mut b, &loads, &fixed, 1e-3, Scheme::BackwardEuler)
+        .unwrap();
+    let parallel_step = t.elapsed();
+    eprintln!("pas : série {serial_step:?}, parallèle {parallel_step:?}");
+    assert!(
+        a.positions
+            .iter()
+            .zip(&b.positions)
+            .all(|(x, y)| x.to_array().map(f64::to_bits) == y.to_array().map(f64::to_bits))
+    );
+}
+
+#[test]
+#[ignore = "mesure"]
+fn step_time_by_thread_count() {
+    use engine_core::Compute;
+    use std::time::Instant;
+    for threads in [1usize, 2, 4, 8, 16] {
+        let mesh = TetMesh::block(DVec3::new(1.0, 1.0, 1.0), (16, 16, 16)).unwrap();
+        let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap())
+            .with_compute(Compute::with_threads(threads).unwrap());
+        let mut state = solid.rest_state();
+        let loads = vec![DVec3::new(0.0, 0.0, -2.0); state.positions.len()];
+        let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+            .filter(|&i| state.positions[i].z < 1e-9)
+            .map(|i| (i, [true; 3]))
+            .collect();
+        let t = Instant::now();
+        for _ in 0..3 {
+            solid
+                .step(&mut state, &loads, &fixed, 1e-3, Scheme::BackwardEuler)
+                .unwrap();
+        }
+        eprintln!("{threads:2} fils : {:?} par pas", t.elapsed() / 3);
+    }
+}

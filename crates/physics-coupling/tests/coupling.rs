@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    BodyId, Collider, Cuboid, DVec3, ForceModel, Integrator, Particle, Simulation, Sphere,
+    BodyId, Collider, ConvexHull, Cuboid, DVec3, ForceModel, Integrator, Particle, Simulation,
+    Sphere,
 };
-use physics_coupling::Coupling;
-use physics_deformable::{BodyShape, Material, Solid, TetMesh};
+use physics_coupling::{Coupling, CouplingError};
+use physics_deformable::{Material, Solid, TetMesh};
 use physics_dynamics::UniformGravity;
 
 const G: f64 = 9.81;
@@ -56,7 +57,7 @@ fn a_box_of_the_simulation_rests_on_a_deformable_column() {
             Collider::new(Arc::new(Cuboid::new(half).unwrap()), 0.0).unwrap(),
         )
         .unwrap();
-    coupling.attach(id, BodyShape::Box { half }, DVec3::new(0.0, 0.0, -mass * G));
+    coupling.attach(id, DVec3::new(0.0, 0.0, -mass * G));
     for _ in 0..200 {
         coupling.advance(&mut simulation).unwrap();
     }
@@ -86,7 +87,7 @@ fn a_ball_of_the_simulation_hitting_a_free_block_conserves_momentum() {
             Collider::new(Arc::new(Sphere::new(0.1).unwrap()), 0.0).unwrap(),
         )
         .unwrap();
-    coupling.attach(id, BodyShape::Sphere { radius: 0.1 }, DVec3::ZERO);
+    coupling.attach(id, DVec3::ZERO);
     let total = |coupling: &Coupling, simulation: &Simulation| {
         coupling.solid.momentum(&coupling.state) + 5.0 * simulation.body(id).unwrap().velocity().0
     };
@@ -125,7 +126,7 @@ fn a_sleeping_simulation_keeps_the_coupled_body_on_the_solid() {
     simulation.use_sleeping();
     let half = DVec3::new(0.15, 0.15, 0.1);
     simulation.set_collider(id, box_collider(half)).unwrap();
-    coupling.attach(id, BodyShape::Box { half }, DVec3::new(0.0, 0.0, -mass * G));
+    coupling.attach(id, DVec3::new(0.0, 0.0, -mass * G));
     for _ in 0..300 {
         coupling.advance(&mut simulation).unwrap();
     }
@@ -156,7 +157,7 @@ fn two_boxes_stacked_on_the_column_press_it_by_their_total_weight() {
     let high = simulation.add_body(particle, gravity(G)).unwrap();
     simulation.set_collider(high, box_collider(half)).unwrap();
     let carried = DVec3::new(0.0, 0.0, -(mass + upper) * G);
-    coupling.attach(low, BodyShape::Box { half }, carried);
+    coupling.attach(low, carried);
     for _ in 0..400 {
         coupling.advance(&mut simulation).unwrap();
     }
@@ -187,14 +188,7 @@ fn a_cylinder_rests_on_the_column_and_a_wrong_integrator_is_refused() {
             .unwrap(),
         )
         .unwrap();
-    coupling.attach(
-        id,
-        BodyShape::Cylinder {
-            half_height: 0.1,
-            radius: 0.15,
-        },
-        DVec3::new(0.0, 0.0, -mass * G),
-    );
+    coupling.attach(id, DVec3::new(0.0, 0.0, -mass * G));
     for _ in 0..200 {
         coupling.advance(&mut simulation).unwrap();
     }
@@ -262,7 +256,7 @@ fn a_structures_piece_rests_on_a_deformable_column() {
         .map(|m| DVec3::new(0.0, 0.0, -m * G))
         .collect();
     coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
-    coupling.attach(id, BodyShape::Box { half }, DVec3::new(0.0, 0.0, -mass * G));
+    coupling.attach(id, DVec3::new(0.0, 0.0, -mass * G));
     for _ in 0..200 {
         coupling.couple(&mut simulation).unwrap();
         structures.step(&mut simulation).unwrap();
@@ -274,4 +268,34 @@ fn a_structures_piece_rests_on_a_deformable_column() {
         (sunk - expected).abs() <= 0.05 * expected,
         "{sunk} m contre {expected} m"
     );
+}
+
+#[test]
+fn a_body_without_a_simple_shape_is_refused() {
+    let mut coupling = solid(DVec3::new(0.2, 0.2, 1.0), (1, 1, 2), 1e9);
+    coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+    // Sans forme : rien à présenter au solide.
+    let (mut simulation, id) = simulation(10.0, DVec3::new(0.1, 0.1, 2.0), DVec3::ZERO, G);
+    coupling.attach(id, DVec3::ZERO);
+    assert!(matches!(
+        coupling.couple(&mut simulation),
+        Err(CouplingError::Body(_))
+    ));
+    // Une forme convexe sans description par dimensions : refusée de même.
+    let points = vec![
+        DVec3::new(-0.1, -0.1, -0.1),
+        DVec3::new(0.1, -0.1, -0.1),
+        DVec3::new(0.0, 0.1, -0.1),
+        DVec3::new(0.0, 0.0, 0.1),
+    ];
+    simulation
+        .set_collider(
+            id,
+            Collider::new(Arc::new(ConvexHull::new(points).unwrap()), 0.0).unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        coupling.couple(&mut simulation),
+        Err(CouplingError::Body(_))
+    ));
 }

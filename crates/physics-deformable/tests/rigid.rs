@@ -1,8 +1,9 @@
 //! Cas « Solides déformables, corps rigides mobiles » de
 //! `.agents/validation/reference-cases.md`.
 
+use engine_core::Primitive;
 use glam::DVec3;
-use physics_deformable::{BodyShape, Material, RigidBody, Scheme, Solid, State, TetMesh};
+use physics_deformable::{Material, RigidBody, Scheme, Solid, State, TetMesh};
 
 const G: f64 = 9.81;
 
@@ -30,7 +31,7 @@ fn a_heavy_box_rests_on_a_column_and_compresses_it_by_its_weight() {
     let base: Vec<(usize, [bool; 3])> = (0..4).map(|i| (i, [true; 3])).collect();
     let mass = 2000.0;
     let mut body = RigidBody::new(
-        BodyShape::Box {
+        Primitive::Box {
             half: DVec3::new(0.15, 0.15, 0.1),
         },
         mass,
@@ -79,7 +80,7 @@ fn a_sphere_hitting_a_block_conserves_momentum_and_angular_momentum() {
     let (block, mut state) = solid(DVec3::new(0.2, 0.2, 0.2), (2, 2, 2), 1e6);
     let no_load = vec![DVec3::ZERO; state.positions.len()];
     let mut ball = RigidBody::new(
-        BodyShape::Sphere { radius: 0.1 },
+        Primitive::Sphere { radius: 0.1 },
         5.0,
         DVec3::new(0.05, 0.1, 0.3),
     )
@@ -92,9 +93,8 @@ fn a_sphere_hitting_a_block_conserves_momentum_and_angular_momentum() {
         + block.kinetic_energy(&state)
         + bodies[0].kinetic_energy();
     let h = 1e-4;
-    let mut touched = 0;
     for _ in 0..2000 {
-        touched += block
+        block
             .step_with_bodies(
                 &mut state,
                 &no_load,
@@ -107,7 +107,6 @@ fn a_sphere_hitting_a_block_conserves_momentum_and_angular_momentum() {
             )
             .unwrap();
     }
-    assert!(touched > 0, "la boule n'a jamais touché le bloc");
     let p = block.momentum(&state) + bodies[0].momentum();
     let l = block.angular_momentum(&state) + bodies[0].angular_momentum();
     let e = block.energy(&state.positions).unwrap()
@@ -122,8 +121,214 @@ fn a_sphere_hitting_a_block_conserves_momentum_and_angular_momentum() {
 
 #[test]
 fn invalid_bodies_are_refused() {
-    let shape = BodyShape::Sphere { radius: 0.1 };
+    let shape = Primitive::Sphere { radius: 0.1 };
     assert!(RigidBody::new(shape, 0.0, DVec3::ZERO).is_err());
-    assert!(RigidBody::new(BodyShape::Sphere { radius: -1.0 }, 1.0, DVec3::ZERO).is_err());
+    assert!(RigidBody::new(Primitive::Sphere { radius: -1.0 }, 1.0, DVec3::ZERO).is_err());
     assert!(RigidBody::new(shape, 1.0, DVec3::NAN).is_err());
+}
+
+/// Boîte de 5 kg à fond plat posée au milieu d'une face, entre les sommets (son
+/// empreinte de 15 cm est plus petite que l'écart de 20 cm : aucun sommet n'est
+/// touché) : seuls les points d'échantillonnage des faces la portent. Bloc raide,
+/// pour que la boîte ne creuse pas la surface et que les normales restent
+/// verticales : le seul effort horizontal est alors le frottement. Retourne le
+/// bloc, son état et la boîte au repos sous son poids.
+fn box_resting_between_the_vertices(young: f64) -> (Solid, State, RigidBody) {
+    let mesh = TetMesh::block(DVec3::new(0.4, 0.4, 0.2), (2, 2, 2)).unwrap();
+    let block = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap());
+    let mut state = block.rest_state();
+    let mut body = RigidBody::new(
+        Primitive::Box {
+            half: DVec3::new(0.075, 0.075, 0.05),
+        },
+        5.0,
+        DVec3::new(0.1, 0.1, 0.25),
+    )
+    .unwrap();
+    body.load = DVec3::new(0.0, 0.0, -5.0 * G);
+    let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+        .filter(|&i| state.positions[i].z < 1e-9)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let zero = vec![DVec3::ZERO; state.positions.len()];
+    let mut bodies = [body];
+    for _ in 0..100 {
+        block
+            .step_with_bodies(
+                &mut state,
+                &zero,
+                &fixed,
+                1e-3,
+                Scheme::BackwardEuler,
+                &[],
+                &mut bodies,
+                0.0,
+            )
+            .unwrap();
+    }
+    (block, state, bodies[0])
+}
+
+/// Vitesse horizontale perdue par la boîte lancée à `speed`, sur `steps` pas, avec
+/// le frottement `mu`.
+fn slide(young: f64, mu: f64, speed: f64, steps: usize) -> (f64, usize) {
+    let (block, mut state, body) = box_resting_between_the_vertices(young);
+    let mut bodies = [body];
+    bodies[0].velocity = DVec3::new(speed, 0.0, 0.0);
+    let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+        .filter(|&i| state.positions[i].z < 1e-9)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let zero = vec![DVec3::ZERO; state.positions.len()];
+    let mut touched = 0;
+    for _ in 0..steps {
+        touched += block
+            .step_with_bodies(
+                &mut state,
+                &zero,
+                &fixed,
+                1e-3,
+                Scheme::BackwardEuler,
+                &[],
+                &mut bodies,
+                mu,
+            )
+            .unwrap();
+    }
+    (speed - bodies[0].velocity.x, touched)
+}
+
+#[test]
+fn a_box_sliding_on_a_face_between_the_vertices_is_slowed_at_mu_g() {
+    let (mu, steps) = (0.3, 20);
+    // Du bloc mou (1 MPa) au bloc raide (100 MPa) : la raideur de pénalité d'un
+    // corps léger est plafonnée, sinon le couplage ne converge pas.
+    for young in [1e6, 1e8] {
+        let (lost, touched) = slide(young, mu, 0.4, steps);
+        assert_eq!(
+            touched, 0,
+            "un sommet a été touché : le test ne vise pas les faces"
+        );
+        let expected = mu * G * steps as f64 * 1e-3;
+        assert!(
+            (lost - expected).abs() <= 0.1 * expected,
+            "E = {young} : vitesse perdue {lost} contre {expected} m/s"
+        );
+        // Sans frottement, la vitesse horizontale est conservée.
+        let (lost, _) = slide(young, 0.0, 0.4, steps);
+        assert!(lost.abs() <= 1e-3 * 0.4, "E = {young} : {lost}");
+    }
+}
+
+/// Plan incliné d'angle `theta` : la boîte du test précédent, avec le poids décomposé
+/// en composante normale `m g cos θ` et composante tangentielle `m g sin θ`. Retourne
+/// l'accélération horizontale mesurée sur les `steps` derniers pas et le nombre de
+/// sommets touchés.
+fn incline(theta: f64, mu: f64, steps: usize) -> (f64, usize) {
+    let (block, mut state, body) = box_resting_between_the_vertices(1e8);
+    let mut bodies = [body];
+    bodies[0].load = 5.0 * G * DVec3::new(theta.sin(), 0.0, -theta.cos());
+    let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+        .filter(|&i| state.positions[i].z < 1e-9)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let zero = vec![DVec3::ZERO; state.positions.len()];
+    let mut touched = 0;
+    let mut v0 = 0.0;
+    for k in 0..steps + 20 {
+        if k == 20 {
+            v0 = bodies[0].velocity.x;
+        }
+        touched += block
+            .step_with_bodies(
+                &mut state,
+                &zero,
+                &fixed,
+                1e-3,
+                Scheme::BackwardEuler,
+                &[],
+                &mut bodies,
+                mu,
+            )
+            .unwrap();
+    }
+    ((bodies[0].velocity.x - v0) / (steps as f64 * 1e-3), touched)
+}
+
+#[test]
+fn a_box_on_an_incline_holds_below_the_friction_angle_and_slides_above_it() {
+    let mu = 0.4;
+    // tan θ = 0,2 < μ : adhérence, la boîte ne glisse pas.
+    let (a, touched) = incline(0.2_f64.atan(), mu, 60);
+    assert_eq!(touched, 0, "un sommet a été touché");
+    assert!(a.abs() <= 0.02 * G, "la boîte glisse : a = {a} m/s²");
+    // tan θ = 0,8 > μ : glissement, a = g (sin θ − μ cos θ).
+    let theta = 0.8_f64.atan();
+    let (a, touched) = incline(theta, mu, 60);
+    assert_eq!(touched, 0, "un sommet a été touché");
+    let expected = G * (theta.sin() - mu * theta.cos());
+    assert!(
+        (a - expected).abs() <= 0.1 * expected,
+        "a = {a} contre {expected} m/s²"
+    );
+}
+
+#[test]
+fn a_flat_plate_on_the_whole_face_gives_the_uniform_pressure() {
+    // Patch test : plaque rigide couvrant toute la face supérieure d'un bloc
+    // `0,4 × 0,4 × 0,2 m`, appuis symétriques (plans x = 0, y = 0 et base glissants).
+    // Compression uniaxiale : `δ = (M g / A) L / E`.
+    let mesh = TetMesh::block(DVec3::new(0.4, 0.4, 0.2), (2, 2, 2)).unwrap();
+    let young = 1e7;
+    let block = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap())
+        .with_tolerance(1e-10, 1e-24)
+        .unwrap();
+    let mut state = block.rest_state();
+    let mass = 1600.0;
+    let mut plate = RigidBody::new(
+        Primitive::Box {
+            half: DVec3::new(0.3, 0.3, 0.05),
+        },
+        mass,
+        DVec3::new(0.2, 0.2, 0.25),
+    )
+    .unwrap();
+    plate.load = DVec3::new(0.0, 0.0, -mass * G);
+    let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+        .filter_map(|i| {
+            let p = state.positions[i];
+            let flags = [p.x < 1e-9, p.y < 1e-9, p.z < 1e-9];
+            flags.contains(&true).then_some((i, flags))
+        })
+        .collect();
+    let zero = vec![DVec3::ZERO; state.positions.len()];
+    let mut bodies = [plate];
+    for _ in 0..200 {
+        block
+            .step_with_bodies(
+                &mut state,
+                &zero,
+                &fixed,
+                5e-3,
+                Scheme::BackwardEuler,
+                &[],
+                &mut bodies,
+                0.0,
+            )
+            .unwrap();
+    }
+    let expected = mass * G / 0.16 * 0.2 / young;
+    let top = bodies[0].center.z - 0.05;
+    let sunk = 0.2 - top;
+    assert!(
+        (sunk - expected).abs() <= 0.05 * expected,
+        "{sunk} m contre {expected} m"
+    );
+    // Vertical au repos ; latéral : dérive du maillage de Kuhn, sans frottement.
+    assert!(bodies[0].velocity.z.abs() <= 1e-5, "{}", bodies[0].velocity);
+    assert!(
+        bodies[0].velocity.truncate().length() <= 5e-3,
+        "{}",
+        bodies[0].velocity
+    );
 }

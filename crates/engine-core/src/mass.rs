@@ -12,6 +12,15 @@ pub struct MassProperties {
     pub inertia: DMat3,
 }
 
+/// Matrice du produit vectoriel : `skew(a) · v = a × v`.
+pub(crate) fn skew(a: DVec3) -> DMat3 {
+    DMat3::from_cols(
+        DVec3::new(0.0, a.z, -a.y),
+        DVec3::new(-a.z, 0.0, a.x),
+        DVec3::new(a.y, -a.x, 0.0),
+    )
+}
+
 /// `v vᵀ`.
 pub(crate) fn outer(v: DVec3) -> DMat3 {
     DMat3::from_cols(v * v.x, v * v.y, v * v.z)

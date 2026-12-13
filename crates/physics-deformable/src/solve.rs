@@ -2,7 +2,10 @@
 
 use glam::DVec3;
 
-use crate::element::{self, Element};
+use crate::contact::{self, Gap, PenaltyContact, Sample};
+use engine_core::Compute;
+
+use crate::element::{self, Element, Incidence};
 use crate::{DeformableError, Material, TetMesh};
 
 /// Schéma d'intégration en temps (implicite, résolu par Newton).
@@ -34,6 +37,10 @@ pub struct Solid {
     pub(crate) mesh: TetMesh,
     pub(crate) material: Material,
     pub(crate) elements: Vec<Element>,
+    /// Éléments de chaque sommet (assemblage parallèle, mêmes bits qu'en série).
+    pub(crate) incidence: Incidence,
+    /// Politique de calcul parallèle (par défaut tous les cœurs).
+    pub(crate) compute: Compute,
     /// Masse concentrée en chaque sommet (kg) : `ρ W / 4` par élément.
     pub(crate) masses: Vec<f64>,
     /// Amortissement de Rayleigh `C = α M + β K` : `(α, β)`.
@@ -41,7 +48,14 @@ pub struct Solid {
     /// Précision de Newton (pas relatif à la taille) et du gradient conjugué
     /// (résidu relatif, au carré) : voir [`Self::with_tolerance`].
     pub(crate) tolerance: (f64, f64),
+    /// Points d'échantillonnage des faces de bord, pour le contact des faces.
+    pub(crate) samples: Vec<Sample>,
+    /// Raideur de pénalité des faces (N/m³ : pression par mètre de pénétration).
+    pub(crate) face_stiffness: f64,
 }
+
+/// Préconditionneur de Jacobi du gradient conjugué.
+const PRECONDITION: bool = true;
 
 /// Itérations de Newton au plus par pas de temps.
 const STEP_NEWTON_LIMIT: usize = 30;
@@ -58,20 +72,50 @@ impl Solid {
     /// Solide de `mesh` en `material`.
     pub fn new(mesh: TetMesh, material: Material) -> Self {
         let elements = element::elements(&mesh);
+        let incidence = Incidence::new(&elements, mesh.rest.len());
         let mut masses = vec![0.0; mesh.rest.len()];
         for e in &elements {
             for &n in &e.nodes {
                 masses[n] += material.density() * e.volume / 4.0;
             }
         }
+        let (samples, face_stiffness) = contact::face_samples(&mesh, material.young());
         Self {
             mesh,
             material,
             elements,
+            incidence,
+            compute: Compute::new(),
             masses,
             damping: (0.0, 0.0),
             tolerance: (STEP_TOLERANCE, CG_TOLERANCE),
+            samples,
+            face_stiffness,
         }
+    }
+
+    /// Raideur de pénalité du contact des faces `kappa` (N/m³), `0` pour le
+    /// désactiver. Par défaut `10 E / h` (`h` : taille moyenne des faces de bord),
+    /// valeur de départ à calibrer (voir la fiche).
+    pub fn with_face_stiffness(mut self, kappa: f64) -> Result<Self, DeformableError> {
+        if !(kappa.is_finite() && kappa >= 0.0) {
+            return Err(DeformableError::InvalidInput("raideur des faces ≥ 0"));
+        }
+        self.face_stiffness = kappa;
+        Ok(self)
+    }
+
+    #[doc(hidden)]
+    pub fn face_stiffness_value(&self) -> f64 {
+        self.face_stiffness
+    }
+
+    /// Politique de calcul parallèle ([`Compute::new`] par défaut : tous les
+    /// cœurs ; [`Compute::serial`] pour les mesures de référence). Les résultats
+    /// ne dépendent pas du nombre de fils.
+    pub fn with_compute(mut self, compute: Compute) -> Self {
+        self.compute = compute;
+        self
     }
 
     /// Précision des pas de temps : `newton` (pas de Newton relatif à la taille du
@@ -139,14 +183,21 @@ impl Solid {
     /// Énergie élastique (J) pour les positions `x`.
     pub fn energy(&self, x: &[DVec3]) -> Result<f64, DeformableError> {
         self.check(x)?;
-        element::energy(&self.elements, &self.material, x)
+        element::energy(&self.elements, &self.compute, &self.material, x)
     }
 
     /// Forces élastiques (N) sur chaque sommet pour les positions `x`.
     pub fn forces(&self, x: &[DVec3]) -> Result<Vec<DVec3>, DeformableError> {
         self.check(x)?;
         let mut out = vec![DVec3::ZERO; x.len()];
-        element::forces(&self.elements, &self.material, x, &mut out)?;
+        element::forces(
+            &self.elements,
+            &self.incidence,
+            &self.compute,
+            &self.material,
+            x,
+            &mut out,
+        )?;
         Ok(out)
     }
 
@@ -198,7 +249,14 @@ impl Solid {
         let mut x = self.mesh.rest.clone();
         let mut residual = vec![DVec3::ZERO; n];
         for _ in 0..NEWTON_LIMIT {
-            let rotations = element::forces(&self.elements, &self.material, &x, &mut residual)?;
+            let rotations = element::forces(
+                &self.elements,
+                &self.incidence,
+                &self.compute,
+                &self.material,
+                &x,
+                &mut residual,
+            )?;
             for (r, load) in residual.iter_mut().zip(loads) {
                 *r += *load;
             }
@@ -206,7 +264,8 @@ impl Solid {
             if norm(&residual) <= NEWTON_TOLERANCE * scale {
                 return Ok(x);
             }
-            let step = self.conjugate_gradient(&rotations, &residual, &project, 0.0, 1.0)?;
+            let step =
+                self.conjugate_gradient(&rotations, &residual, &project, 0.0, 1.0, &[], &mut None)?;
             for (p, d) in x.iter_mut().zip(&step) {
                 *p += *d;
             }
@@ -270,7 +329,7 @@ impl Solid {
         time_step: f64,
         scheme: Scheme,
     ) -> Result<(), DeformableError> {
-        self.step_constrained(state, loads, fixed, time_step, scheme, &[], None)
+        self.step_constrained(state, loads, fixed, time_step, scheme, &[], None, None)
             .map(|_| ())
     }
 
@@ -279,6 +338,10 @@ impl Solid {
     /// pendant le pas (`0` pour une surface fixe, `u·n h` pour une surface qui
     /// avance à la vitesse `u`). Retourne la force nette (N) sur chaque sommet **hors** de cette
     /// contrainte : `n · F > 0` signifie que le sommet tire sur la surface.
+    ///
+    /// `faces` : écarts linéarisés des points d'échantillonnage aux surfaces (fin de
+    /// pas) que les faces de bord ne doivent pas traverser ; une pénalité `½ k (pénétration)²` sur des points d'échantillonnage
+    /// des faces, ajoutée au résidu et à la rigidité de Newton.
     ///
     /// `warm` : positions de fin de pas d'un calcul voisin, point de départ de
     /// Newton à la place du prédicteur (le résultat ne change qu'à la tolérance
@@ -293,6 +356,7 @@ impl Solid {
         scheme: Scheme,
         normals: &[Option<(DVec3, f64)>],
         warm: Option<&[DVec3]>,
+        faces: Option<&[Option<Gap>]>,
     ) -> Result<Vec<DVec3>, DeformableError> {
         let n = self.mesh.rest.len();
         if !normals.is_empty() && normals.len() != n {
@@ -330,9 +394,22 @@ impl Solid {
                     }
                 }
             }
-            for (value, normal) in v.iter_mut().zip(normals) {
+            // Sommet tenu : on retire la composante normale, mais de la normale
+            // restreinte aux axes libres. Retirer la normale entière après avoir annulé
+            // les axes bloqués remettrait du mouvement sur ces axes : la projection ne
+            // serait plus orthogonale, donc plus symétrique (gradient conjugué faux).
+            for ((value, normal), mask) in v.iter_mut().zip(normals).zip(&free) {
                 if let Some((nrm, _)) = normal {
-                    *value -= *nrm * value.dot(*nrm);
+                    let along = DVec3::new(
+                        if mask[0] { nrm.x } else { 0.0 },
+                        if mask[1] { nrm.y } else { 0.0 },
+                        if mask[2] { nrm.z } else { 0.0 },
+                    );
+                    let length = along.length();
+                    if length > 1e-12 {
+                        let unit = along / length;
+                        *value -= unit * value.dot(unit);
+                    }
                 }
             }
         };
@@ -359,6 +436,8 @@ impl Solid {
         if trapezoid {
             let rotations = element::forces(
                 &self.elements,
+                &self.incidence,
+                &self.compute,
                 &self.material,
                 &state.positions,
                 &mut start_force,
@@ -371,10 +450,13 @@ impl Solid {
                 let mut stiff_v = vec![DVec3::ZERO; n];
                 element::stiffness_apply(
                     &self.elements,
+                    &self.incidence,
+                    &self.compute,
                     &self.material,
                     &rotations,
                     &state.velocities,
                     &mut stiff_v,
+                    &mut Vec::new(),
                 );
                 for i in 0..n {
                     start_force[i] -=
@@ -413,11 +495,19 @@ impl Solid {
                 }
             }
         }
+        let mut stiffness_diagonal: Option<Vec<DVec3>> = None;
         let mut residual = vec![DVec3::ZERO; n];
         let mut last_force = vec![DVec3::ZERO; n];
         let mut converged = false;
         for _ in 0..STEP_NEWTON_LIMIT {
-            let rotations = element::forces(&self.elements, &self.material, &x, &mut residual)?;
+            let rotations = element::forces(
+                &self.elements,
+                &self.incidence,
+                &self.compute,
+                &self.material,
+                &x,
+                &mut residual,
+            )?;
             // `residual` = f(x') ; on forme `−g = f(x') + f₀ + loads − shift M (x' − x − h v)`.
             for i in 0..n {
                 let inertia =
@@ -443,19 +533,40 @@ impl Solid {
                 let mut stiff_v = vec![DVec3::ZERO; n];
                 element::stiffness_apply(
                     &self.elements,
+                    &self.incidence,
+                    &self.compute,
                     &self.material,
                     &rotations,
                     &end_velocity,
                     &mut stiff_v,
+                    &mut Vec::new(),
                 );
                 for i in 0..n {
                     residual[i] -= end_velocity[i] * (alpha * self.masses[i]) + stiff_v[i] * beta;
                 }
             }
+            let touching = match faces {
+                Some(surfaces) if self.face_stiffness > 0.0 => self.penalty_contacts(&x, surfaces),
+                _ => Vec::new(),
+            };
+            for c in &touching {
+                let force = c.normal * (c.stiffness * c.depth);
+                let sample = &self.samples[c.sample];
+                for (node, w) in sample.nodes.iter().zip(&sample.weights) {
+                    residual[*node] += force * *w;
+                }
+            }
             last_force = residual.clone();
             project(&mut residual);
-            let mut step =
-                self.conjugate_gradient(&rotations, &residual, &project, mass_shift, stiff_shift)?;
+            let mut step = self.conjugate_gradient(
+                &rotations,
+                &residual,
+                &project,
+                mass_shift,
+                stiff_shift,
+                &touching,
+                &mut stiffness_diagonal,
+            )?;
             project(&mut step);
             let size = step.iter().map(|d| d.length_squared()).sum::<f64>().sqrt();
             for (p, d) in x.iter_mut().zip(&step) {
@@ -489,6 +600,7 @@ impl Solid {
 
     /// Résout `(mass_shift M + stiff_shift K) δ = rhs` sur les degrés de liberté
     /// libres (`mass_shift = 0`, `stiff_shift = 1` : équilibre statique).
+    #[allow(clippy::too_many_arguments)]
     fn conjugate_gradient(
         &self,
         rotations: &[glam::DMat3],
@@ -496,20 +608,79 @@ impl Solid {
         project: &impl Fn(&mut [DVec3]),
         mass_shift: f64,
         stiff_shift: f64,
+        touching: &[PenaltyContact],
+        stiffness_diagonal: &mut Option<Vec<DVec3>>,
     ) -> Result<Vec<DVec3>, DeformableError> {
         let n = rhs.len();
-        let dot = |a: &[DVec3], b: &[DVec3]| a.iter().zip(b).map(|(x, y)| x.dot(*y)).sum::<f64>();
+        let dot = |a: &[DVec3], b: &[DVec3]| self.compute.sum(a.len(), |i| a[i].dot(b[i]));
+        // Préconditionneur de Jacobi : inverse de la diagonale de
+        // `mass_shift M + stiff_shift K + pénalité`.
+        let mut inverse = vec![DVec3::ZERO; n];
+        if PRECONDITION {
+            // Diagonale de `K` : calculée une fois par pas (les rotations changent
+            // peu d'une itération de Newton à l'autre), ce qui suffit à un
+            // préconditionneur.
+            let diagonal = stiffness_diagonal.get_or_insert_with(|| {
+                let mut out = vec![DVec3::ZERO; n];
+                element::stiffness_diagonal(
+                    &self.elements,
+                    &self.incidence,
+                    &self.compute,
+                    &self.material,
+                    rotations,
+                    &mut out,
+                );
+                out
+            });
+            inverse.copy_from_slice(diagonal);
+            for (d, m) in inverse.iter_mut().zip(&self.masses) {
+                *d = *d * stiff_shift + DVec3::splat(mass_shift * m);
+            }
+            for c in touching {
+                let sample = &self.samples[c.sample];
+                for (node, w) in sample.nodes.iter().zip(&sample.weights) {
+                    inverse[*node] += c.normal * c.normal * (c.stiffness * w * w);
+                }
+            }
+        }
+        for d in inverse.iter_mut() {
+            for axis in 0..3 {
+                d[axis] = if PRECONDITION && d[axis].is_finite() && d[axis] > 0.0 {
+                    1.0 / d[axis]
+                } else {
+                    1.0
+                };
+            }
+        }
+        let precondition = |r: &[DVec3], z: &mut Vec<DVec3>| {
+            z.clear();
+            z.extend(r.iter().zip(&inverse).map(|(r, d)| *r * *d));
+            project(z);
+        };
         let mut solution = vec![DVec3::ZERO; n];
         let mut r = rhs.to_vec();
-        let mut p = r.clone();
+        let mut z = Vec::with_capacity(n);
+        precondition(&r, &mut z);
+        let mut p = z.clone();
         let mut k_p = vec![DVec3::ZERO; n];
+        let mut scratch = Vec::new();
         let mut rr = dot(&r, &r);
+        let mut rz = dot(&r, &z);
         let stop = self.tolerance.1 * rr;
         for _ in 0..(10 * 3 * n + 100) {
             if rr <= stop {
                 return Ok(solution);
             }
-            element::stiffness_apply(&self.elements, &self.material, rotations, &p, &mut k_p);
+            element::stiffness_apply(
+                &self.elements,
+                &self.incidence,
+                &self.compute,
+                &self.material,
+                rotations,
+                &p,
+                &mut k_p,
+                &mut scratch,
+            );
             if stiff_shift != 1.0 {
                 for k in k_p.iter_mut() {
                     *k *= stiff_shift;
@@ -520,6 +691,19 @@ impl Solid {
                     *k += *q * (mass_shift * m);
                 }
             }
+            // Pénalité des faces : `k wᵢ wⱼ n nᵀ` par point en contact.
+            for c in touching {
+                let sample = &self.samples[c.sample];
+                let along: f64 = sample
+                    .nodes
+                    .iter()
+                    .zip(&sample.weights)
+                    .map(|(node, w)| w * c.normal.dot(p[*node]))
+                    .sum();
+                for (node, w) in sample.nodes.iter().zip(&sample.weights) {
+                    k_p[*node] += c.normal * (c.stiffness * along * w);
+                }
+            }
             project(&mut k_p);
             let curvature = dot(&p, &k_p);
             if curvature.is_nan() || curvature <= 0.0 {
@@ -527,7 +711,7 @@ impl Solid {
                     "gradient conjugué (rigidité singulière : blocages insuffisants ?)",
                 ));
             }
-            let alpha = rr / curvature;
+            let alpha = rz / curvature;
             for i in 0..n {
                 solution[i] += alpha * p[i];
                 r[i] -= alpha * k_p[i];
@@ -535,11 +719,13 @@ impl Solid {
             // Une normale oblique laisse une erreur d'arrondi dans la direction
             // contrainte : elle ne s'éliminerait jamais d'elle-même.
             project(&mut r);
-            let next = dot(&r, &r);
-            let beta = next / rr;
-            rr = next;
+            rr = dot(&r, &r);
+            precondition(&r, &mut z);
+            let next = dot(&r, &z);
+            let beta = next / rz;
+            rz = next;
             for i in 0..n {
-                p[i] = r[i] + beta * p[i];
+                p[i] = z[i] + beta * p[i];
             }
         }
         Err(DeformableError::NotConverged("gradient conjugué"))

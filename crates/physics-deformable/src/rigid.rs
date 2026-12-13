@@ -4,39 +4,11 @@
 //! couplé au solide par les impulsions de contact : le solide le pousse, il
 //! pousse le solide (troisième loi de Newton, voir `step_with_bodies`).
 
+use engine_core::{Capsule, Cuboid, Cylinder, Primitive, Shape, Sphere};
 use glam::{DMat3, DQuat, DVec3};
 
 use crate::DeformableError;
 use crate::contact::Obstacle;
-
-/// Forme d'un corps rigide.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BodyShape {
-    /// Boule pleine homogène.
-    Sphere {
-        /// Rayon (m, `> 0`).
-        radius: f64,
-    },
-    /// Capsule pleine homogène d'axe `z` du repère du corps.
-    Capsule {
-        /// Demi-longueur du segment, hors calottes (m, `> 0`).
-        half_length: f64,
-        /// Rayon (m, `> 0`).
-        radius: f64,
-    },
-    /// Cylindre plein homogène d'axe `z` du repère du corps.
-    Cylinder {
-        /// Demi-hauteur (m, `> 0`).
-        half_height: f64,
-        /// Rayon (m, `> 0`).
-        radius: f64,
-    },
-    /// Boîte pleine homogène.
-    Box {
-        /// Demi-arêtes (m, `> 0`) dans le repère du corps.
-        half: DVec3,
-    },
-}
 
 /// Corps rigide homogène : position, orientation, vitesses et charges extérieures.
 ///
@@ -46,7 +18,7 @@ pub enum BodyShape {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RigidBody {
     /// Forme.
-    pub shape: BodyShape,
+    pub shape: Primitive,
     /// Masse (kg, `> 0`).
     pub mass: f64,
     /// Centre de masse (m).
@@ -65,18 +37,18 @@ pub struct RigidBody {
 
 impl RigidBody {
     /// Corps au repos, sans charge, à `center`.
-    pub fn new(shape: BodyShape, mass: f64, center: DVec3) -> Result<Self, DeformableError> {
+    pub fn new(shape: Primitive, mass: f64, center: DVec3) -> Result<Self, DeformableError> {
         let valid_shape = match shape {
-            BodyShape::Sphere { radius } => radius.is_finite() && radius > 0.0,
-            BodyShape::Capsule {
+            Primitive::Sphere { radius } => radius.is_finite() && radius > 0.0,
+            Primitive::Capsule {
                 half_length,
                 radius,
             } => half_length.is_finite() && half_length > 0.0 && radius.is_finite() && radius > 0.0,
-            BodyShape::Cylinder {
+            Primitive::Cylinder {
                 half_height,
                 radius,
             } => half_height.is_finite() && half_height > 0.0 && radius.is_finite() && radius > 0.0,
-            BodyShape::Box { half } => half.is_finite() && half.min_element() > 0.0,
+            Primitive::Box { half } => half.is_finite() && half.min_element() > 0.0,
         };
         if !(valid_shape && mass.is_finite() && mass > 0.0 && center.is_finite()) {
             return Err(DeformableError::InvalidInput(
@@ -95,37 +67,26 @@ impl RigidBody {
         })
     }
 
-    /// Moments d'inertie principaux (kg m²), dans le repère du corps.
+    /// Moments d'inertie principaux (kg m²), dans le repère du corps : ceux des
+    /// formes du cœur (`engine_core`, inertie par unité de masse) fois la masse.
+    /// Les quatre formes sont des corps de révolution ou des boîtes : le tenseur
+    /// est diagonal.
     fn principal_inertia(&self) -> DVec3 {
-        match self.shape {
-            BodyShape::Sphere { radius } => DVec3::splat(0.4 * self.mass * radius * radius),
-            BodyShape::Capsule {
+        let properties = match self.shape {
+            Primitive::Sphere { radius } => Sphere::new(radius).map(|s| s.mass_properties()),
+            Primitive::Capsule {
                 half_length,
-                radius: r,
-            } => {
-                // Cylindre et deux demi-boules, par parts de masse (théorème de Huygens).
-                let length = 2.0 * half_length;
-                let cylinder = r * r * length;
-                let caps = 4.0 / 3.0 * r * r * r;
-                let (c, s) = (cylinder / (cylinder + caps), caps / (cylinder + caps));
-                let axial = c * r * r / 2.0 + s * 0.4 * r * r;
-                let across = c * (r * r / 4.0 + length * length / 12.0)
-                    + s * (0.4 * r * r + length * length / 4.0 + 3.0 / 8.0 * length * r);
-                DVec3::new(across, across, axial) * self.mass
-            }
-            BodyShape::Cylinder {
+                radius,
+            } => Capsule::new(half_length, radius).map(|s| s.mass_properties()),
+            Primitive::Cylinder {
                 half_height,
-                radius: r,
-            } => {
-                let h = 2.0 * half_height;
-                let across = r * r / 4.0 + h * h / 12.0;
-                DVec3::new(across, across, r * r / 2.0) * self.mass
-            }
-            BodyShape::Box { half } => {
-                let sq = half * half;
-                DVec3::new(sq.y + sq.z, sq.x + sq.z, sq.x + sq.y) * (self.mass / 3.0)
-            }
-        }
+                radius,
+            } => Cylinder::new(half_height, radius).map(|s| s.mass_properties()),
+            Primitive::Box { half } => Cuboid::new(half).map(|s| s.mass_properties()),
+        };
+        // Forme validée à la construction : les formes du cœur existent.
+        let inertia = properties.ok().flatten().map_or(DMat3::ZERO, |p| p.inertia);
+        DVec3::new(inertia.x_axis.x, inertia.y_axis.y, inertia.z_axis.z) * self.mass
     }
 
     /// Tenseur d'inertie dans le repère du monde, pour l'orientation `q`.
@@ -143,8 +104,8 @@ impl RigidBody {
     /// Surface du corps pour un centre et une orientation donnés.
     pub(crate) fn obstacle_at(&self, center: DVec3, orientation: DQuat) -> Obstacle {
         match self.shape {
-            BodyShape::Sphere { radius } => Obstacle::Sphere { center, radius },
-            BodyShape::Capsule {
+            Primitive::Sphere { radius } => Obstacle::Sphere { center, radius },
+            Primitive::Capsule {
                 half_length,
                 radius,
             } => Obstacle::Capsule {
@@ -153,7 +114,7 @@ impl RigidBody {
                 radius,
                 orientation,
             },
-            BodyShape::Cylinder {
+            Primitive::Cylinder {
                 half_height,
                 radius,
             } => Obstacle::Cylinder {
@@ -162,7 +123,7 @@ impl RigidBody {
                 radius,
                 orientation,
             },
-            BodyShape::Box { half } => Obstacle::Box {
+            Primitive::Box { half } => Obstacle::Box {
                 center,
                 half,
                 orientation,

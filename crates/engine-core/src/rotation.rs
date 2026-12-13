@@ -3,6 +3,8 @@
 
 use glam::{DMat3, DQuat, DVec3};
 
+use crate::mass::skew;
+
 /// Orientation et vitesse angulaire d'un corps, dans le repère du monde.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rotation {
@@ -104,13 +106,4 @@ impl Spin {
         let cayley = DQuat::from_xyzw(turn.x, turn.y, turn.z, 1.0).normalize();
         self.orientation = (self.orientation * cayley).normalize();
     }
-}
-
-/// Matrice du produit vectoriel : `skew(a) b = a × b`.
-fn skew(a: DVec3) -> DMat3 {
-    DMat3::from_cols(
-        DVec3::new(0.0, a.z, -a.y),
-        DVec3::new(-a.z, 0.0, a.x),
-        DVec3::new(a.y, -a.x, 0.0),
-    )
 }

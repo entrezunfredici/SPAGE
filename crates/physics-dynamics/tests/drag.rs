@@ -6,7 +6,7 @@ use engine_core::{
 };
 use physics_dynamics::{QuadraticDrag, QuadraticDragCoefficient, UniformGravity};
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 
 fn gravity() -> Box<dyn ForceModel> {
     let field = Acceleration(DVec3::new(0.0, 0.0, -G));

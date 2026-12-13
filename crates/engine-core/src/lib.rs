@@ -26,6 +26,12 @@ mod solver;
 mod world;
 
 pub use compute::Compute;
+
+/// Accélération de la pesanteur terrestre en m/s², arrondie à `9,81` : valeur
+/// de convention des scènes et des tests du dépôt (la valeur normalisée est
+/// `9,806 65`). Une seule définition, pour qu'un changement de convention se
+/// fasse en un endroit.
+pub const EARTH_GRAVITY: f64 = 9.81;
 pub use contact::{Collider, ContactImpulse, ContactReport};
 pub use error::SimulationError;
 pub use force::{BodyState, ForceModel, Medium};

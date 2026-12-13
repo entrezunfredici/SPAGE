@@ -74,6 +74,8 @@ pub struct Coupling {
     pub friction: f64,
     /// Schéma d'intégration du solide.
     pub scheme: Scheme,
+    /// Compter le poids porté : voir [`Self::carry_weight`].
+    carry: bool,
     time_step: f64,
     bodies: Vec<Coupled>,
 }
@@ -91,6 +93,7 @@ impl Coupling {
             obstacles: Vec::new(),
             friction: 0.0,
             scheme: Scheme::BackwardEuler,
+            carry: false,
             time_step,
             bodies: Vec::new(),
         }
@@ -102,6 +105,21 @@ impl Coupling {
     /// et un corps d'une autre forme est refusé par `couple`.
     pub fn attach(&mut self, id: BodyId, load: DVec3) {
         self.bodies.push(Coupled { id, load });
+    }
+
+    /// Compte automatiquement le poids que porte chaque corps inscrit. À chaque pas,
+    /// la charge donnée au solide ajoute à `load` les appuis (hors choc) que la
+    /// simulation a mesurés au pas précédent entre ce corps et les **autres corps
+    /// mobiles** : un corps posé dessus le charge de son poids, un corps qui le porte
+    /// lui retire d'autant (le poids passe par ce dernier). Les corps fixes sont
+    /// ignorés : le sol de la simulation est remplacé par le solide. `load` ne doit
+    /// alors compter que le poids du corps lui-même.
+    ///
+    /// Limites : l'appui est celui du pas précédent (un retard d'un pas lors d'un
+    /// changement brusque) ; un corps endormi (`Simulation::use_sleeping`) peut ne plus
+    /// rapporter ses appuis, auquel cas le poids porté n'est plus compté.
+    pub fn carry_weight(&mut self, enabled: bool) {
+        self.carry = enabled;
     }
 
     /// Oublie tous les corps inscrits : pour un appelant dont les corps changent
@@ -127,21 +145,36 @@ impl Coupling {
             return Err(CouplingError::Integrator);
         }
         let mut rigid = Vec::with_capacity(self.bodies.len());
+        let mut loads = Vec::with_capacity(self.bodies.len());
         for coupled in &self.bodies {
+            let mut load = coupled.load;
+            if self.carry {
+                for contact in simulation.contact_impulses() {
+                    if contact.body == coupled.id
+                        && !contact.impact
+                        && simulation.body(contact.other.0).is_some()
+                    {
+                        load += contact.impulse / self.time_step;
+                    }
+                }
+            }
+            loads.push(load);
             let particle = simulation
                 .body(coupled.id)
                 .ok_or(CouplingError::Body("corps inconnu de la simulation"))?;
-            let shape = simulation
+            let (shape, local) = simulation
                 .shape(coupled.id)
-                .and_then(|shape| shape.primitive())
+                .and_then(|shape| shape.oriented_primitive())
                 .ok_or(CouplingError::Body(
                     "forme du corps : boule, capsule, cylindre ou pavé",
                 ))?;
             let mut body = RigidBody::new(shape, particle.mass().0, particle.position().0)?;
             body.velocity = particle.velocity().0;
-            body.load = coupled.load;
+            body.load = load;
+            // Forme du monde : orientation du corps × rotation propre de la forme.
+            body.orientation = local;
             if let Some(spin) = simulation.rotation(coupled.id) {
-                body.orientation = spin.orientation;
+                body.orientation = spin.orientation * local;
                 body.angular_velocity = spin.angular_velocity;
             }
             rigid.push(body);
@@ -159,11 +192,14 @@ impl Coupling {
             self.friction,
         )?;
         // Tout est calculé : on applique, puis la simulation avance.
-        for ((coupled, old), new) in self.bodies.iter().zip(&before).zip(&rigid) {
-            let impulse = old.mass * (new.velocity - old.velocity) - coupled.load * self.time_step;
+        for (((coupled, load), old), new) in self.bodies.iter().zip(&loads).zip(&before).zip(&rigid)
+        {
+            let impulse = old.mass * (new.velocity - old.velocity) - *load * self.time_step;
             simulation.apply_impulse(coupled.id, impulse)?;
-            if simulation.rotation(coupled.id).is_some() {
-                simulation.set_rotation(coupled.id, old.orientation, new.angular_velocity)?;
+            // L'orientation du corps ne change pas pendant ce pas : seule sa vitesse
+            // angulaire (le `old.orientation` du solide inclut la rotation de la forme).
+            if let Some(spin) = simulation.rotation(coupled.id) {
+                simulation.set_rotation(coupled.id, spin.orientation, new.angular_velocity)?;
             }
         }
         self.state = state;

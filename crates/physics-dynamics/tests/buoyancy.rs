@@ -11,7 +11,7 @@ use engine_core::{
 use physics_dynamics::{Buoyancy, Density, DynamicViscosity, Fluid, SphereDrag, UniformGravity};
 
 const WATER: f64 = 1000.0; // kg/m³
-const FIELD: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+const FIELD: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 
 fn gravity() -> Box<dyn ForceModel> {
     Box::new(UniformGravity::new(Acceleration(FIELD)).unwrap())
@@ -59,7 +59,7 @@ fn neutral_buoyancy_stays_at_rest() {
 fn light_body_rises() {
     // m = 0.5 kg, V = 1 L : accélération +g. Euler à h = 0.01 s, T = 1 s.
     let simulation = run(0.5, litre(), vec![gravity(), buoyancy()], 0.01, 100);
-    assert!((simulation.particle().velocity().0.z - 9.81).abs() <= 1e-10);
+    assert!((simulation.particle().velocity().0.z - engine_core::EARTH_GRAVITY).abs() <= 1e-10);
     assert!((simulation.particle().position().0.z - 4.95405).abs() <= 1e-10);
 }
 

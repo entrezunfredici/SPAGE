@@ -7,7 +7,7 @@ use engine_core::{Collider, Cuboid, DQuat, DVec3, Particle, Plane, Shape, Simula
 use physics_dynamics::UniformGravity;
 use physics_structures::{Broken, Fixing, Fracture, Material, PartId, Placed, Structures, Support};
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 const H: f64 = 1.0 / 120.0;
 
 struct World {

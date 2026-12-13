@@ -1372,7 +1372,7 @@ mod tests {
 
     #[test]
     fn a_squeeze_that_has_ended_does_not_break_a_pebble() {
-        let gravity = DVec3::new(0.0, 0.0, -9.81);
+        let gravity = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
         let far = Particle::new(
             Position(DVec3::new(9.0, 0.0, 9.0)),
             Velocity(DVec3::ZERO),

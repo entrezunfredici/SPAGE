@@ -11,7 +11,7 @@ use physics_dynamics::{Density, DynamicViscosity, Fluid, SphereDrag, UniformGrav
 
 const RHO: f64 = 1.2; // kg/m³
 const MU: f64 = 1.8e-5; // Pa·s
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 
 fn air() -> Fluid {
     Fluid {

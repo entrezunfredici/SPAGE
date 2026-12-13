@@ -12,7 +12,7 @@ use physics_dynamics::{
 
 use Integrator::{ExplicitEuler, SemiImplicitEuler, VelocityVerlet};
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 
 fn run(
     integrator: Integrator,

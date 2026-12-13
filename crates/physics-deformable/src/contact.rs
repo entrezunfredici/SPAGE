@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use engine_core::Primitive;
 use glam::{DQuat, DVec3};
 
 use crate::DeformableError;
@@ -46,6 +47,9 @@ pub(crate) struct Sample {
 /// de Newton exacte.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Gap {
+    /// Point d'échantillonnage de la face (la règle de base, ou un point d'une face
+    /// raffinée près d'un petit objet : voir [`Solid::face_gaps`]).
+    pub(crate) sample: Sample,
     pub(crate) surface: usize,
     pub(crate) normal: DVec3,
     pub(crate) offset: f64,
@@ -57,7 +61,9 @@ pub(crate) struct Gap {
 /// Point d'échantillonnage en pénétration d'une surface.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PenaltyContact {
-    pub(crate) sample: usize,
+    /// Indice du point dans la liste des écarts.
+    pub(crate) index: usize,
+    pub(crate) sample: Sample,
     /// Surface touchée (indice dans la liste des surfaces).
     pub(crate) surface: usize,
     /// Normale sortante de la surface.
@@ -199,6 +205,21 @@ impl Obstacle {
         })
     }
 
+    /// Plus petite dimension de l'obstacle (rayon, demi-hauteur, demi-côté) : `∞`
+    /// pour un plan.
+    pub fn smallest_dimension(&self) -> f64 {
+        match *self {
+            Self::Plane { .. } => f64::INFINITY,
+            Self::Sphere { radius, .. } | Self::Capsule { radius, .. } => radius,
+            Self::Cylinder {
+                half_height,
+                radius,
+                ..
+            } => half_height.min(radius),
+            Self::Box { half, .. } => half.min_element(),
+        }
+    }
+
     /// Distance signée de `p` à la surface (négative à l'intérieur) et normale
     /// sortante au point le plus proche (ou, à l'intérieur, de la face la plus
     /// proche).
@@ -206,14 +227,7 @@ impl Obstacle {
         match *self {
             Self::Plane { point, normal } => ((p - point).dot(normal), normal),
             Self::Sphere { center, radius } => {
-                let offset = p - center;
-                let length = offset.length();
-                let normal = if length > 0.0 {
-                    offset / length
-                } else {
-                    DVec3::Z
-                };
-                (length - radius, normal)
+                Primitive::Sphere { radius }.signed_distance(p - center)
             }
             Self::Capsule {
                 center,
@@ -222,15 +236,12 @@ impl Obstacle {
                 orientation,
             } => {
                 let local = orientation.inverse() * (p - center);
-                let nearest = DVec3::new(0.0, 0.0, local.z.clamp(-half_length, half_length));
-                let offset = local - nearest;
-                let length = offset.length();
-                let normal = if length > 0.0 {
-                    offset / length
-                } else {
-                    DVec3::X
-                };
-                (length - radius, orientation * normal)
+                let (d, normal) = Primitive::Capsule {
+                    half_length,
+                    radius,
+                }
+                .signed_distance(local);
+                (d, orientation * normal)
             }
             Self::Cylinder {
                 center,
@@ -239,24 +250,12 @@ impl Obstacle {
                 orientation,
             } => {
                 let local = orientation.inverse() * (p - center);
-                let radial = DVec3::new(local.x, local.y, 0.0);
-                let across = radial.length();
-                let (qx, qz) = (across - radius, local.z.abs() - half_height);
-                let side = if across > 0.0 {
-                    radial / across
-                } else {
-                    DVec3::X
-                };
-                let up = DVec3::Z * 1.0_f64.copysign(local.z);
-                let outside = (qx.max(0.0) * qx.max(0.0) + qz.max(0.0) * qz.max(0.0)).sqrt();
-                if outside > 0.0 {
-                    let normal = (side * qx.max(0.0) + up * qz.max(0.0)) / outside;
-                    (outside, orientation * normal)
-                } else if qx >= qz {
-                    (qx, orientation * side)
-                } else {
-                    (qz, orientation * up)
+                let (d, normal) = Primitive::Cylinder {
+                    half_height,
+                    radius,
                 }
+                .signed_distance(local);
+                (d, orientation * normal)
             }
             Self::Box {
                 center,
@@ -264,24 +263,8 @@ impl Obstacle {
                 orientation,
             } => {
                 let local = orientation.inverse() * (p - center);
-                let q = local.abs() - half;
-                let outside = q.max(DVec3::ZERO);
-                if outside.length() > 0.0 {
-                    let normal = local.signum() * outside.normalize_or_zero();
-                    (outside.length(), orientation * normal)
-                } else {
-                    // Dedans : la face la plus proche.
-                    let axis = if q.x >= q.y && q.x >= q.z {
-                        0
-                    } else if q.y >= q.z {
-                        1
-                    } else {
-                        2
-                    };
-                    let mut normal = DVec3::ZERO;
-                    normal[axis] = if local[axis] >= 0.0 { 1.0 } else { -1.0 };
-                    (q[axis], orientation * normal)
-                }
+                let (d, normal) = Primitive::Box { half }.signed_distance(local);
+                (d, orientation * normal)
             }
         }
     }
@@ -335,6 +318,99 @@ const WARM_PASSES: usize = 12;
 /// Itérations au plus du couplage avec les corps rigides.
 const BODY_ITERATIONS: usize = 80;
 
+/// Profondeur de l'accélération d'Anderson (nombre d'itérations passées gardées) et
+/// pas de la première itération.
+const ANDERSON_DEPTH: usize = 8;
+const ANDERSON_BETA: f64 = 0.5;
+
+/// Itération suivante d'un point fixe `x ← x + r(x)` par accélération d'Anderson
+/// (Anderson 1965 ; Walker & Ni 2011) : `x⁺ = x + β r − Σ γⱼ (Δxⱼ + β Δrⱼ)`, `γ`
+/// minimisant `‖r − Σ γⱼ Δrⱼ‖` (équations normales, régularisées). `history`
+/// garde les `(x, r)` passés.
+fn anderson(history: &mut Vec<(Vec<f64>, Vec<f64>)>, x: &[f64], r: &[f64]) -> Vec<f64> {
+    history.push((x.to_vec(), r.to_vec()));
+    if history.len() > ANDERSON_DEPTH + 1 {
+        history.remove(0);
+    }
+    let m = history.len() - 1;
+    let mut next: Vec<f64> = x
+        .iter()
+        .zip(r)
+        .map(|(x, r)| x + ANDERSON_BETA * r)
+        .collect();
+    if m == 0 {
+        return next;
+    }
+    let dx: Vec<Vec<f64>> = (0..m)
+        .map(|j| {
+            history[j + 1]
+                .0
+                .iter()
+                .zip(&history[j].0)
+                .map(|(a, b)| a - b)
+                .collect()
+        })
+        .collect();
+    let dr: Vec<Vec<f64>> = (0..m)
+        .map(|j| {
+            history[j + 1]
+                .1
+                .iter()
+                .zip(&history[j].1)
+                .map(|(a, b)| a - b)
+                .collect()
+        })
+        .collect();
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    // Équations normales `(ΔRᵀ ΔR + λ I) γ = ΔRᵀ r`.
+    let mut matrix = vec![vec![0.0; m + 1]; m];
+    for i in 0..m {
+        for j in 0..m {
+            matrix[i][j] = dot(&dr[i], &dr[j]);
+        }
+        matrix[i][m] = dot(&dr[i], r);
+    }
+    let largest = (0..m).map(|i| matrix[i][i]).fold(0.0, f64::max);
+    if largest <= 0.0 {
+        return next;
+    }
+    for (i, row) in matrix.iter_mut().enumerate() {
+        row[i] += 1e-10 * largest;
+    }
+    // Élimination de Gauss avec pivot partiel.
+    for col in 0..m {
+        let pivot = (col..m)
+            .max_by(|a, b| matrix[*a][col].abs().total_cmp(&matrix[*b][col].abs()))
+            .unwrap_or(col);
+        matrix.swap(col, pivot);
+        let d = matrix[col][col];
+        if d.abs() <= 0.0 {
+            return next;
+        }
+        for row in col + 1..m {
+            let factor = matrix[row][col] / d;
+            for k in col..=m {
+                let sub = matrix[col][k] * factor;
+                matrix[row][k] -= sub;
+            }
+        }
+    }
+    let mut gamma = vec![0.0; m];
+    for i in (0..m).rev() {
+        let tail: f64 = (i + 1..m).map(|j| matrix[i][j] * gamma[j]).sum();
+        gamma[i] = (matrix[i][m] - tail) / matrix[i][i];
+    }
+    if !gamma.iter().all(|g| g.is_finite()) {
+        return next;
+    }
+    for (j, g) in gamma.iter().enumerate() {
+        for (n, (dx, dr)) in next.iter_mut().zip(dx[j].iter().zip(&dr[j])) {
+            *n -= g * (dx + ANDERSON_BETA * dr);
+        }
+    }
+    next
+}
+
 /// Plafond de la raideur de contact d'un corps, en `m / h²` : au-delà, un pas de
 /// temps contient moins d'une demi-période du ressort que forment le corps et la
 /// surface.
@@ -342,6 +418,57 @@ const BODY_STIFFNESS_LIMIT: f64 = 0.25;
 
 fn gaps_cap(gaps: &[Option<Gap>], sample: usize) -> f64 {
     gaps[sample].map_or(f64::INFINITY, |g| g.cap)
+}
+
+/// Points de Gauss d'un triangle (ordre 2), en barycentriques.
+const GAUSS: [[f64; 3]; 3] = [
+    [2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0],
+    [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0],
+    [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0],
+];
+
+/// Subdivisions maximales d'une face près d'un petit objet : `2^MAX_REFINEMENT`
+/// par côté.
+const MAX_REFINEMENT: u32 = 4;
+
+/// Niveau de raffinement d'une face de sommets `corners` : un objet plus petit que
+/// l'écart des points de Gauss passerait entre eux. Une face proche d'un obstacle
+/// (à moins de son plus grand côté) est découpée jusqu'à ce que l'écart des points
+/// soit de l'ordre de la plus petite dimension de l'obstacle.
+fn refinement(corners: [DVec3; 3], surfaces: &[Obstacle]) -> u32 {
+    let edge = (corners[1] - corners[0])
+        .length()
+        .max((corners[2] - corners[1]).length())
+        .max((corners[0] - corners[2]).length());
+    let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
+    let mut level = 0;
+    for s in surfaces {
+        let size = s.smallest_dimension();
+        if size.is_finite() && size > 0.0 && s.signed_distance(centroid).0 < edge {
+            let wanted = (edge / size).log2().ceil().max(0.0) as u32;
+            level = level.max(wanted.min(MAX_REFINEMENT));
+        }
+    }
+    level
+}
+
+/// Sous-triangles d'une face coupée en `n × n` : sommets en barycentriques de la
+/// face entière.
+fn sub_triangles(n: usize) -> Vec<[[f64; 3]; 3]> {
+    let point = |i: usize, j: usize| {
+        let (a, b) = (i as f64 / n as f64, j as f64 / n as f64);
+        [1.0 - a - b, a, b]
+    };
+    let mut triangles = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n - i {
+            triangles.push([point(i, j), point(i + 1, j), point(i, j + 1)]);
+            if i + j + 1 < n {
+                triangles.push([point(i + 1, j), point(i + 1, j + 1), point(i, j + 1)]);
+            }
+        }
+    }
+    triangles
 }
 
 impl Solid {
@@ -353,28 +480,51 @@ impl Solid {
         surfaces: &[Obstacle],
         caps: &[f64],
     ) -> Vec<Option<Gap>> {
-        self.samples
-            .iter()
-            .map(|sample| {
-                let point: DVec3 = sample
-                    .nodes
-                    .iter()
-                    .zip(&sample.weights)
-                    .map(|(node, w)| x[*node] * *w)
-                    .sum();
-                surfaces
-                    .iter()
-                    .enumerate()
-                    .map(|(k, s)| (k, s.signed_distance(point)))
-                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
-                    .map(|(surface, (distance, normal))| Gap {
-                        surface,
-                        normal,
-                        offset: distance - normal.dot(point),
-                        cap: caps[surface],
-                    })
-            })
-            .collect()
+        let mut gaps = Vec::with_capacity(self.samples.len());
+        for face in self.samples.as_chunks::<3>().0 {
+            let nodes = face[0].nodes;
+            let corners = nodes.map(|node| x[node]);
+            let level = refinement(corners, surfaces);
+            let divisions = 1usize << level;
+            let area = face.iter().map(|s| s.area).sum::<f64>() / (divisions * divisions) as f64;
+            for triangle in sub_triangles(divisions) {
+                for gauss in GAUSS {
+                    // Poids barycentriques du point, dans la face entière.
+                    let weights: [f64; 3] = std::array::from_fn(|k| {
+                        triangle
+                            .iter()
+                            .zip(gauss)
+                            .map(|(corner, g)| corner[k] * g)
+                            .sum()
+                    });
+                    let sample = Sample {
+                        nodes,
+                        weights,
+                        area: area / 3.0,
+                    };
+                    let point: DVec3 = nodes
+                        .iter()
+                        .zip(&weights)
+                        .map(|(node, w)| x[*node] * *w)
+                        .sum();
+                    gaps.push(
+                        surfaces
+                            .iter()
+                            .enumerate()
+                            .map(|(k, s)| (k, s.signed_distance(point)))
+                            .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                            .map(|(surface, (distance, normal))| Gap {
+                                sample,
+                                surface,
+                                normal,
+                                offset: distance - normal.dot(point),
+                                cap: caps[surface],
+                            }),
+                    );
+                }
+            }
+        }
+        gaps
     }
 
     /// Points d'échantillonnage en pénétration, pour les positions `x`.
@@ -384,8 +534,9 @@ impl Solid {
         gaps: &[Option<Gap>],
     ) -> Vec<PenaltyContact> {
         let mut touching = Vec::new();
-        for (index, (sample, gap)) in self.samples.iter().zip(gaps).enumerate() {
+        for (index, gap) in gaps.iter().enumerate() {
             let Some(gap) = gap else { continue };
+            let sample = gap.sample;
             let point: DVec3 = sample
                 .nodes
                 .iter()
@@ -395,7 +546,8 @@ impl Solid {
             let distance = gap.offset + gap.normal.dot(point);
             if distance < -PENALTY_DEAD_ZONE {
                 touching.push(PenaltyContact {
-                    sample: index,
+                    index,
+                    sample,
                     surface: gap.surface,
                     normal: gap.normal,
                     stiffness: self.face_stiffness * sample.area,
@@ -414,7 +566,7 @@ impl Solid {
             total[c.surface] += c.stiffness;
         }
         for c in &mut touching {
-            let cap = gaps_cap(gaps, c.sample);
+            let cap = gaps_cap(gaps, c.index);
             if total[c.surface] > cap {
                 c.stiffness *= cap / total[c.surface];
             }
@@ -492,8 +644,7 @@ impl Solid {
             .iter()
             .map(|b| pack(b.velocity, b.angular_velocity))
             .collect();
-        let mut previous: Vec<Option<[f64; 6]>> = vec![None; bodies.len()];
-        let mut relax = vec![0.5_f64; bodies.len()];
+        let mut history: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
         let mut result = None;
         // Solution de la passe précédente : point de départ de la suivante.
         let mut warm: Option<Vec<DVec3>> = None;
@@ -554,20 +705,15 @@ impl Solid {
                 result = Some((pass, mapped));
                 break;
             }
-            // Relaxation d'Aitken, corps par corps.
-            for (k, (_, r)) in mapped.iter().enumerate() {
-                if let Some(old) = previous[k] {
-                    let d: [f64; 6] = std::array::from_fn(|i| r[i] - old[i]);
-                    let denominator: f64 = d.iter().map(|c| c * c).sum();
-                    if denominator > 0.0 {
-                        let along: f64 = old.iter().zip(&d).map(|(a, b)| a * b).sum();
-                        relax[k] = (-relax[k] * along / denominator).clamp(0.02, 1.0);
-                    }
-                }
-                for i in 0..6 {
-                    guess[k][i] += relax[k] * r[i];
-                }
-                previous[k] = Some(*r);
+            // Accélération d'Anderson sur l'ensemble des vitesses des corps : les six
+            // degrés de liberté d'un corps n'ont pas la même raideur de retour, et un
+            // seul coefficient de relaxation par corps (Aitken) ne les convergeait pas
+            // tous (boîte large sur une colonne raide : 80 passes sans résultat).
+            let x: Vec<f64> = guess.iter().flatten().copied().collect();
+            let r: Vec<f64> = mapped.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+            let next = anderson(&mut history, &x, &r);
+            for (k, chunk) in next.as_chunks::<6>().0.iter().enumerate() {
+                guess[k] = *chunk;
             }
         }
         let (pass, mapped) = result.ok_or(DeformableError::NotConverged("couplage rigide"))?;
@@ -734,7 +880,7 @@ impl Solid {
         // barycentriques) ; les corps reçoivent l'opposé.
         if !gaps.is_empty() {
             for c in self.penalty_contacts(&next.positions, &gaps) {
-                let sample = self.samples[c.sample];
+                let sample = c.sample;
                 let point: DVec3 = sample
                     .nodes
                     .iter()
@@ -840,6 +986,47 @@ impl Solid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anderson_converges_a_fixed_point_with_very_different_gains() {
+        // `x ← x + (b − A x)` avec `A = diag(1, 10, 50)` : un coefficient de relaxation
+        // unique (même optimal) laisse un mode divergent ou lent ; Anderson converge.
+        let a = [1.0, 10.0, 50.0];
+        let b = [1.0, -2.0, 0.5];
+        let mut x = vec![0.0; 3];
+        let mut history = Vec::new();
+        for _ in 0..30 {
+            let r: Vec<f64> = (0..3).map(|i| b[i] - a[i] * x[i]).collect();
+            if r.iter().all(|c| c.abs() < 1e-9) {
+                break;
+            }
+            x = anderson(&mut history, &x, &r);
+        }
+        for i in 0..3 {
+            assert!((x[i] - b[i] / a[i]).abs() < 1e-8, "{i} : {}", x[i]);
+        }
+    }
+
+    #[test]
+    fn the_sub_triangles_tile_the_face() {
+        for n in 1..=8 {
+            let triangles = sub_triangles(n);
+            assert_eq!(triangles.len(), n * n);
+            let mut area = 0.0;
+            for t in &triangles {
+                for corner in t {
+                    assert!((corner.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+                }
+                // Aire dans le plan (b, c) : demi-déterminant, face entière = 1/2.
+                let (b, c) = (
+                    [t[1][1] - t[0][1], t[1][2] - t[0][2]],
+                    [t[2][1] - t[0][1], t[2][2] - t[0][2]],
+                );
+                area += 0.5 * (b[0] * c[1] - b[1] * c[0]).abs();
+            }
+            assert!((area - 0.5).abs() < 1e-12, "n = {n} : {area}");
+        }
+    }
 
     #[test]
     fn signed_distances_match_the_geometry() {

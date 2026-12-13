@@ -105,11 +105,6 @@ impl Solid {
         Ok(self)
     }
 
-    #[doc(hidden)]
-    pub fn face_stiffness_value(&self) -> f64 {
-        self.face_stiffness
-    }
-
     /// Politique de calcul parallèle ([`Compute::new`] par défaut : tous les
     /// cœurs ; [`Compute::serial`] pour les mesures de référence). Les résultats
     /// ne dépendent pas du nombre de fils.
@@ -551,7 +546,7 @@ impl Solid {
             };
             for c in &touching {
                 let force = c.normal * (c.stiffness * c.depth);
-                let sample = &self.samples[c.sample];
+                let sample = &c.sample;
                 for (node, w) in sample.nodes.iter().zip(&sample.weights) {
                     residual[*node] += force * *w;
                 }
@@ -637,7 +632,7 @@ impl Solid {
                 *d = *d * stiff_shift + DVec3::splat(mass_shift * m);
             }
             for c in touching {
-                let sample = &self.samples[c.sample];
+                let sample = &c.sample;
                 for (node, w) in sample.nodes.iter().zip(&sample.weights) {
                     inverse[*node] += c.normal * c.normal * (c.stiffness * w * w);
                 }
@@ -693,7 +688,7 @@ impl Solid {
             }
             // Pénalité des faces : `k wᵢ wⱼ n nᵀ` par point en contact.
             for c in touching {
-                let sample = &self.samples[c.sample];
+                let sample = &c.sample;
                 let along: f64 = sample
                     .nodes
                     .iter()

@@ -3,7 +3,7 @@
 use glam::DVec3;
 use physics_deformable::{Material, Obstacle, Scheme, Solid, State, TetMesh};
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 
 fn floor() -> Obstacle {
     Obstacle::plane(DVec3::ZERO, DVec3::Z).unwrap()
@@ -181,8 +181,7 @@ fn contacts_with_a_sphere_and_a_box_keep_the_solid_outside() {
 
 /// Un contact par les seuls sommets laissait une boule s'enfoncer au milieu d'une
 /// face, entre quatre sommets. Les points d'échantillonnage des faces (pénalité)
-/// la retiennent. Limite : un objet plus petit que l'écart entre points
-/// d'échantillonnage (ici ~7,5 cm du centre de la face) passe encore entre eux.
+/// la retiennent.
 #[test]
 fn a_sphere_between_the_vertices_of_a_face_pushes_the_solid() {
     let (solid, mut state) = block(DVec3::new(0.4, 0.4, 0.2), (2, 2, 2), 1e6, 0.0);
@@ -219,6 +218,45 @@ fn a_sphere_between_the_vertices_of_a_face_pushes_the_solid() {
     assert!(lowest_top < 0.2 - 1e-4, "face intacte : z = {lowest_top}");
 }
 
+/// Une boule plus petite que l'écart entre points d'échantillonnage (ici ~7,5 cm du
+/// centre de la face) passait entre eux : les faces proches d'un petit objet sont
+/// maintenant raffinées. Boule de 2 cm au milieu d'une maille de 20 cm, enfoncée de
+/// 5 mm : le solide doit la retenir.
+#[test]
+fn a_small_sphere_does_not_pass_between_the_sampling_points() {
+    let (solid, mut state) = block(DVec3::new(0.4, 0.4, 0.2), (2, 2, 2), 1e6, 0.0);
+    let sphere = Obstacle::Sphere {
+        center: DVec3::new(0.1, 0.1, 0.2 + 0.02 - 0.005),
+        radius: 0.02,
+    };
+    let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+        .filter(|&i| state.positions[i].z < 1e-9)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let zero = vec![DVec3::ZERO; state.positions.len()];
+    for _ in 0..100 {
+        solid
+            .step_with_contacts(
+                &mut state,
+                &zero,
+                &fixed,
+                1e-3,
+                Scheme::BackwardEuler,
+                &[sphere],
+                0.0,
+            )
+            .unwrap();
+    }
+    // La surface sous la boule est repoussée vers le bas (sommets voisins).
+    let lowest_top = state
+        .positions
+        .iter()
+        .filter(|p| p.z > 0.1)
+        .map(|p| p.z)
+        .fold(f64::MAX, f64::min);
+    assert!(lowest_top < 0.2 - 1e-5, "face intacte : z = {lowest_top}");
+}
+
 /// Force (N) que la boule rigide de rayon 0,1 m, enfoncée de `depth`, exerce sur un
 /// bloc `side × side × thickness` posé (bas bloqué), sans gravité ni frottement ;
 /// `divisions` mailles sur le côté.
@@ -233,13 +271,6 @@ fn indentation_force(side: f64, thickness: f64, divisions: usize, depth: f64) ->
     let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap())
         .with_damping(100.0, 0.0)
         .unwrap();
-    let solid = match std::env::var("KAPPA_FACTOR") {
-        Ok(f) => {
-            let kappa = solid.face_stiffness_value() * f.parse::<f64>().unwrap() / 10.0;
-            solid.with_face_stiffness(kappa).unwrap()
-        }
-        Err(_) => solid,
-    };
     let mut state = solid.rest_state();
     let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
         .filter(|&i| state.positions[i].z < 1e-9)
@@ -282,18 +313,4 @@ fn hertz_force_grows_as_depth_to_the_three_halves() {
     let large = indentation_force(0.12, 0.06, 12, 4e-3);
     let exponent = (large / small).log2();
     assert!((1.4..=1.6).contains(&exponent), "exposant {exponent}");
-}
-
-#[test]
-#[ignore = "sonde"]
-fn hertz_probe() {
-    let (side, thickness, divisions, depth): (f64, f64, usize, f64) = (
-        std::env::var("SIDE").map_or(0.12, |v| v.parse().unwrap()),
-        std::env::var("THICK").map_or(0.06, |v| v.parse().unwrap()),
-        std::env::var("DIV").map_or(12, |v| v.parse().unwrap()),
-        std::env::var("DEPTH").map_or(2e-3, |v| v.parse().unwrap()),
-    );
-    let f = indentation_force(side, thickness, divisions, depth);
-    let hertz = 4.0 / 3.0 * (1e6 / (1.0 - 0.09)) * 0.1_f64.sqrt() * depth.powf(1.5);
-    println!("PROBE F={f} hertz={hertz} ratio={}", f / hertz);
 }

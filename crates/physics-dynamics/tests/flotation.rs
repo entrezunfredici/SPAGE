@@ -11,7 +11,7 @@ use physics_dynamics::{
 };
 
 const WATER: f64 = 1000.0;
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 const FIELD: DVec3 = DVec3::new(0.0, 0.0, -G);
 const R: f64 = 0.05;
 

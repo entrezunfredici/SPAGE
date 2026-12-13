@@ -7,7 +7,7 @@ use engine_core::{BodyId, Collider, Cuboid, DVec3, Particle, Plane, Simulation};
 use physics_dynamics::UniformGravity;
 
 const H: f64 = 1.0 / 120.0;
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 /// Côté des cubes de 10 kg.
 const SIDE: f64 = 0.4;
 

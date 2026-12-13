@@ -5,7 +5,7 @@ use engine_core::Primitive;
 use glam::DVec3;
 use physics_deformable::{Material, RigidBody, Scheme, Solid, State, TetMesh};
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 
 fn solid(size: DVec3, divisions: (usize, usize, usize), young: f64) -> (Solid, State) {
     let mesh = TetMesh::block(size, divisions).unwrap();

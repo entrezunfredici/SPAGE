@@ -272,7 +272,7 @@ pub fn solve(loads: &[Load], links: &[Link]) -> Vec<Effort> {
 mod tests {
     use super::*;
 
-    const G: f64 = 9.81;
+    const G: f64 = engine_core::EARTH_GRAVITY;
 
     fn weight(center: DVec3, mass: f64) -> Load {
         Load {

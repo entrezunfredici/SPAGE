@@ -11,7 +11,7 @@ use engine_core::{
 };
 use physics_dynamics::{Density, SphereAddedMass, UniformGravity};
 
-const G: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+const G: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 
 fn gravity() -> Box<dyn ForceModel> {
     Box::new(UniformGravity::new(Acceleration(G)).unwrap())

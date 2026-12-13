@@ -7,7 +7,7 @@ use physics_dynamics::{LinearSpring, Stiffness, UniformGravity};
 const POSITION_TOL: f64 = 1e-10; // m
 const VELOCITY_TOL: f64 = 1e-10; // m/s
 const TIME_TOL: f64 = 1e-12; // s
-const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 
 fn particle(position: DVec3, velocity: DVec3, mass: f64) -> Particle {
     Particle::new(Position(position), Velocity(velocity), Mass(mass)).unwrap()

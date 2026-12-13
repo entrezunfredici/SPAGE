@@ -329,7 +329,10 @@ fn the_parallel_solid_gives_the_same_bits_as_the_serial_one() {
         serial.mesh().tets().len()
     );
     // Un pas complet : mêmes positions au bit près.
-    let loads = vec![DVec3::new(0.0, 0.0, -9.81 * 1000.0 / 4913.0); a.positions.len()];
+    let loads = vec![
+        DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY * 1000.0 / 4913.0);
+        a.positions.len()
+    ];
     let fixed: Vec<(usize, [bool; 3])> = (0..a.positions.len())
         .filter(|&i| a.positions[i].z < 1e-9)
         .map(|i| (i, [true; 3]))

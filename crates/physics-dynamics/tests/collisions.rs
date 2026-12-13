@@ -13,7 +13,7 @@ use physics_dynamics::{
     SurfaceHeight, UniformGravity,
 };
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 
 fn particle(position: DVec3, velocity: DVec3, mass: f64) -> Particle {
     Particle::new(Position(position), Velocity(velocity), Mass(mass)).unwrap()

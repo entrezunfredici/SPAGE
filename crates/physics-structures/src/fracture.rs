@@ -413,7 +413,7 @@ pub(crate) fn ratios(
 mod tests {
     use super::*;
 
-    const G: f64 = 9.81;
+    const G: f64 = engine_core::EARTH_GRAVITY;
 
     fn block(half: DVec3) -> Vec<DVec3> {
         (0..8)

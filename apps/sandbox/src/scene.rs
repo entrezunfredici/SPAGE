@@ -47,7 +47,7 @@ fn compute() -> engine_core::Compute {
         .clone()
 }
 
-const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 const RESTITUTION: f64 = 0.2;
 const FRICTION: f64 = 0.5;
 
@@ -231,6 +231,8 @@ impl Soft {
         coupling.obstacles = vec![Obstacle::plane(DVec3::ZERO, DVec3::Z).expect("sol")];
         coupling.friction = FRICTION;
         coupling.scheme = physics_deformable::Scheme::Trapezoidal;
+        // Les pièces empilées sur le bloc pèsent par celles qui le touchent.
+        coupling.carry_weight(true);
         // Faces des tétraèdres vues une seule fois : la peau.
         let mut seen: BTreeMap<[usize; 3], (u32, [usize; 3])> = BTreeMap::new();
         for tet in &tets {
@@ -813,7 +815,7 @@ impl Scene {
             let simple = self
                 .simulation
                 .shape(body)
-                .is_some_and(|shape| shape.primitive().is_some());
+                .is_some_and(|shape| shape.oriented_primitive().is_some());
             if !simple || !soft.near(particle.position().0, 1.0) {
                 continue;
             }

@@ -12,7 +12,7 @@ use physics_coupling::{Coupling, CouplingError};
 use physics_deformable::{Material, Solid, TetMesh};
 use physics_dynamics::UniformGravity;
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 const H: f64 = 5e-3;
 
 fn solid(size: DVec3, divisions: (usize, usize, usize), young: f64) -> Coupling {
@@ -174,6 +174,69 @@ fn two_boxes_stacked_on_the_column_press_it_by_their_total_weight() {
 }
 
 #[test]
+fn the_carried_weight_is_counted_without_the_caller_adding_it() {
+    // Même cas que ci-dessus, mais la charge inscrite est le seul poids du corps du
+    // bas : `carry_weight` y ajoute l'appui du corps du haut.
+    let mut coupling = column();
+    coupling.carry_weight(true);
+    let (mass, upper) = (1000.0, 1000.0);
+    let (mut simulation, low) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    let half = DVec3::new(0.15, 0.15, 0.1);
+    simulation.set_collider(low, box_collider(half)).unwrap();
+    let particle = Particle::new(
+        Position(DVec3::new(0.1, 0.1, 1.3)),
+        Velocity(DVec3::ZERO),
+        Mass(upper),
+    )
+    .unwrap();
+    let high = simulation.add_body(particle, gravity(G)).unwrap();
+    simulation.set_collider(high, box_collider(half)).unwrap();
+    coupling.attach(low, DVec3::new(0.0, 0.0, -mass * G));
+    for _ in 0..400 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let bottom = simulation.body(low).unwrap().position().0.z - 0.1;
+    let expected = ((mass + upper) * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        ((1.0 - bottom) - expected).abs() <= 0.05 * expected,
+        "{} m contre {expected} m",
+        1.0 - bottom
+    );
+}
+
+#[test]
+fn the_carried_weight_is_counted_with_sleeping_enabled() {
+    // Même cas que ci-dessus, mais la charge inscrite est le seul poids du corps du
+    // bas : `carry_weight` y ajoute l'appui du corps du haut.
+    let mut coupling = column();
+    coupling.carry_weight(true);
+    let (mass, upper) = (1000.0, 1000.0);
+    let (mut simulation, low) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    simulation.use_sleeping();
+    let half = DVec3::new(0.15, 0.15, 0.1);
+    simulation.set_collider(low, box_collider(half)).unwrap();
+    let particle = Particle::new(
+        Position(DVec3::new(0.1, 0.1, 1.3)),
+        Velocity(DVec3::ZERO),
+        Mass(upper),
+    )
+    .unwrap();
+    let high = simulation.add_body(particle, gravity(G)).unwrap();
+    simulation.set_collider(high, box_collider(half)).unwrap();
+    coupling.attach(low, DVec3::new(0.0, 0.0, -mass * G));
+    for _ in 0..400 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let bottom = simulation.body(low).unwrap().position().0.z - 0.1;
+    let expected = ((mass + upper) * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        ((1.0 - bottom) - expected).abs() <= 0.05 * expected,
+        "{} m contre {expected} m",
+        1.0 - bottom
+    );
+}
+
+#[test]
 fn a_cylinder_rests_on_the_column_and_a_wrong_integrator_is_refused() {
     let mut coupling = column();
     let mass = 2000.0;
@@ -268,6 +331,80 @@ fn a_structures_piece_rests_on_a_deformable_column() {
         (sunk - expected).abs() <= 0.05 * expected,
         "{sunk} m contre {expected} m"
     );
+}
+
+/// Pavé d'acier de demi-côtés `half`, créé tourné de `angle` autour de z, posé sur la
+/// colonne : vérifie la compression.
+fn rotated_piece_rests_on_the_column(half: DVec3, angle: f64) {
+    use physics_structures::{Fixing, Material as Stuff, Placed, Structures};
+    // Pavé d'acier de `physics-structures` posé sur la colonne : `Structures::step`
+    // avance la simulation, le couplage lui donne avant cela l'impulsion du solide.
+    let field = DVec3::new(0.0, 0.0, -G);
+    let far = Particle::new(
+        Position(DVec3::new(0.0, 0.0, 1e3)),
+        Velocity(DVec3::ZERO),
+        Mass(1.0),
+    )
+    .unwrap();
+    let mut simulation = Simulation::new(far, Vec::new(), Time(H))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
+    let witness = simulation.bodies().next().unwrap();
+    simulation.remove_body(witness);
+    simulation
+        .add_field(Box::new(UniformGravity::new(Acceleration(field)).unwrap()))
+        .unwrap();
+    let mut structures = Structures::new(field, 0.0, 0.0);
+    let material = Stuff::named("ACIER").unwrap();
+    let shape = Arc::new(Cuboid::new(half).unwrap());
+    let mass = material.density * 8.0 * half.x * half.y * half.z;
+    let part = structures
+        .add(
+            &mut simulation,
+            Placed {
+                shape,
+                position: DVec3::new(0.1, 0.1, 1.1),
+                orientation: engine_core::DQuat::from_rotation_z(angle),
+                velocity: DVec3::ZERO,
+                material,
+                mass,
+                vertices: Vec::new(),
+            },
+            &[],
+            Fixing::Resting,
+        )
+        .unwrap();
+    let id = structures.body(part).unwrap();
+
+    let mut coupling = solid(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6), 1e9);
+    coupling.loads = coupling
+        .solid
+        .masses()
+        .iter()
+        .map(|m| DVec3::new(0.0, 0.0, -m * G))
+        .collect();
+    coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+    coupling.attach(id, DVec3::new(0.0, 0.0, -mass * G));
+    for _ in 0..200 {
+        coupling.couple(&mut simulation).unwrap();
+        structures.step(&mut simulation).unwrap();
+    }
+    let (center, _) = structures.pose(&simulation, part).unwrap();
+    let sunk = 1.0 - (center.z - half.z);
+    let expected = (mass * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        (sunk - expected).abs() <= 0.05 * expected,
+        "{sunk} m contre {expected} m"
+    );
+}
+
+#[test]
+fn a_piece_created_rotated_rests_on_a_deformable_column() {
+    // 45° : l'empreinte carrée devient un losange qui couvre les quatre sommets.
+    rotated_piece_rests_on_the_column(DVec3::new(0.16, 0.16, 0.1), std::f64::consts::FRAC_PI_4);
+    // 90° : empreinte de 24 × 30 cm. Avant l'accélération d'Anderson du point fixe, ce
+    // cas (110 kg, colonne raide) ne convergeait pas (`NotConverged`).
+    rotated_piece_rests_on_the_column(DVec3::new(0.15, 0.12, 0.1), std::f64::consts::FRAC_PI_2);
 }
 
 #[test]

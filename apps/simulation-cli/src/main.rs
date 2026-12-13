@@ -53,7 +53,7 @@ Options :
 ";
 
 const HEADER: &str = "step,time_s,x_m,y_m,z_m,vx_m_per_s,vy_m_per_s,vz_m_per_s";
-const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 /// Volume d'une bille de 1 cm de diamètre, en m³.
 const BEAD_VOLUME: f64 = std::f64::consts::PI / 6.0 * 1e-6;
 

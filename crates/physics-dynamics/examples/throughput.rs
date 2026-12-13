@@ -22,7 +22,7 @@ fn scene(count: usize, collisions: bool) -> Simulation {
     for index in 1..count {
         simulation.add_body(place(index), Vec::new()).unwrap();
     }
-    let field = Acceleration(DVec3::new(0.0, 0.0, -9.81));
+    let field = Acceleration(DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY));
     simulation
         .add_field(Box::new(UniformGravity::new(field).unwrap()))
         .unwrap();

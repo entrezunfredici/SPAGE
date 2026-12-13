@@ -43,6 +43,85 @@ pub enum Primitive {
     },
 }
 
+impl Primitive {
+    /// Distance signée de `local` (point dans le repère de la forme, origine au
+    /// centre) à la surface — négative à l'intérieur — et normale sortante au point
+    /// le plus proche (à l'intérieur : celle de la face la plus proche). Formules
+    /// analytiques, exactes ; cf. Ericson, *Real-Time Collision Detection* (2005),
+    /// §5.1 pour le pavé.
+    pub fn signed_distance(&self, local: DVec3) -> (f64, DVec3) {
+        match *self {
+            Self::Sphere { radius } => {
+                let length = local.length();
+                let normal = if length > 0.0 {
+                    local / length
+                } else {
+                    DVec3::Z
+                };
+                (length - radius, normal)
+            }
+            Self::Capsule {
+                half_length,
+                radius,
+            } => {
+                let nearest = DVec3::new(0.0, 0.0, local.z.clamp(-half_length, half_length));
+                let offset = local - nearest;
+                let length = offset.length();
+                let normal = if length > 0.0 {
+                    offset / length
+                } else {
+                    DVec3::X
+                };
+                (length - radius, normal)
+            }
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => {
+                let radial = DVec3::new(local.x, local.y, 0.0);
+                let across = radial.length();
+                let (qx, qz) = (across - radius, local.z.abs() - half_height);
+                let side = if across > 0.0 {
+                    radial / across
+                } else {
+                    DVec3::X
+                };
+                let up = DVec3::Z * 1.0_f64.copysign(local.z);
+                let outside = (qx.max(0.0) * qx.max(0.0) + qz.max(0.0) * qz.max(0.0)).sqrt();
+                if outside > 0.0 {
+                    ((outside), (side * qx.max(0.0) + up * qz.max(0.0)) / outside)
+                } else if qx >= qz {
+                    (qx, side)
+                } else {
+                    (qz, up)
+                }
+            }
+            Self::Box { half } => {
+                let q = local.abs() - half;
+                let outside = q.max(DVec3::ZERO);
+                if outside.length() > 0.0 {
+                    (
+                        outside.length(),
+                        local.signum() * outside.normalize_or_zero(),
+                    )
+                } else {
+                    // Dedans : la face la plus proche.
+                    let axis = if q.x >= q.y && q.x >= q.z {
+                        0
+                    } else if q.y >= q.z {
+                        1
+                    } else {
+                        2
+                    };
+                    let mut normal = DVec3::ZERO;
+                    normal[axis] = if local[axis] >= 0.0 { 1.0 } else { -1.0 };
+                    (q[axis], normal)
+                }
+            }
+        }
+    }
+}
+
 /// Forme d'un corps, centrée sur sa position. Dimensions en mètres.
 pub trait Shape: Debug + Send + Sync {
     /// Point du cœur convexe le plus éloigné dans cette direction, relatif au
@@ -65,6 +144,23 @@ pub trait Shape: Debug + Send + Sync {
     /// cylindre ou un pavé.
     fn primitive(&self) -> Option<Primitive> {
         None
+    }
+
+    /// Comme [`Self::primitive`], avec la rotation propre de la forme dans le repère du
+    /// corps (identité sauf pour une forme [`Oriented`]) : la forme du monde est
+    /// `orientation du corps × rotation × primitive`.
+    fn oriented_primitive(&self) -> Option<(Primitive, DQuat)> {
+        self.primitive()
+            .map(|primitive| (primitive, DQuat::IDENTITY))
+    }
+
+    /// Distance signée d'un point (repère du corps, origine au centre) à la forme et
+    /// normale sortante, pour une forme décrite par dimensions (voir
+    /// [`Primitive::signed_distance`]) ; `None` sinon.
+    fn signed_distance(&self, point: DVec3) -> Option<(f64, DVec3)> {
+        let (primitive, rotation) = self.oriented_primitive()?;
+        let (distance, normal) = primitive.signed_distance(rotation.inverse() * point);
+        Some((distance, rotation * normal))
     }
 
     /// Pièces d'une forme composée ; vide pour une forme simple.
@@ -484,6 +580,13 @@ impl Shape for Compound {
         }
     }
 
+    fn oriented_primitive(&self) -> Option<(Primitive, DQuat)> {
+        match self.parts.as_slice() {
+            [part] if part.offset.length_squared() <= 1e-24 => part.shape.oriented_primitive(),
+            _ => None,
+        }
+    }
+
     fn parts(&self) -> &[Part] {
         &self.parts
     }
@@ -531,6 +634,12 @@ impl Shape for Oriented {
             .max(self.rotation.z.abs())
             <= 1e-12;
         identity.then(|| self.shape.primitive()).flatten()
+    }
+
+    fn oriented_primitive(&self) -> Option<(Primitive, DQuat)> {
+        self.shape
+            .oriented_primitive()
+            .map(|(primitive, inner)| (primitive, self.rotation * inner))
     }
 
     fn support(&self, direction: DVec3) -> Option<DVec3> {
@@ -583,5 +692,46 @@ impl Plane {
 impl Shape for Plane {
     fn plane_normal(&self) -> Option<DVec3> {
         Some(self.normal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_shapes_give_their_signed_distance() {
+        let sphere = Sphere::new(0.5).unwrap();
+        let (d, n) = sphere.signed_distance(DVec3::new(0.0, 2.0, 0.0)).unwrap();
+        assert!((d - 1.5).abs() < 1e-14 && (n - DVec3::Y).length() < 1e-14);
+        let cuboid = Cuboid::new(DVec3::new(1.0, 2.0, 3.0)).unwrap();
+        // Dehors, au-dessus de la face x : distance 1, normale +x.
+        let (d, n) = cuboid.signed_distance(DVec3::new(2.0, 0.5, 0.5)).unwrap();
+        assert!((d - 1.0).abs() < 1e-14 && (n - DVec3::X).length() < 1e-14);
+        // Dedans : face la plus proche (x à 0,5 de la face).
+        let (d, n) = cuboid.signed_distance(DVec3::new(0.5, 0.0, 0.0)).unwrap();
+        assert!((d + 0.5).abs() < 1e-14 && (n - DVec3::X).length() < 1e-14);
+        // Coin : distance √3, normale diagonale.
+        let (d, n) = cuboid.signed_distance(DVec3::new(2.0, 3.0, 4.0)).unwrap();
+        assert!((d - 3.0_f64.sqrt()).abs() < 1e-14);
+        assert!((n - DVec3::ONE / 3.0_f64.sqrt()).length() < 1e-14);
+    }
+
+    #[test]
+    fn an_oriented_shape_turns_its_distance_with_it() {
+        let cuboid = Arc::new(Cuboid::new(DVec3::new(1.0, 0.5, 0.5)).unwrap());
+        // Tourné de 90° autour de z : le grand côté (x) devient y.
+        let oriented =
+            Oriented::new(cuboid, DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2)).unwrap();
+        let (d, n) = oriented.signed_distance(DVec3::new(0.0, 3.0, 0.0)).unwrap();
+        assert!((d - 2.0).abs() < 1e-12 && (n - DVec3::Y).length() < 1e-12);
+        let (d, _) = oriented.signed_distance(DVec3::new(3.0, 0.0, 0.0)).unwrap();
+        assert!((d - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_shape_without_dimensions_has_no_signed_distance() {
+        let plane = Plane::new(DVec3::Z).unwrap();
+        assert!(plane.signed_distance(DVec3::ZERO).is_none());
     }
 }

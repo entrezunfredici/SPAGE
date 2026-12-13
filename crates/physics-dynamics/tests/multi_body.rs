@@ -15,7 +15,7 @@ const METHODS: [Integrator; 3] = [
     Integrator::SemiImplicitEuler,
     Integrator::VelocityVerlet,
 ];
-const FIELD: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+const FIELD: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 
 fn particle(position: DVec3, velocity: DVec3, mass: f64) -> Particle {
     Particle::new(Position(position), Velocity(velocity), Mass(mass)).unwrap()

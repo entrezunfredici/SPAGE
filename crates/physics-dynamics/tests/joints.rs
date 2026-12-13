@@ -6,7 +6,7 @@ use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{BodyId, Collider, DVec3, ForceModel, Particle, Simulation, Sphere};
 use physics_dynamics::UniformGravity;
 
-const G: f64 = 9.81;
+const G: f64 = engine_core::EARTH_GRAVITY;
 /// Masse, rayon de la boule et distance de son centre au pivot.
 const MASS: f64 = 2.0;
 const RADIUS: f64 = 0.1;

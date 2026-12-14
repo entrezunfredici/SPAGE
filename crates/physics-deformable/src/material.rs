@@ -1,13 +1,20 @@
 //! Matériau élastique linéaire isotrope.
 
-use crate::DeformableError;
+use crate::{Curve, DeformableError};
 
 /// Propriétés thermiques d'un matériau isotrope.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Chaque propriété est une valeur constante, ou une [`Curve`] de la température
+/// (la valeur constante donnée à la construction sert alors de repli et de valeur
+/// de référence : `conductivity()` etc. rendent toujours la valeur constante).
+#[derive(Debug, Clone, PartialEq)]
 pub struct Thermal {
     conductivity: f64,
     specific_heat: f64,
     expansion: f64,
+    conductivity_curve: Option<Curve>,
+    specific_heat_curve: Option<Curve>,
+    expansion_curve: Option<Curve>,
 }
 
 impl Thermal {
@@ -37,7 +44,78 @@ impl Thermal {
             conductivity,
             specific_heat,
             expansion,
+            conductivity_curve: None,
+            specific_heat_curve: None,
+            expansion_curve: None,
         })
+    }
+
+    /// Conductivité `k(T)` (W/m/K, valeurs `> 0`) à la place de la constante.
+    pub fn with_conductivity_curve(mut self, curve: Curve) -> Result<Self, DeformableError> {
+        if !curve.positive() {
+            return Err(DeformableError::InvalidMaterial(
+                "la conductivité doit rester strictement positive",
+            ));
+        }
+        self.conductivity_curve = Some(curve);
+        Ok(self)
+    }
+
+    /// Chaleur massique `c(T)` (J/kg/K, valeurs `> 0`) à la place de la constante.
+    pub fn with_specific_heat_curve(mut self, curve: Curve) -> Result<Self, DeformableError> {
+        if !curve.positive() {
+            return Err(DeformableError::InvalidMaterial(
+                "la chaleur massique doit rester strictement positive",
+            ));
+        }
+        self.specific_heat_curve = Some(curve);
+        Ok(self)
+    }
+
+    /// Coefficient de dilatation **tangent** `α(T) = dε/dT` (1/K) à la place de la
+    /// constante : la déformation thermique est `ε(T) = ∫ α dθ` depuis la
+    /// température de référence (voir [`Self::thermal_strain`]).
+    pub fn with_expansion_curve(mut self, curve: Curve) -> Self {
+        self.expansion_curve = Some(curve);
+        self
+    }
+
+    /// Conductivité à la température `t` (K).
+    pub fn conductivity_at(&self, t: f64) -> f64 {
+        self.conductivity_curve
+            .as_ref()
+            .map_or(self.conductivity, |c| c.value(t))
+    }
+
+    /// Chaleur massique à la température `t` (K).
+    pub fn specific_heat_at(&self, t: f64) -> f64 {
+        self.specific_heat_curve
+            .as_ref()
+            .map_or(self.specific_heat, |c| c.value(t))
+    }
+
+    /// Vrai si la conductivité ou la chaleur massique dépend de la température.
+    pub fn varies_in_conduction(&self) -> bool {
+        self.conductivity_curve.is_some() || self.specific_heat_curve.is_some()
+    }
+
+    /// Chaleur massique intégrée `∫_a^b c(θ) dθ` (J/kg) : variation de l'enthalpie
+    /// massique entre `a` et `b` (K).
+    pub fn enthalpy_change(&self, a: f64, b: f64) -> f64 {
+        self.specific_heat_curve
+            .as_ref()
+            .map_or(self.specific_heat * (b - a), |c| c.integral(a, b))
+    }
+
+    /// Déformation thermique linéique `ε = ∫_{T_ref}^{T} α(θ) dθ` à la température
+    /// `t`, pour la température de référence `reference` (K) où le corps est sans
+    /// déformation thermique. Avec `α` constant : `α (T − T_ref)`.
+    pub fn thermal_strain(&self, t: f64, reference: f64) -> f64 {
+        self.expansion_curve
+            .as_ref()
+            .map_or(self.expansion * (t - reference), |c| {
+                c.integral(reference, t)
+            })
     }
 
     /// Conductivité thermique `k` (W/m/K).
@@ -60,12 +138,13 @@ impl Thermal {
 ///
 /// Paramètres de Lamé (Sifakis et Barbič 2012, §3.2) :
 /// `μ = E / (2 (1 + ν))` et `λ = E ν / ((1 + ν)(1 − 2ν))`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Material {
     young: f64,
     poisson: f64,
     density: f64,
     thermal: Option<Thermal>,
+    young_factor: Option<Curve>,
 }
 
 impl Material {
@@ -92,6 +171,7 @@ impl Material {
             poisson,
             density,
             thermal: None,
+            young_factor: None,
         })
     }
 
@@ -99,6 +179,30 @@ impl Material {
     pub fn with_thermal(mut self, thermal: Thermal) -> Self {
         self.thermal = Some(thermal);
         self
+    }
+
+    /// Le module de Young varie avec la température : `E(T) = E · f(T)`, `f` étant le
+    /// **facteur de réduction** donné par `curve` (sans dimension, `> 0`, `1` à la
+    /// température de référence), `ν` restant constant. Convention des tables
+    /// d'acier de l'Eurocode 3 (EN 1993-1-2, facteur `k_E,θ`).
+    pub fn with_young_factor(mut self, curve: Curve) -> Result<Self, DeformableError> {
+        if !curve.positive() {
+            return Err(DeformableError::InvalidMaterial(
+                "le facteur de réduction du module doit rester strictement positif",
+            ));
+        }
+        self.young_factor = Some(curve);
+        Ok(self)
+    }
+
+    /// Facteur `f(T)` du module de Young à la température `t` (K) ; `1` sans courbe.
+    pub fn young_factor_at(&self, t: f64) -> f64 {
+        self.young_factor.as_ref().map_or(1.0, |c| c.value(t))
+    }
+
+    /// Vrai si le module dépend de la température.
+    pub fn young_varies(&self) -> bool {
+        self.young_factor.is_some()
     }
 
     /// Propriétés thermiques, s'il y en a.

@@ -1,7 +1,7 @@
 //! Cas « Solides déformables, chaleur » de `.agents/validation/reference-cases.md`.
 
 use glam::DVec3;
-use physics_deformable::{Material, Solid, TetMesh, Thermal};
+use physics_deformable::{Curve, Material, Solid, TetMesh, Thermal};
 
 const LENGTH: f64 = 1.0;
 const T_REF: f64 = 300.0;
@@ -146,7 +146,10 @@ fn a_sine_profile_decays_like_the_heat_equation_says() {
 
 /// Solide chauffé de `rise` K, appuyé juste assez pour ne pas bouger en bloc.
 fn heated_bar(rise: f64, clamp_ends: bool) -> (Solid, Vec<DVec3>) {
-    let mut solid = bar(6);
+    heated_bar_of(bar(6), rise, clamp_ends)
+}
+
+fn heated_bar_of(mut solid: Solid, rise: f64, clamp_ends: bool) -> (Solid, Vec<DVec3>) {
     let n = solid.mesh().rest().len();
     solid
         .set_temperatures(&vec![T_REF + rise; n], T_REF)
@@ -247,4 +250,165 @@ fn thermal_inputs_are_checked() {
     // Une dilatation qui annule le volume est refusée.
     let mut absurd = bar(2);
     assert!(absurd.set_temperatures(&vec![300.0; n], 1e9).is_err());
+}
+
+/// Barre d'acier dont les propriétés varient avec la température.
+fn varying_bar(n: usize, material: Material) -> Solid {
+    let mesh = TetMesh::block(DVec3::new(LENGTH, 0.1, 0.1), (n, 1, 1)).unwrap();
+    Solid::new(mesh, material)
+}
+
+fn steel_with(thermal: Thermal) -> Material {
+    Material::new(210e9, 0.3, 7800.0)
+        .unwrap()
+        .with_thermal(thermal)
+}
+
+fn base_thermal() -> Thermal {
+    Thermal::new(50.0, 500.0, 1.2e-5).unwrap()
+}
+
+#[test]
+fn a_free_bar_expands_by_the_integral_of_the_tangent_coefficient() {
+    // `α(T) = 1e-5 + 4e-8 (T − 300)` : `ε = ∫ α dT = 1e-5 ΔT + 2e-8 ΔT²`, soit
+    // `1,2e-3` pour 100 K (`1,0e-3` avec le seul `α(300 K)`).
+    let curve = Curve::new(vec![(300.0, 1e-5), (800.0, 3e-5)]).unwrap();
+    let material = steel_with(base_thermal().with_expansion_curve(curve));
+    let (solid, x) = heated_bar_of(varying_bar(6, material), 100.0, false);
+    let s = 1.0 + 1.2e-3;
+    let worst = solid
+        .mesh()
+        .rest()
+        .iter()
+        .zip(&x)
+        .map(|(p, q)| (*q - *p * s).length())
+        .fold(0.0, f64::max);
+    assert!(worst <= 1e-12, "écart à la dilatation libre {worst} m");
+}
+
+#[test]
+fn a_held_bar_pushes_with_the_modulus_at_its_temperature() {
+    // `E(T) = E · f(T)`, `f` de 1 (300 K) à 0,5 (500 K) : à 310 K, `f = 0,975`.
+    let factor = Curve::new(vec![(300.0, 1.0), (500.0, 0.5)]).unwrap();
+    let material = steel_with(base_thermal())
+        .with_young_factor(factor)
+        .unwrap();
+    let rise = 10.0;
+    let (solid, x) = heated_bar_of(varying_bar(6, material), rise, true);
+    let forces = solid.forces(&x).unwrap();
+    let on_left: f64 = solid
+        .mesh()
+        .rest()
+        .iter()
+        .zip(&forces)
+        .filter(|(p, _)| p.x == 0.0)
+        .map(|(_, f)| f.x)
+        .sum();
+    let expected = 0.975 * 210e9 * 1.2e-5 * rise * 0.1 * 0.1;
+    assert!(
+        (on_left + expected).abs() <= 5e-4 * expected,
+        "{on_left} N contre {expected} N"
+    );
+}
+
+/// Écart maximal au profil permanent de `k(T) = 50 + 0,5 (T − 300)` entre `300 K` et
+/// `400 K` : `∫ k dT = 50 u + 0,25 u²` (`u = T − 300`) est linéaire en `x`
+/// (transformation de Kirchhoff).
+fn kirchhoff_error(n: usize) -> f64 {
+    let curve = Curve::new(vec![(300.0, 50.0), (400.0, 100.0)]).unwrap();
+    let thermal = base_thermal().with_conductivity_curve(curve).unwrap();
+    let solid = varying_bar(n, steel_with(thermal));
+    let count = solid.mesh().rest().len();
+    let rest = solid.mesh().rest().to_vec();
+    let fixed: Vec<(usize, f64)> = rest
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            if p.x == 0.0 {
+                Some((i, 300.0))
+            } else if p.x == LENGTH {
+                Some((i, 400.0))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut t = vec![T_REF; count];
+    for _ in 0..12 {
+        solid
+            .conduct_heat(&mut t, &vec![0.0; count], &fixed, 10.0 * tau())
+            .unwrap();
+    }
+    rest.iter()
+        .zip(&t)
+        .map(|(p, t)| {
+            let exact = 300.0 + (-50.0 + (2500.0 + 7500.0 * p.x / LENGTH).sqrt()) / 0.5;
+            (t - exact).abs()
+        })
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_conductivity_that_grows_with_temperature_gives_the_kirchhoff_profile() {
+    let (coarse, fine) = (kirchhoff_error(10), kirchhoff_error(20));
+    // Le profil n'est pas linéaire (`T(L/2) = 358,1 K` au lieu de 350 K) : on le
+    // retrouve. Erreur mesurée `0,022 K` (10 mailles) puis `0,011 K` (20) : ordre 1,
+    // parce que `k` d'un tétraèdre est évaluée à la moyenne de ses quatre sommets,
+    // qui n'est pas la température au milieu de la maille (trois sommets d'un côté,
+    // un de l'autre).
+    assert!(fine <= 0.03, "écart {fine} K");
+    assert!(
+        fine <= coarse / 1.5,
+        "{coarse} K puis {fine} K : pas de convergence"
+    );
+}
+
+#[test]
+fn a_specific_heat_that_varies_still_conserves_the_energy_exactly() {
+    let curve = Curve::new(vec![(300.0, 400.0), (800.0, 900.0)]).unwrap();
+    let thermal = base_thermal().with_specific_heat_curve(curve).unwrap();
+    let solid = varying_bar(10, steel_with(thermal));
+    let constant = bar(10);
+    let n = solid.mesh().rest().len();
+    let mut power = vec![0.0; n];
+    power[3] = 2e4;
+    let (mut t, mut t_constant) = (vec![T_REF; n], vec![T_REF; n]);
+    for _ in 0..20 {
+        solid.conduct_heat(&mut t, &power, &[], 5.0).unwrap();
+        constant
+            .conduct_heat(&mut t_constant, &power, &[], 5.0)
+            .unwrap();
+    }
+    // 2e4 W pendant 100 s : 2e6 J, quelle que soit `c(T)`.
+    let added = solid.thermal_energy(&t, T_REF).unwrap();
+    assert!((added - 2e6).abs() <= 1e-9 * 2e6, "{added} J");
+    // Et la température diffère bien de celle d'une chaleur massique constante.
+    let hottest = |t: &[f64]| t.iter().cloned().fold(0.0, f64::max);
+    assert!((hottest(&t) - hottest(&t_constant)).abs() > 1.0);
+}
+
+#[test]
+fn constant_curves_give_the_same_result_as_constants() {
+    let flat = |v| Curve::constant(v).unwrap();
+    let thermal = base_thermal()
+        .with_conductivity_curve(flat(50.0))
+        .unwrap()
+        .with_specific_heat_curve(flat(500.0))
+        .unwrap()
+        .with_expansion_curve(flat(1.2e-5));
+    let (a, b) = (varying_bar(8, steel_with(thermal)), bar(8));
+    let n = a.mesh().rest().len();
+    let mut power = vec![0.0; n];
+    power[2] = 500.0;
+    let (mut ta, mut tb) = (vec![T_REF; n], vec![T_REF; n]);
+    for _ in 0..10 {
+        a.conduct_heat(&mut ta, &power, &[], 3.0).unwrap();
+        b.conduct_heat(&mut tb, &power, &[], 3.0).unwrap();
+    }
+    let worst = ta
+        .iter()
+        .zip(&tb)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max);
+    assert!(worst <= 1e-9, "{worst} K");
 }

@@ -4,6 +4,7 @@
 //! Toutes les grandeurs sont en unités SI (m, kg, s, Pa, N, J), en `f64`.
 
 mod contact;
+mod curve;
 mod element;
 mod error;
 mod material;
@@ -13,6 +14,7 @@ mod solve;
 mod thermal;
 
 pub use contact::Obstacle;
+pub use curve::Curve;
 pub use error::DeformableError;
 pub use glam::{DMat3, DVec3};
 pub use material::{Material, Thermal};

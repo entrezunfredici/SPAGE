@@ -50,16 +50,32 @@ impl TetMesh {
                 "bloc : tailles et divisions > 0",
             ));
         }
+        let axis = |length: f64, n: usize| -> Vec<f64> {
+            (0..=n).map(|i| length * i as f64 / n as f64).collect()
+        };
+        Self::graded(&axis(size.x, nx), &axis(size.y, ny), &axis(size.z, nz))
+    }
+
+    /// Bloc dont les plans de sommets sont aux coordonnées `xs`, `ys`, `zs`
+    /// (strictement croissantes, au moins deux chacune) : un maillage **gradué**, plus
+    /// fin là où l'on veut de la précision (sous un indenteur par exemple), au prix de
+    /// cubes allongés ailleurs. Même découpage de Kuhn que [`Self::block`].
+    pub fn graded(xs: &[f64], ys: &[f64], zs: &[f64]) -> Result<Self, DeformableError> {
+        let increasing = |v: &[f64]| {
+            v.len() >= 2 && v.iter().all(|c| c.is_finite()) && v.windows(2).all(|w| w[0] < w[1])
+        };
+        if !(increasing(xs) && increasing(ys) && increasing(zs)) {
+            return Err(DeformableError::InvalidMesh(
+                "maillage gradué : coordonnées finies, strictement croissantes, deux au moins",
+            ));
+        }
+        let (nx, ny, nz) = (xs.len() - 1, ys.len() - 1, zs.len() - 1);
         let index = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
         let mut rest = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
-        for k in 0..=nz {
-            for j in 0..=ny {
-                for i in 0..=nx {
-                    rest.push(DVec3::new(
-                        size.x * i as f64 / nx as f64,
-                        size.y * j as f64 / ny as f64,
-                        size.z * k as f64 / nz as f64,
-                    ));
+        for z in zs {
+            for y in ys {
+                for x in xs {
+                    rest.push(DVec3::new(*x, *y, *z));
                 }
             }
         }
@@ -105,6 +121,32 @@ impl TetMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_graded_block_tiles_its_volume_and_matches_the_uniform_block() {
+        let uniform = TetMesh::block(DVec3::new(1.0, 2.0, 3.0), (2, 4, 3)).unwrap();
+        let same = TetMesh::graded(
+            &[0.0, 0.5, 1.0],
+            &[0.0, 0.5, 1.0, 1.5, 2.0],
+            &[0.0, 1.0, 2.0, 3.0],
+        )
+        .unwrap();
+        assert_eq!(uniform.rest(), same.rest());
+        assert_eq!(uniform.tets(), same.tets());
+        // Maillage gradué : le volume des tétraèdres vaut celui du bloc.
+        let graded = TetMesh::graded(&[0.0, 0.1, 0.5, 2.0], &[0.0, 1.0], &[0.0, 0.2, 1.0]).unwrap();
+        let volume: f64 = graded
+            .tets()
+            .iter()
+            .map(|t| {
+                let r = |k: usize| graded.rest()[t[k]];
+                ((r(1) - r(0)).cross(r(2) - r(0)).dot(r(3) - r(0))).abs() / 6.0
+            })
+            .sum();
+        assert!((volume - 2.0 * 1.0 * 1.0).abs() < 1e-12, "{volume}");
+        assert!(TetMesh::graded(&[0.0], &[0.0, 1.0], &[0.0, 1.0]).is_err());
+        assert!(TetMesh::graded(&[0.0, 0.0], &[0.0, 1.0], &[0.0, 1.0]).is_err());
+    }
 
     #[test]
     fn a_block_fills_its_volume_with_valid_tetrahedra() {

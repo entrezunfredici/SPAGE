@@ -19,6 +19,8 @@ pub(crate) struct Element {
     pub(crate) volume: f64,
     /// Dilatation thermique libre `s = 1 + α ΔT` : `F = F_e (s I)`.
     pub(crate) stretch: f64,
+    /// Facteur du module de Young de l'élément (`E(T)/E` ; `1` sans dépendance).
+    pub(crate) modulus: f64,
 }
 
 /// Éléments qui touchent chaque sommet, dans l'ordre croissant des éléments :
@@ -97,6 +99,7 @@ pub(crate) fn elements(mesh: &TetMesh) -> Vec<Element> {
                 dm_inv: dm.inverse(),
                 volume: dm.determinant().abs() / 6.0,
                 stretch: 1.0,
+                modulus: 1.0,
             }
         })
         .collect()
@@ -151,7 +154,7 @@ pub(crate) fn energy(
         let diff = f - r;
         let squared: f64 = diff.to_cols_array().iter().map(|v| v * v).sum();
         let t = trace(r.transpose() * f - DMat3::IDENTITY);
-        Ok(e.stretch.powi(3) * e.volume * (mu * squared + 0.5 * lambda * t * t))
+        Ok(e.modulus * e.stretch.powi(3) * e.volume * (mu * squared + 0.5 * lambda * t * t))
     });
     // Somme dans l'ordre des éléments : mêmes bits que la boucle en série.
     per_element
@@ -178,7 +181,8 @@ pub(crate) fn forces(
         let e = &elements[i];
         let f = gradient(e, x) * (1.0 / e.stretch);
         let r = rotation(f).ok_or(DeformableError::InvertedElement(i))?;
-        let p = (f - r) * (2.0 * mu) + r * (lambda * trace(r.transpose() * f - DMat3::IDENTITY));
+        let p = ((f - r) * (2.0 * mu) + r * (lambda * trace(r.transpose() * f - DMat3::IDENTITY)))
+            * e.modulus;
         // `∂(s³ Ψ(F/s))/∂F = s² P(F_e)`.
         let h = -(p * e.dm_inv.transpose()) * (e.volume * e.stretch * e.stretch);
         Ok((r, corners(h)))
@@ -219,8 +223,8 @@ pub(crate) fn stiffness_apply(
         *part = response(
             e,
             &rotations[i],
-            mu,
-            lambda,
+            mu * e.modulus,
+            lambda * e.modulus,
             [delta[a], delta[b], delta[c], delta[d]],
         );
     });
@@ -240,7 +244,8 @@ fn forces_serial(
     for (i, e) in elements.iter().enumerate() {
         let f = gradient(e, x) * (1.0 / e.stretch);
         let r = rotation(f).ok_or(DeformableError::InvertedElement(i))?;
-        let p = (f - r) * (2.0 * mu) + r * (lambda * trace(r.transpose() * f - DMat3::IDENTITY));
+        let p = ((f - r) * (2.0 * mu) + r * (lambda * trace(r.transpose() * f - DMat3::IDENTITY)))
+            * e.modulus;
         let h = -(p * e.dm_inv.transpose()) * (e.volume * e.stretch * e.stretch);
         let [a, b, c, d] = e.nodes;
         out[a] += h.x_axis;
@@ -264,7 +269,13 @@ fn stiffness_apply_serial(
     out.fill(DVec3::ZERO);
     for (e, r) in elements.iter().zip(rotations) {
         let [a, b, c, d] = e.nodes;
-        let h = response(e, r, mu, lambda, [delta[a], delta[b], delta[c], delta[d]]);
+        let h = response(
+            e,
+            r,
+            mu * e.modulus,
+            lambda * e.modulus,
+            [delta[a], delta[b], delta[c], delta[d]],
+        );
         out[a] += h[0];
         out[b] += h[1];
         out[c] += h[2];
@@ -307,7 +318,8 @@ pub(crate) fn stiffness_diagonal(
             for axis in 0..3 {
                 let mut delta = [DVec3::ZERO; 4];
                 delta[corner][axis] = 1.0;
-                entry[axis] = response(e, r, mu, lambda, delta)[corner][axis];
+                entry[axis] =
+                    response(e, r, mu * e.modulus, lambda * e.modulus, delta)[corner][axis];
             }
         }
         diagonal

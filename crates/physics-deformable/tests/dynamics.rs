@@ -220,6 +220,98 @@ fn the_trapezoidal_period_error_decreases_at_about_second_order() {
     assert!((2.5..=4.5).contains(&ratio), "{p4} {p2} {p1} : {ratio}");
 }
 
+/// Mode propre le plus bas (flexion dans l'épaisseur la plus mince) du modèle
+/// discret, par itération inverse `u ← K⁻¹ M u` avec la statique ; amplitude
+/// `1e-4 m` au plus (régime linéaire). Retourne le déplacement et `ω²` (quotient
+/// de Rayleigh, exact pour un vecteur propre).
+fn pure_mode(solid: &Solid) -> (Vec<DVec3>, f64) {
+    let rest = solid.mesh().rest();
+    let fixed = clamp(solid);
+    let mass = |u: &[DVec3]| -> f64 {
+        u.iter()
+            .zip(solid.masses())
+            .map(|(d, m)| m * d.length_squared())
+            .sum()
+    };
+    let normalise = |u: &mut Vec<DVec3>| {
+        let top = u.iter().map(|d| d.length()).fold(0.0, f64::max);
+        u.iter_mut().for_each(|d| *d *= 1e-4 / top);
+    };
+    // Départ : flexion en `z`, qui excite surtout le mode le plus bas.
+    let mut u: Vec<DVec3> = rest
+        .iter()
+        .map(|p| DVec3::new(0.0, 0.0, p.x * p.x))
+        .collect();
+    normalise(&mut u);
+    let mut omega2 = 0.0;
+    for _ in 0..60 {
+        let loads: Vec<DVec3> = u.iter().zip(solid.masses()).map(|(d, m)| *d * *m).collect();
+        let x = solid.solve_static(&loads, &fixed).unwrap();
+        u = x.iter().zip(rest).map(|(a, b)| *a - *b).collect();
+        normalise(&mut u);
+        let shifted: Vec<DVec3> = u.iter().zip(rest).map(|(d, p)| *p + *d).collect();
+        omega2 = 2.0 * solid.energy(&shifted).unwrap() / mass(&u);
+    }
+    (u, omega2)
+}
+
+#[test]
+fn the_trapezoidal_frequency_of_a_pure_mode_has_the_exact_discrete_error() {
+    // Pour un mode de pulsation `ω`, la règle des trapèzes (Newmark 1/4, 1/2) donne
+    // exactement `q_n = cos(n θ)` avec `tan(θ/2) = ω h / 2` : la pulsation
+    // numérique `θ/h` est en retard de `(ω h)²/12` au premier terme. Mesure sur le
+    // mode propre discret (aucun autre mode, donc aucune pollution) : l'écart
+    // relatif doit suivre cette formule et diviser par 4 quand `h` est divisé par 2.
+    let mesh = TetMesh::block(DVec3::new(LENGTH, SIDE, SIDE / 2.0), (10, 1, 1)).unwrap();
+    let solid = Solid::new(mesh, Material::new(YOUNG, 0.3, DENSITY).unwrap());
+    let (mode, omega2) = pure_mode(&solid);
+    let omega = omega2.sqrt();
+    let rest = solid.mesh().rest().to_vec();
+    let fixed = clamp(&solid);
+    let norm: f64 = mode
+        .iter()
+        .zip(solid.masses())
+        .map(|(d, m)| m * d.length_squared())
+        .sum();
+    let horizon = 1.0 / omega;
+    let mut errors = Vec::new();
+    for h in [horizon / 25.0, horizon / 50.0, horizon / 100.0] {
+        let steps = (horizon / h).round() as usize;
+        let mut state = State {
+            positions: rest.iter().zip(&mode).map(|(p, d)| *p + *d).collect(),
+            velocities: vec![DVec3::ZERO; rest.len()],
+        };
+        let loads = vec![DVec3::ZERO; rest.len()];
+        for _ in 0..steps {
+            solid
+                .step(&mut state, &loads, &fixed, h, Scheme::Trapezoidal)
+                .unwrap();
+        }
+        let q: f64 = state
+            .positions
+            .iter()
+            .zip(&rest)
+            .zip(&mode)
+            .zip(solid.masses())
+            .map(|(((x, p), d), m)| m * (*x - *p).dot(*d))
+            .sum::<f64>()
+            / norm;
+        let theta = q.acos() / steps as f64 / h;
+        let relative = theta / omega - 1.0;
+        let formula = 2.0 * (omega * h / 2.0).atan() / (omega * h) - 1.0;
+        assert!(
+            // Résiduel mesuré (2e-6) : amplitude finie, mode propre approché.
+            (relative - formula).abs() <= 5e-6,
+            "h = {h} : {relative} contre {formula}"
+        );
+        errors.push(relative);
+    }
+    // Les différences successives éliminent le résidu commun de `ω` : un schéma
+    // d'ordre 2 les divise par 4 quand `h` est divisé par 2 (mesuré : 3,98).
+    let ratio = (errors[0] - errors[1]) / (errors[1] - errors[2]);
+    assert!((3.8..=4.2).contains(&ratio), "{ratio} ({errors:?})");
+}
+
 /// Les modes élevés (`ω h` grand) sont moins amortis par les trapèzes :
 /// le taux discret d'un mode est `α / (1 + ω² h² / 4)`. Le test mesure le
 /// premier mode à `h = 5e-4 s` (`ω h ≈ 0,09`). Mesuré à `t = 0,5 s` : `α = 4` donne

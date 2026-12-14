@@ -3,10 +3,17 @@
 //! Conduction : `ρ c ∂T/∂t = ∇·(k ∇T) + q`, éléments linéaires, capacité
 //! concentrée `C_i = Σ ρ c W / 4`, conductance d'élément `k W G Gᵀ` avec `G` les
 //! gradients des fonctions de forme, Euler implicite (inconditionnellement
-//! stable). Dilatation : `F = F_e (s I)`, `s = 1 + α ΔT` par élément (température
-//! moyenne de ses quatre sommets). Couplage **dans un sens** : la température
-//! dilate le solide ; la chaleur de déformation (effet thermoélastique) est
+//! stable). Dilatation : `F = F_e (s I)`, `s = 1 + ε(T̄)` par élément (`T̄` :
+//! température moyenne de ses quatre sommets, `ε = α ΔT` ou `∫ α dθ`). Couplage
+//! **dans un sens** : la température dilate le solide (et fait varier son module
+//! de Young, `E(T̄)`) ; la chaleur de déformation (effet thermoélastique) est
 //! négligée.
+//!
+//! **Propriétés variables** (`Curve`) : la conduction devient non linéaire. Forme
+//! enthalpie, `m_i [h(T'_i) − h(T_i)] / Δt + (K(T') T')_i = q_i` avec
+//! `h(T) = ∫ c dθ` (l'énergie est conservée quelle que soit `c(T)`), résolue par
+//! Newton sur la capacité (`dh/dT = c`) et point fixe sur la conductivité
+//! (`k` de chaque élément évaluée à sa température moyenne de l'itération).
 
 use glam::DVec3;
 
@@ -17,7 +24,7 @@ impl Solid {
     fn thermal_properties(&self) -> Result<Thermal, DeformableError> {
         self.material
             .thermal()
-            .copied()
+            .cloned()
             .ok_or(DeformableError::InvalidMaterial(
                 "ce matériau n'a pas de propriétés thermiques",
             ))
@@ -40,57 +47,62 @@ impl Solid {
         Ok(self.masses.iter().map(|m| m * c).collect())
     }
 
-    /// Énergie thermique `Σ C_i (T_i − T_ref)` (J) relative à `reference` (K).
+    /// Énergie thermique `Σ m_i ∫_{T_ref}^{T_i} c dθ` (J) relative à `reference` (K) :
+    /// `Σ C_i (T_i − T_ref)` si `c` est constante.
     pub fn thermal_energy(
         &self,
         temperatures: &[f64],
         reference: f64,
     ) -> Result<f64, DeformableError> {
         self.check_temperatures(temperatures)?;
-        let capacities = self.heat_capacities()?;
-        Ok(capacities
+        let thermal = self.thermal_properties()?;
+        Ok(self
+            .masses
             .iter()
             .zip(temperatures)
-            .map(|(c, t)| c * (t - reference))
+            .map(|(m, t)| m * thermal.enthalpy_change(reference, *t))
             .sum())
     }
 
     /// Fixe la dilatation thermique : chaque élément se dilate de
-    /// `s = 1 + α (T̄ − reference)`, `T̄` moyenne de ses sommets. Refuse un
-    /// facteur `s ≤ 0`.
+    /// `s = 1 + ε(T̄)`, `ε = α (T̄ − reference)` ou `∫_{reference}^{T̄} α dθ`
+    /// (`T̄` : moyenne de ses sommets), et prend le module `E · f(T̄)` si le
+    /// matériau a un facteur de réduction. Refuse un facteur `s ≤ 0`.
     pub fn set_temperatures(
         &mut self,
         temperatures: &[f64],
         reference: f64,
     ) -> Result<(), DeformableError> {
         self.check_temperatures(temperatures)?;
-        let alpha = self.thermal_properties()?.expansion();
+        let thermal = self.thermal_properties()?;
         if !(reference.is_finite() && reference > 0.0) {
             return Err(DeformableError::InvalidInput(
                 "température de référence finie et strictement positive (K)",
             ));
         }
-        let stretches: Vec<f64> = self
+        let means: Vec<f64> = self
             .elements
             .iter()
-            .map(|e| {
-                let mean = e.nodes.iter().map(|&n| temperatures[n]).sum::<f64>() / 4.0;
-                1.0 + alpha * (mean - reference)
-            })
+            .map(|e| e.nodes.iter().map(|&n| temperatures[n]).sum::<f64>() / 4.0)
+            .collect();
+        let stretches: Vec<f64> = means
+            .iter()
+            .map(|mean| 1.0 + thermal.thermal_strain(*mean, reference))
             .collect();
         if stretches.iter().any(|s| s.is_nan() || *s <= 0.0) {
             return Err(DeformableError::InvalidInput(
                 "dilatation thermique excessive : facteur d'étirement négatif ou nul",
             ));
         }
-        for (e, s) in self.elements.iter_mut().zip(stretches) {
+        for ((e, s), mean) in self.elements.iter_mut().zip(stretches).zip(means) {
             e.stretch = s;
+            e.modulus = self.material.young_factor_at(mean);
         }
         Ok(())
     }
 
     /// `out = K_T t` : conductance appliquée à un champ de température.
-    fn conduct(&self, k: f64, t: &[f64], out: &mut [f64]) {
+    fn conduct(&self, k: &(impl Fn(usize) -> f64 + Sync), t: &[f64], out: &mut [f64]) {
         let parts = self.compute.map(self.elements.len(), |i| {
             let e = &self.elements[i];
             let rows = [e.dm_inv.x_axis, e.dm_inv.y_axis, e.dm_inv.z_axis];
@@ -106,7 +118,10 @@ impl Solid {
                 .zip(&gradients)
                 .map(|(&n, grad)| t[n] * *grad)
                 .sum();
-            std::array::from_fn(|c| k * e.volume * gradients[c].dot(flux))
+            {
+                let k = k(i);
+                std::array::from_fn(|c| k * e.volume * gradients[c].dot(flux))
+            }
         });
         self.incidence.gather(&self.compute, &parts, out);
     }
@@ -144,71 +159,115 @@ impl Solid {
             }
             pinned[node] = Some(value);
         }
-        let k = thermal.conductivity();
-        let capacities = self.heat_capacities()?;
-        let shift: Vec<f64> = capacities.iter().map(|c| c / time_step).collect();
-
-        // Inconnues : sommets libres. Les imposés passent au second membre.
-        let mut t_new: Vec<f64> = temperatures.to_vec();
+        let masses = &self.masses;
+        let old = temperatures.to_vec();
+        // Itéré de départ : températures actuelles, sommets imposés à leur valeur.
+        let mut x = old.clone();
         for (i, p) in pinned.iter().enumerate() {
             if let Some(v) = p {
-                t_new[i] = *v;
+                x[i] = *v;
             }
         }
-        let mut applied = vec![0.0; n];
-        self.conduct(k, &t_new, &mut applied);
-        let mut rhs: Vec<f64> = (0..n)
-            .map(|i| shift[i] * temperatures[i] + heat[i] - applied[i] - shift[i] * t_new[i])
-            .collect();
-        for (r, p) in rhs.iter_mut().zip(&pinned) {
-            if p.is_some() {
-                *r = 0.0;
-            }
-        }
-        // `(S + K_T) δ = rhs` sur les libres, `T' = T_imposée + δ`.
-        let operator = |v: &[f64], out: &mut [f64]| {
-            self.conduct(k, v, out);
-            for i in 0..n {
-                out[i] += shift[i] * v[i];
-            }
-            for (o, p) in out.iter_mut().zip(&pinned) {
+        // Propriétés constantes : un seul Newton (le système est linéaire).
+        let rounds = if thermal.varies_in_conduction() {
+            30
+        } else {
+            1
+        };
+        let mut converged = true;
+        let mut converged_outer = false;
+        for _ in 0..rounds {
+            // Conductivité de chaque élément à sa température moyenne.
+            let conductivities: Vec<f64> = self
+                .elements
+                .iter()
+                .map(|e| {
+                    let mean = e.nodes.iter().map(|&n| x[n]).sum::<f64>() / 4.0;
+                    thermal.conductivity_at(mean)
+                })
+                .collect();
+            let k = |i: usize| conductivities[i];
+            // Capacité tangente `m c(T) / Δt`.
+            let shift: Vec<f64> = (0..n)
+                .map(|i| masses[i] * thermal.specific_heat_at(x[i]) / time_step)
+                .collect();
+            let mut applied = vec![0.0; n];
+            self.conduct(&k, &x, &mut applied);
+            // Résidu `m [h(T) − h(T₀)] / Δt + K T − q`, au signe près.
+            let mut rhs: Vec<f64> = (0..n)
+                .map(|i| {
+                    -(masses[i] * thermal.enthalpy_change(old[i], x[i]) / time_step + applied[i]
+                        - heat[i])
+                })
+                .collect();
+            for (r, p) in rhs.iter_mut().zip(&pinned) {
                 if p.is_some() {
-                    *o = 0.0;
+                    *r = 0.0;
                 }
             }
-        };
-        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        let mut delta = vec![0.0; n];
-        let mut r = rhs.clone();
-        let mut p = r.clone();
-        let mut ap = vec![0.0; n];
-        let mut rr = dot(&r, &r);
-        let stop = 1e-28 * rr.max(f64::MIN_POSITIVE);
-        let mut converged = rr <= stop;
-        for _ in 0..(10 * n + 100) {
-            if converged {
+            // `(S + K_T) δ = rhs` sur les libres.
+            let operator = |v: &[f64], out: &mut [f64]| {
+                self.conduct(&k, v, out);
+                for i in 0..n {
+                    out[i] += shift[i] * v[i];
+                }
+                for (o, p) in out.iter_mut().zip(&pinned) {
+                    if p.is_some() {
+                        *o = 0.0;
+                    }
+                }
+            };
+            let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+            let mut delta = vec![0.0; n];
+            let mut r = rhs.clone();
+            let mut p = r.clone();
+            let mut ap = vec![0.0; n];
+            let mut rr = dot(&r, &r);
+            let stop = 1e-28 * rr.max(f64::MIN_POSITIVE);
+            converged = rr <= stop;
+            for _ in 0..(10 * n + 100) {
+                if converged {
+                    break;
+                }
+                operator(&p, &mut ap);
+                let alpha = rr / dot(&p, &ap);
+                for i in 0..n {
+                    delta[i] += alpha * p[i];
+                    r[i] -= alpha * ap[i];
+                }
+                let next = dot(&r, &r);
+                converged = next <= stop;
+                let beta = next / rr;
+                rr = next;
+                for i in 0..n {
+                    p[i] = r[i] + beta * p[i];
+                }
+            }
+            if !converged {
                 break;
             }
-            operator(&p, &mut ap);
-            let alpha = rr / dot(&p, &ap);
             for i in 0..n {
-                delta[i] += alpha * p[i];
-                r[i] -= alpha * ap[i];
+                x[i] += delta[i];
             }
-            let next = dot(&r, &r);
-            converged = next <= stop;
-            let beta = next / rr;
-            rr = next;
-            for i in 0..n {
-                p[i] = r[i] + beta * p[i];
+            let biggest = x.iter().cloned().fold(0.0, f64::max);
+            let change = delta.iter().map(|d| d.abs()).fold(0.0, f64::max);
+            if change <= 1e-12 * biggest {
+                converged_outer = true;
+                break;
             }
+        }
+        if rounds > 1 && converged && !converged_outer {
+            return Err(DeformableError::NotConverged("conduction non linéaire"));
         }
         if !converged {
             return Err(DeformableError::NotConverged("conduction"));
         }
-        for i in 0..n {
-            temperatures[i] = t_new[i] + delta[i];
+        if x.iter().any(|t| !(t.is_finite() && *t > 0.0)) {
+            return Err(DeformableError::NotConverged(
+                "conduction : température non physique",
+            ));
         }
+        temperatures.copy_from_slice(&x);
         Ok(())
     }
 }

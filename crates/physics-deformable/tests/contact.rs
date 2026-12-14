@@ -261,13 +261,19 @@ fn a_small_sphere_does_not_pass_between_the_sampling_points() {
 /// bloc `side × side × thickness` posé (bas bloqué), sans gravité ni frottement ;
 /// `divisions` mailles sur le côté.
 fn indentation_force(side: f64, thickness: f64, divisions: usize, depth: f64) -> f64 {
-    let radius = 0.1;
     let layers = ((divisions as f64 * thickness / side).round() as usize).max(1);
     let mesh = TetMesh::block(
         DVec3::new(side, side, thickness),
         (divisions, divisions, layers),
     )
     .unwrap();
+    indentation_force_on(mesh, side, thickness, depth)
+}
+
+/// Même cas sur un maillage donné (bloc `side × side × thickness`, boule posée au
+/// milieu de la face du haut).
+fn indentation_force_on(mesh: TetMesh, side: f64, thickness: f64, depth: f64) -> f64 {
+    let radius = 0.1;
     let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap())
         .with_damping(100.0, 0.0)
         .unwrap();
@@ -313,4 +319,84 @@ fn hertz_force_grows_as_depth_to_the_three_halves() {
     let large = indentation_force(0.12, 0.06, 12, 4e-3);
     let exponent = (large / small).log2();
     assert!((1.4..=1.6).contains(&exponent), "exposant {exponent}");
+}
+
+/// Plans de sommets d'un axe de longueur `length` : cellules de `fine` dans la zone
+/// `[center − core, center + core]`, puis cellules qui grossissent de `growth` par
+/// cellule jusqu'aux bords (la dernière est ajustée pour tomber juste).
+fn graded_axis(length: f64, center: f64, core: f64, fine: f64, growth: f64) -> Vec<f64> {
+    let mut coordinates = vec![center - core];
+    let cells = (2.0 * core / fine).round() as usize;
+    for i in 1..=cells {
+        coordinates.push(center - core + 2.0 * core * i as f64 / cells as f64);
+    }
+    for sign in [-1.0, 1.0] {
+        let edge = if sign < 0.0 { 0.0 } else { length };
+        let start = center + sign * core;
+        let mut size = fine * growth;
+        let mut at = start;
+        loop {
+            let remaining = (edge - at).abs();
+            if remaining <= 1.5 * size {
+                coordinates.push(edge);
+                break;
+            }
+            at += sign * size;
+            coordinates.push(at);
+            size *= growth;
+        }
+    }
+    coordinates.sort_by(f64::total_cmp);
+    coordinates.dedup();
+    coordinates
+}
+
+/// Hertz sur un maillage gradué : fin sous l'indenteur, grossier loin de lui.
+///
+/// Mesuré (bloc `0,2 × 0,2 × 0,1 m`, `δ = 2 mm`, 38 000 tétraèdres, mailles de 5 mm
+/// sous la boule, 6 minutes) : force `48,7 N` contre `41,4 N` (Hertz), rapport
+/// `1,175`. Le même bloc en mailles uniformes de 10 mm donnait `1,30` : l'excès
+/// baisse avec le maillage. Mailles graduées de 10, 7,5 et 5 mm sous la boule :
+/// rapports `1,293`, `1,209`, `1,175`, soit des ordres apparents de `1,2` puis `0,4` : la
+/// décroissance ralentit, l'extrapolation à `h → 0` n'est donc pas fiable et un autre
+/// écart subsiste : le bloc fini en explique environ la moitié (mailles de 10 mm, blocs de
+/// 0,2, 0,3 et 0,4 m : `1,293`, `1,229`, `1,195` ; variables `SIDE` et `THICK`). Le critère de 5 % n'est **pas
+/// atteint** ; le test fixe seulement que l'écart ne se dégrade pas.
+#[test]
+#[ignore = "lent (6 minutes) : à lancer à la main"]
+fn hertz_force_on_a_graded_mesh() {
+    let size =
+        |name: &str, default: f64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let (side, thickness, depth) = (size("SIDE", 0.2), size("THICK", 0.1), 2e-3);
+    let fine: f64 = std::env::var("FINE").map_or(0.004, |v| v.parse().unwrap());
+    let xs = graded_axis(side, side / 2.0, 8.0 * fine, fine, 1.5);
+    // En z : fin près de la surface (en haut), grossier vers la base fixe.
+    let zs: Vec<f64> = {
+        let mut z = vec![thickness];
+        let mut size = fine;
+        let mut at = thickness;
+        while at > 0.0 {
+            let next = at - size;
+            if next < 1.5 * size - 1e-12 && next < size * 1.5 {
+                z.push(0.0);
+                break;
+            }
+            at = next;
+            z.push(at);
+            size *= if thickness - at > 8.0 * fine {
+                1.5
+            } else {
+                1.0
+            };
+        }
+        z.sort_by(f64::total_cmp);
+        z.dedup();
+        z
+    };
+    let mesh = TetMesh::graded(&xs, &xs, &zs).unwrap();
+    let force = indentation_force_on(mesh, side, thickness, depth);
+    let hertz = 4.0 / 3.0 * (1e6 / (1.0 - 0.09)) * 0.1_f64.sqrt() * depth.powf(1.5);
+    let ratio = force / hertz;
+    eprintln!("FINE {fine} : rapport {ratio}");
+    assert!((1.0..=1.25).contains(&ratio), "rapport {ratio}");
 }

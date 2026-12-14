@@ -100,6 +100,8 @@ Statut des sources : références **retrouvées** (existence, auteurs, année) l
 - Méthodes de moteur : XPBD (Macklin et al. 2016, compliance `α = K⁻¹`), cité, non consulté.
 - Validation : cas Code_Aster SSNV104 ; [Dintwa, Tijskens, Ramon, *Granular Matter* 2008](https://link.springer.com/doi/10.1007/s10035-007-0078-7).
 
+Lissage de la pénalité (heuristique, sans source) : la force normale d'un point de face est `κ S ψ(d)` avec `d` la pénétration, `ψ(d) = d² / (2ε)` pour `d < ε`, `ψ(d) = d − ε/2` au-delà, `ε = 10⁻⁴ h` (`h` : taille moyenne des faces). Sans lissage (`ψ = d₊`), la raideur saute de `0` à `κ` et Newton cycle sur un appui plat. Effet : pénétration ajoutée au repos `ε / 2`.
+
 Heuristiques **sans source** (à calibrer par une étude de convergence) : raideur de pénalité `k_n ≈ 10 à 100 × E h`, tolérances de réussite (F à 5 %, a à 10 %, p₀ à 10–15 %), 8 à 10 éléments dans le rayon de contact, `δ/R ≲ 0,05`, 3 points de Gauss par triangle.
 
 Plan de validation retenu (ordre) : boule entre les sommets ; patch test de pression uniforme `p = F/A` ; Hertz (bloc élastique pressé par une `Obstacle::Sphere` rigide, même problème que sphère élastique contre plan ; exposant de `F ∝ δ^{3/2}` entre 1,4 et 1,6) ; plan incliné avec frottement (`a = g(sin θ − μ cos θ)`, glissement si `tan θ > μ`) ; Cattaneo–Mindlin en second temps.

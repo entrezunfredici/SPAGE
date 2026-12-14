@@ -793,20 +793,25 @@ impl Scene {
     /// Avance le solide déformable d'un pas et transmet ses poussées aux pièces
     /// qu'il touche, avant que la simulation n'avance. Les pièces sont réinscrites
     /// à chaque pas : une casse ou un ajout change les corps. Seules comptent les
-    /// pièces libres et seules, de forme standard (le solide les voit en boîte,
-    /// boule ou cylindre) ; le poids qu'une pièce porte n'est pas compté.
+    /// pièces libres, seules ou soudées en assemblage, dont toutes les formes sont
+    /// standard (le solide les voit en pavés, boules, capsules et cylindres).
     fn couple_soft(&mut self) {
         let Some(soft) = &mut self.soft else {
             return;
         };
         soft.coupling.clear_bodies();
+        let mut seen = BTreeSet::new();
         for &id in self.objects.keys() {
-            if self.structures.anchored(id) || self.structures.group(id).len() != 1 {
+            if self.structures.anchored(id) {
                 continue;
             }
             let Some(body) = self.structures.body(id) else {
                 continue;
             };
+            // Un assemblage soudé est un seul corps : on ne l'inscrit qu'une fois.
+            if !seen.insert(body) {
+                continue;
+            }
             let Some(particle) = self.simulation.body(body) else {
                 continue;
             };
@@ -815,7 +820,7 @@ impl Scene {
             let simple = self
                 .simulation
                 .shape(body)
-                .is_some_and(|shape| shape.oriented_primitive().is_some());
+                .is_some_and(|shape| shape.primitives().is_some());
             if !simple || !soft.near(particle.position().0, 1.0) {
                 continue;
             }

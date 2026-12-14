@@ -24,7 +24,7 @@
 //! un pas de retard sur ce poids double la compression (mesuré).
 
 use engine_core::{BodyId, DVec3, Integrator, Simulation, SimulationError};
-use physics_deformable::{DeformableError, Obstacle, RigidBody, Scheme, Solid, State};
+use physics_deformable::{DeformableError, Obstacle, Piece, RigidBody, Scheme, Solid, State};
 
 /// Erreur d'un pas couplé.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +101,7 @@ impl Coupling {
 
     /// Inscrit un corps de la simulation et la force extérieure constante que la
     /// simulation lui applique (N). Le solide voit la **forme du corps dans la
-    /// simulation** (boule, capsule, cylindre ou pavé) : elle est lue à chaque pas,
+    /// simulation** (boules, capsules, cylindres et pavés, seuls ou assemblés) : elle est lue à chaque pas,
     /// et un corps d'une autre forme est refusé par `couple`.
     pub fn attach(&mut self, id: BodyId, load: DVec3) {
         self.bodies.push(Coupled { id, load });
@@ -162,19 +162,37 @@ impl Coupling {
             let particle = simulation
                 .body(coupled.id)
                 .ok_or(CouplingError::Body("corps inconnu de la simulation"))?;
-            let (shape, local) = simulation
-                .shape(coupled.id)
-                .and_then(|shape| shape.oriented_primitive())
-                .ok_or(CouplingError::Body(
-                    "forme du corps : boule, capsule, cylindre ou pavé",
-                ))?;
-            let mut body = RigidBody::new(shape, particle.mass().0, particle.position().0)?;
+            let shape = simulation.shape(coupled.id);
+            let pieces: Option<Vec<Piece>> = shape.as_ref().and_then(|shape| {
+                shape.primitives().map(|list| {
+                    list.into_iter()
+                        .map(|(shape, offset, rotation)| Piece {
+                            shape,
+                            offset,
+                            rotation,
+                        })
+                        .collect()
+                })
+            });
+            let (Some(pieces), Some(properties)) = (
+                pieces,
+                shape.as_ref().and_then(|shape| shape.mass_properties()),
+            ) else {
+                return Err(CouplingError::Body(
+                    "forme du corps : boules, capsules, cylindres et pavés seulement",
+                ));
+            };
+            // Même tenseur d'inertie que la simulation (celui du cœur), même corps.
+            let mut body = RigidBody::assembly(
+                pieces,
+                properties.inertia,
+                particle.mass().0,
+                particle.position().0,
+            )?;
             body.velocity = particle.velocity().0;
             body.load = load;
-            // Forme du monde : orientation du corps × rotation propre de la forme.
-            body.orientation = local;
             if let Some(spin) = simulation.rotation(coupled.id) {
-                body.orientation = spin.orientation * local;
+                body.orientation = spin.orientation;
                 body.angular_velocity = spin.angular_velocity;
             }
             rigid.push(body);
@@ -197,9 +215,15 @@ impl Coupling {
             let impulse = old.mass * (new.velocity - old.velocity) - *load * self.time_step;
             simulation.apply_impulse(coupled.id, impulse)?;
             // L'orientation du corps ne change pas pendant ce pas : seule sa vitesse
-            // angulaire (le `old.orientation` du solide inclut la rotation de la forme).
+            // angulaire.
             if let Some(spin) = simulation.rotation(coupled.id) {
-                simulation.set_rotation(coupled.id, spin.orientation, new.angular_velocity)?;
+                // Le moment cinétique de la simulation reçoit ce que le solide a donné
+                // (`ΔL = I' ω' − I ω`) ; sa vitesse angulaire en découle à l'orientation
+                // qu'elle a (celle du début du pas).
+                let change = new.spin_momentum() - old.spin_momentum();
+                let angular_velocity =
+                    old.inverse_inertia_at(old.orientation) * (old.spin_momentum() + change);
+                simulation.set_rotation(coupled.id, spin.orientation, angular_velocity)?;
             }
         }
         self.state = state;

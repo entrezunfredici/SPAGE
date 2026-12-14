@@ -17,10 +17,13 @@ use crate::mesh::TetMesh;
 use crate::rigid::RigidBody;
 use crate::solve::{Scheme, Solid, State};
 
-/// Pénétration (m) sous laquelle un point de face n'est pas pénalisé : un point
-/// posé sur la surface par l'ensemble actif des sommets y est à l'arrondi près, et
-/// basculerait d'une itération de Newton à l'autre.
-const PENALTY_DEAD_ZONE: f64 = 1e-9;
+/// Largeur du lissage de la pénalité, en fraction de la taille moyenne des faces.
+/// Au-dessous de cette pénétration `ε`, la force est `κ d² / (2 ε)` au lieu de `κ d`
+/// (puis `κ (d − ε/2)` au-delà) : sa dérivée est continue. Avec le seuil brut `κ d₊`,
+/// la raideur saute de `0` à `κ` quand un point entre en contact, et un appui plat
+/// (des centaines de points à la même pénétration) faisait cycler Newton entre « tous
+/// en contact » et « aucun ». Pénétration moyenne ajoutée au repos : `ε / 2`.
+const PENALTY_SMOOTHING: f64 = 1e-4;
 
 /// Raideur de pénalité des faces par défaut : `FACE_STIFFNESS_FACTOR · E / h`
 /// (N/m³). Point de départ (10 à 100 selon l'assistant de recherche, sans source)
@@ -56,6 +59,9 @@ pub(crate) struct Gap {
     /// Raideur totale (N/m) au-delà de laquelle la surface ne peut pas être tenue
     /// par pénalité : voir [`BODY_STIFFNESS_LIMIT`].
     pub(crate) cap: f64,
+    /// Groupe qui partage ce plafond : le corps (toutes ses formes), `0` pour un
+    /// obstacle fixe.
+    pub(crate) group: usize,
 }
 
 /// Point d'échantillonnage en pénétration d'une surface.
@@ -63,15 +69,16 @@ pub(crate) struct Gap {
 pub(crate) struct PenaltyContact {
     /// Indice du point dans la liste des écarts.
     pub(crate) index: usize,
+    pub(crate) group: usize,
     pub(crate) sample: Sample,
     /// Surface touchée (indice dans la liste des surfaces).
     pub(crate) surface: usize,
     /// Normale sortante de la surface.
     pub(crate) normal: DVec3,
-    /// Raideur du point : `κ · surface représentée` (N/m).
+    /// Raideur tangente du point (N/m) : `κ · surface représentée`, fois `min(d/ε, 1)`.
     pub(crate) stiffness: f64,
-    /// Pénétration (m, `> 0`).
-    pub(crate) depth: f64,
+    /// Force normale (N), qui croît avec la pénétration `d` : `κ S ψ(d)`.
+    pub(crate) force: f64,
 }
 
 /// Faces de bord d'un maillage (celles qui n'appartiennent qu'à un tétraèdre),
@@ -119,6 +126,17 @@ pub(crate) fn face_samples(mesh: &TetMesh, young: f64) -> (Vec<Sample>, f64) {
         FACE_STIFFNESS_FACTOR * young / (2.0 * total / boundary.len() as f64).sqrt()
     };
     (samples, stiffness)
+}
+
+/// Largeur du lissage de la pénalité pour ces points : `PENALTY_SMOOTHING` fois la
+/// taille moyenne des faces (`√(2 S)`, `S` : surface moyenne).
+pub(crate) fn face_smoothing(samples: &[Sample]) -> f64 {
+    let faces = samples.len() / 3;
+    if faces == 0 {
+        return 0.0;
+    }
+    let mean = samples.iter().map(|s| s.area).sum::<f64>() / faces as f64;
+    PENALTY_SMOOTHING * (2.0 * mean).sqrt()
 }
 
 /// Obstacle rigide fixe.
@@ -181,17 +199,6 @@ fn unpack(g: &[f64; 6]) -> (DVec3, DVec3) {
 }
 
 impl Obstacle {
-    /// Point de référence de la surface (centre, ou point du plan).
-    fn center(&self) -> DVec3 {
-        match *self {
-            Self::Plane { point, .. } => point,
-            Self::Sphere { center, .. }
-            | Self::Capsule { center, .. }
-            | Self::Cylinder { center, .. }
-            | Self::Box { center, .. } => center,
-        }
-    }
-
     /// Plan défini par un point et une normale (normalisée ici).
     pub fn plane(point: DVec3, normal: DVec3) -> Result<Self, DeformableError> {
         if !(point.is_finite() && normal.is_finite() && normal.length() > 0.0) {
@@ -205,18 +212,21 @@ impl Obstacle {
         })
     }
 
-    /// Plus petite dimension de l'obstacle (rayon, demi-hauteur, demi-côté) : `∞`
-    /// pour un plan.
-    pub fn smallest_dimension(&self) -> f64 {
+    /// Taille de l'empreinte que l'obstacle laisse sur une face : rayon d'une boule,
+    /// d'une capsule ou d'un cylindre, dimension intermédiaire d'un pavé (posé à plat
+    /// sur sa plus grande face, son empreinte a pour côté la plus petite des deux
+    /// grandes dimensions). `∞` pour un plan : pas de raffinement des faces.
+    pub fn contact_scale(&self) -> f64 {
         match *self {
             Self::Plane { .. } => f64::INFINITY,
-            Self::Sphere { radius, .. } | Self::Capsule { radius, .. } => radius,
-            Self::Cylinder {
-                half_height,
-                radius,
-                ..
-            } => half_height.min(radius),
-            Self::Box { half, .. } => half.min_element(),
+            Self::Sphere { radius, .. }
+            | Self::Capsule { radius, .. }
+            | Self::Cylinder { radius, .. } => radius,
+            Self::Box { half, .. } => {
+                let mut sorted = half.to_array();
+                sorted.sort_by(f64::total_cmp);
+                sorted[1]
+            }
         }
     }
 
@@ -290,6 +300,11 @@ struct Motion {
 }
 
 impl Motion {
+    /// Centre du corps à la fin du pas (bras de levier des impulsions).
+    fn end(&self, time_step: f64) -> DVec3 {
+        self.start + self.velocity * time_step
+    }
+
     fn at(&self, p: DVec3) -> DVec3 {
         self.velocity + self.angular.cross(p - self.start)
     }
@@ -434,7 +449,7 @@ const MAX_REFINEMENT: u32 = 4;
 /// Niveau de raffinement d'une face de sommets `corners` : un objet plus petit que
 /// l'écart des points de Gauss passerait entre eux. Une face proche d'un obstacle
 /// (à moins de son plus grand côté) est découpée jusqu'à ce que l'écart des points
-/// soit de l'ordre de la plus petite dimension de l'obstacle.
+/// soit de l'ordre de la taille de l'empreinte de l'obstacle ([`Obstacle::contact_scale`]).
 fn refinement(corners: [DVec3; 3], surfaces: &[Obstacle]) -> u32 {
     let edge = (corners[1] - corners[0])
         .length()
@@ -443,7 +458,7 @@ fn refinement(corners: [DVec3; 3], surfaces: &[Obstacle]) -> u32 {
     let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
     let mut level = 0;
     for s in surfaces {
-        let size = s.smallest_dimension();
+        let size = s.contact_scale();
         if size.is_finite() && size > 0.0 && s.signed_distance(centroid).0 < edge {
             let wanted = (edge / size).log2().ceil().max(0.0) as u32;
             level = level.max(wanted.min(MAX_REFINEMENT));
@@ -478,7 +493,7 @@ impl Solid {
         &self,
         x: &[DVec3],
         surfaces: &[Obstacle],
-        caps: &[f64],
+        caps: &[(usize, f64)],
     ) -> Vec<Option<Gap>> {
         let mut gaps = Vec::with_capacity(self.samples.len());
         for face in self.samples.as_chunks::<3>().0 {
@@ -518,7 +533,8 @@ impl Solid {
                                 surface,
                                 normal,
                                 offset: distance - normal.dot(point),
-                                cap: caps[surface],
+                                group: caps[surface].0,
+                                cap: caps[surface].1,
                             }),
                     );
                 }
@@ -544,14 +560,24 @@ impl Solid {
                 .map(|(node, w)| x[*node] * *w)
                 .sum();
             let distance = gap.offset + gap.normal.dot(point);
-            if distance < -PENALTY_DEAD_ZONE {
+            if distance < 0.0 {
+                let depth = -distance;
+                let full = self.face_stiffness * sample.area;
+                let smoothing = self.face_smoothing;
+                // `ψ(d) = d² / (2ε)` pour `d < ε`, `d − ε/2` au-delà ; `ψ' = min(d/ε, 1)`.
+                let (value, slope) = if depth < smoothing {
+                    (depth * depth / (2.0 * smoothing), depth / smoothing)
+                } else {
+                    (depth - 0.5 * smoothing, 1.0)
+                };
                 touching.push(PenaltyContact {
                     index,
+                    group: gap.group,
                     sample,
                     surface: gap.surface,
                     normal: gap.normal,
-                    stiffness: self.face_stiffness * sample.area,
-                    depth: -distance,
+                    stiffness: full * slope,
+                    force: full * value,
                 });
             }
         }
@@ -560,15 +586,17 @@ impl Solid {
         // donc plafonnée (le corps s'enfonce un peu plus, de `g h²` au repos).
         let mut total: Vec<f64> = Vec::new();
         for c in &touching {
-            if total.len() <= c.surface {
-                total.resize(c.surface + 1, 0.0);
+            if total.len() <= c.group {
+                total.resize(c.group + 1, 0.0);
             }
-            total[c.surface] += c.stiffness;
+            total[c.group] += c.stiffness;
         }
         for c in &mut touching {
             let cap = gaps_cap(gaps, c.index);
-            if total[c.surface] > cap {
-                c.stiffness *= cap / total[c.surface];
+            if total[c.group] > cap {
+                let factor = cap / total[c.group];
+                c.stiffness *= factor;
+                c.force *= factor;
             }
         }
         touching
@@ -644,6 +672,12 @@ impl Solid {
             .iter()
             .map(|b| pack(b.velocity, b.angular_velocity))
             .collect();
+        let extent = self
+            .mesh
+            .rest
+            .iter()
+            .map(|p| p.abs().max_element())
+            .fold(f64::MIN_POSITIVE, f64::max);
         let mut history: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
         let mut result = None;
         // Solution de la passe précédente : point de départ de la suivante.
@@ -661,11 +695,15 @@ impl Solid {
             for (k, b) in bodies.iter().enumerate() {
                 let (v, w) = unpack(&guess[k]);
                 let (center, orientation) = moving(b, v, w);
-                surfaces.push(Surface {
-                    start: b.obstacle_at(b.center, b.orientation),
-                    end: b.obstacle_at(center, orientation),
-                    body: Some(k),
-                });
+                let start = b.obstacles_at(b.center, b.orientation);
+                let end = b.obstacles_at(center, orientation);
+                for (start, end) in start.into_iter().zip(end) {
+                    surfaces.push(Surface {
+                        start,
+                        end,
+                        body: Some(k),
+                    });
+                }
                 motions.push(Motion {
                     velocity: v,
                     angular: w,
@@ -688,16 +726,20 @@ impl Solid {
             // plus de l'historique (l'ensemble de contacts d'un départ à chaud peut
             // différer de celui d'un départ à froid et empêcher le point fixe).
             warm = (pass_index < WARM_PASSES).then(|| pass.next.positions.clone());
-            // Vitesses obtenues sous les impulsions reçues.
+            // Vitesses obtenues sous les impulsions reçues. Plancher de bruit : Newton
+            // s'arrête à `tolérance × étendue` en déplacement, soit cette vitesse sur un
+            // pas ; un corps presque au repos ne peut pas être jugé plus finement.
+            let noise = 1e-12 + 10.0 * self.tolerance.0 * extent / h;
             let mut worst = 0.0_f64;
             let mut mapped = Vec::with_capacity(bodies.len());
             for (k, b) in bodies.iter().enumerate() {
                 let (impulse, angular) = pass.impulses[k];
                 let v = b.velocity + (b.load * h + impulse) / b.mass;
-                let w = b.angular_velocity + b.inverse_inertia() * (b.torque * h + angular);
+                let w = b.angular_velocity
+                    + b.inverse_inertia_at(b.orientation) * (b.torque * h + angular);
                 let g = pack(v, w);
                 let r: [f64; 6] = std::array::from_fn(|i| g[i] - guess[k][i]);
-                let scale = 1e-12 + 1e-6 * g.iter().map(|c| c.abs()).fold(0.0, f64::max);
+                let scale = noise + 1e-6 * g.iter().map(|c| c.abs()).fold(0.0, f64::max);
                 worst = worst.max(r.iter().map(|c| c.abs()).fold(0.0, f64::max) / scale);
                 mapped.push((g, r));
             }
@@ -717,13 +759,19 @@ impl Solid {
             }
         }
         let (pass, mapped) = result.ok_or(DeformableError::NotConverged("couplage rigide"))?;
-        for (b, (g, _)) in bodies.iter_mut().zip(&mapped) {
+        for (k, (b, (g, _))) in bodies.iter_mut().zip(&mapped).enumerate() {
             let (v, w) = unpack(g);
             let (center, orientation) = moving(b, v, w);
+            // Le moment cinétique `L = I ω` ne varie que des moments reçus : la vitesse
+            // angulaire finale s'en déduit avec l'inertie de la nouvelle orientation
+            // (terme gyroscopique, au premier ordre en `h`). Corrigé après le point
+            // fixe : l'y mettre le rendait moins régulier, et il ne change `ω` que d'un
+            // ordre `h ω²`.
+            let momentum = b.spin_momentum() + b.torque * h + pass.impulses[k].1;
             b.velocity = v;
-            b.angular_velocity = w;
             b.center = center;
             b.orientation = orientation;
+            b.angular_velocity = b.inverse_inertia_at(orientation) * momentum;
         }
         *state = pass.next;
         Ok(pass.touching)
@@ -779,11 +827,13 @@ impl Solid {
         let started: Vec<bool> = active.iter().map(Option::is_some).collect();
         let ends: Vec<Obstacle> = surfaces.iter().map(|s| s.end).collect();
         let gaps = if self.face_stiffness > 0.0 {
-            let caps: Vec<f64> = surfaces
+            // Plafond par corps (toutes ses formes ensemble) : groupe `k + 1`, `0` pour
+            // les obstacles fixes.
+            let caps: Vec<(usize, f64)> = surfaces
                 .iter()
                 .map(|s| {
-                    s.body.map_or(f64::INFINITY, |k| {
-                        BODY_STIFFNESS_LIMIT * motions[k].mass / (h * h)
+                    s.body.map_or((0, f64::INFINITY), |k| {
+                        (k + 1, BODY_STIFFNESS_LIMIT * motions[k].mass / (h * h))
                     })
                 })
                 .collect();
@@ -867,7 +917,7 @@ impl Solid {
                 }
             }
             if let Some(k) = surfaces[held.surface].body {
-                let lever = next.positions[i] - surfaces[held.surface].end.center();
+                let lever = next.positions[i] - motions[k].end(h);
                 impulses[k].0 -= on_node;
                 impulses[k].1 -= lever.cross(on_node);
             }
@@ -887,7 +937,7 @@ impl Solid {
                     .zip(&sample.weights)
                     .map(|(node, w)| next.positions[*node] * *w)
                     .sum();
-                let push = c.stiffness * c.depth * h;
+                let push = c.force * h;
                 let mut on_solid = c.normal * push;
                 if friction > 0.0 {
                     let velocity: DVec3 = sample
@@ -918,7 +968,7 @@ impl Solid {
                 }
                 if let Some(k) = surfaces[c.surface].body {
                     impulses[k].0 -= on_solid;
-                    impulses[k].1 -= (point - ends[c.surface].center()).cross(on_solid);
+                    impulses[k].1 -= (point - motions[k].end(h)).cross(on_solid);
                 }
             }
         }

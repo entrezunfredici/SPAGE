@@ -154,6 +154,16 @@ pub trait Shape: Debug + Send + Sync {
             .map(|primitive| (primitive, DQuat::IDENTITY))
     }
 
+    /// Formes simples qui composent le corps : `(forme, décalage du centre de la
+    /// forme par rapport au centre du corps, rotation de la forme dans le repère du
+    /// corps)`. Une forme décrite par dimensions donne une seule entrée, un
+    /// [`Compound`] celles de ses pièces ; `None` si une pièce n'a pas de
+    /// description par dimensions (enveloppe convexe, plan).
+    fn primitives(&self) -> Option<Vec<(Primitive, DVec3, DQuat)>> {
+        self.oriented_primitive()
+            .map(|(primitive, rotation)| vec![(primitive, DVec3::ZERO, rotation)])
+    }
+
     /// Distance signée d'un point (repère du corps, origine au centre) à la forme et
     /// normale sortante, pour une forme décrite par dimensions (voir
     /// [`Primitive::signed_distance`]) ; `None` sinon.
@@ -585,6 +595,16 @@ impl Shape for Compound {
             [part] if part.offset.length_squared() <= 1e-24 => part.shape.oriented_primitive(),
             _ => None,
         }
+    }
+
+    fn primitives(&self) -> Option<Vec<(Primitive, DVec3, DQuat)>> {
+        let mut all = Vec::new();
+        for part in &self.parts {
+            for (primitive, offset, rotation) in part.shape.primitives()? {
+                all.push((primitive, part.offset + offset, rotation));
+            }
+        }
+        Some(all)
     }
 
     fn parts(&self) -> &[Part] {

@@ -10,15 +10,62 @@ use glam::{DMat3, DQuat, DVec3};
 use crate::DeformableError;
 use crate::contact::Obstacle;
 
-/// Corps rigide homogène : position, orientation, vitesses et charges extérieures.
-///
-/// L'orientation avance par `q ← exp(h ω) q`. Le terme gyroscopique
-/// `ω × I ω` est négligé : exact pour une boule, erreur d'ordre `h` pour une
-/// boîte qui tourne librement autour d'un axe qui n'est pas principal.
+/// Forme simple placée dans le repère du corps.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RigidBody {
+pub struct Piece {
     /// Forme.
     pub shape: Primitive,
+    /// Position du centre de la forme par rapport au centre de masse du corps (m),
+    /// dans le repère du corps.
+    pub offset: DVec3,
+    /// Rotation de la forme dans le repère du corps.
+    pub rotation: DQuat,
+}
+
+impl Piece {
+    /// Forme centrée, sans rotation.
+    pub fn new(shape: Primitive) -> Self {
+        Self {
+            shape,
+            offset: DVec3::ZERO,
+            rotation: DQuat::IDENTITY,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let shape = match self.shape {
+            Primitive::Sphere { radius } => radius.is_finite() && radius > 0.0,
+            Primitive::Capsule {
+                half_length,
+                radius,
+            } => half_length.is_finite() && half_length > 0.0 && radius.is_finite() && radius > 0.0,
+            Primitive::Cylinder {
+                half_height,
+                radius,
+            } => half_height.is_finite() && half_height > 0.0 && radius.is_finite() && radius > 0.0,
+            Primitive::Box { half } => half.is_finite() && half.min_element() > 0.0,
+        };
+        shape
+            && self.offset.is_finite()
+            && self.rotation.is_finite()
+            && self.rotation.length_squared() > 0.0
+    }
+}
+
+/// Corps rigide homogène : position, orientation, vitesses et charges extérieures.
+///
+/// Un corps est une ou plusieurs formes simples ([`Piece`]) rigidement liées ; son
+/// tenseur d'inertie complet (autour du centre de masse, dans le repère du corps)
+/// est celui du cœur pour une forme simple, ou fourni par l'appelant pour un
+/// assemblage ([`Self::assembly`]).
+///
+/// L'orientation avance par `q ← exp(h ω) q`. Le moment cinétique `I ω` ne change que
+/// par les moments reçus ; `ω` s'en déduit avec l'inertie de l'orientation de fin de
+/// pas (terme gyroscopique pris en compte, au premier ordre en `h`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RigidBody {
+    /// Formes du corps.
+    pub pieces: Vec<Piece>,
     /// Masse (kg, `> 0`).
     pub mass: f64,
     /// Centre de masse (m).
@@ -33,46 +80,20 @@ pub struct RigidBody {
     pub load: DVec3,
     /// Moment extérieur constant autour du centre de masse (N m).
     pub torque: DVec3,
+    /// Tenseur d'inertie (kg m²) autour du centre de masse, dans le repère du corps.
+    inertia: DMat3,
 }
 
 impl RigidBody {
-    /// Corps au repos, sans charge, à `center`.
+    /// Corps d'une seule forme centrée, au repos, sans charge, à `center`.
     pub fn new(shape: Primitive, mass: f64, center: DVec3) -> Result<Self, DeformableError> {
-        let valid_shape = match shape {
-            Primitive::Sphere { radius } => radius.is_finite() && radius > 0.0,
-            Primitive::Capsule {
-                half_length,
-                radius,
-            } => half_length.is_finite() && half_length > 0.0 && radius.is_finite() && radius > 0.0,
-            Primitive::Cylinder {
-                half_height,
-                radius,
-            } => half_height.is_finite() && half_height > 0.0 && radius.is_finite() && radius > 0.0,
-            Primitive::Box { half } => half.is_finite() && half.min_element() > 0.0,
-        };
-        if !(valid_shape && mass.is_finite() && mass > 0.0 && center.is_finite()) {
+        let piece = Piece::new(shape);
+        if !piece.valid() {
             return Err(DeformableError::InvalidInput(
                 "corps rigide : forme, masse > 0 et centre finis",
             ));
         }
-        Ok(Self {
-            shape,
-            mass,
-            center,
-            orientation: DQuat::IDENTITY,
-            velocity: DVec3::ZERO,
-            angular_velocity: DVec3::ZERO,
-            load: DVec3::ZERO,
-            torque: DVec3::ZERO,
-        })
-    }
-
-    /// Moments d'inertie principaux (kg m²), dans le repère du corps : ceux des
-    /// formes du cœur (`engine_core`, inertie par unité de masse) fois la masse.
-    /// Les quatre formes sont des corps de révolution ou des boîtes : le tenseur
-    /// est diagonal.
-    fn principal_inertia(&self) -> DVec3 {
-        let properties = match self.shape {
+        let properties = match shape {
             Primitive::Sphere { radius } => Sphere::new(radius).map(|s| s.mass_properties()),
             Primitive::Capsule {
                 half_length,
@@ -84,51 +105,105 @@ impl RigidBody {
             } => Cylinder::new(half_height, radius).map(|s| s.mass_properties()),
             Primitive::Box { half } => Cuboid::new(half).map(|s| s.mass_properties()),
         };
-        // Forme validée à la construction : les formes du cœur existent.
-        let inertia = properties.ok().flatten().map_or(DMat3::ZERO, |p| p.inertia);
-        DVec3::new(inertia.x_axis.x, inertia.y_axis.y, inertia.z_axis.z) * self.mass
+        // Forme validée ci-dessus : les formes du cœur existent.
+        let per_mass = properties.ok().flatten().map_or(DMat3::ZERO, |p| p.inertia);
+        Self::assembly(vec![piece], per_mass, mass, center)
+    }
+
+    /// Corps de plusieurs formes liées. `inertia_per_mass` est le tenseur d'inertie
+    /// **par unité de masse** autour du centre de masse, dans le repère du corps
+    /// (`MassProperties::inertia` du cœur) : le même que celui de la simulation, pour
+    /// que le solide et la simulation voient le même corps. Les décalages des formes
+    /// sont relatifs au centre de masse.
+    pub fn assembly(
+        pieces: Vec<Piece>,
+        inertia_per_mass: DMat3,
+        mass: f64,
+        center: DVec3,
+    ) -> Result<Self, DeformableError> {
+        let inertia = inertia_per_mass * mass;
+        let spd = inertia.is_finite()
+            && inertia.determinant() > 0.0
+            && inertia.x_axis.x > 0.0
+            && inertia.y_axis.y > 0.0
+            && inertia.z_axis.z > 0.0;
+        if !(!pieces.is_empty()
+            && pieces.iter().all(Piece::valid)
+            && spd
+            && mass.is_finite()
+            && mass > 0.0
+            && center.is_finite())
+        {
+            return Err(DeformableError::InvalidInput(
+                "corps rigide : forme, masse > 0 et centre finis",
+            ));
+        }
+        Ok(Self {
+            pieces,
+            mass,
+            center,
+            orientation: DQuat::IDENTITY,
+            velocity: DVec3::ZERO,
+            angular_velocity: DVec3::ZERO,
+            load: DVec3::ZERO,
+            torque: DVec3::ZERO,
+            inertia,
+        })
     }
 
     /// Tenseur d'inertie dans le repère du monde, pour l'orientation `q`.
     fn inertia_at(&self, q: DQuat) -> DMat3 {
         let r = DMat3::from_quat(q);
-        r * DMat3::from_diagonal(self.principal_inertia()) * r.transpose()
+        r * self.inertia * r.transpose()
     }
 
-    /// Inverse du tenseur d'inertie dans le repère du monde.
-    pub(crate) fn inverse_inertia(&self) -> DMat3 {
-        let r = DMat3::from_quat(self.orientation);
-        r * DMat3::from_diagonal(1.0 / self.principal_inertia()) * r.transpose()
+    /// Inverse du tenseur d'inertie dans le repère du monde, pour l'orientation `q`.
+    pub fn inverse_inertia_at(&self, q: DQuat) -> DMat3 {
+        let r = DMat3::from_quat(q);
+        r * self.inertia.inverse() * r.transpose()
     }
 
-    /// Surface du corps pour un centre et une orientation donnés.
-    pub(crate) fn obstacle_at(&self, center: DVec3, orientation: DQuat) -> Obstacle {
-        match self.shape {
-            Primitive::Sphere { radius } => Obstacle::Sphere { center, radius },
-            Primitive::Capsule {
-                half_length,
-                radius,
-            } => Obstacle::Capsule {
-                center,
-                half_length,
-                radius,
-                orientation,
-            },
-            Primitive::Cylinder {
-                half_height,
-                radius,
-            } => Obstacle::Cylinder {
-                center,
-                half_height,
-                radius,
-                orientation,
-            },
-            Primitive::Box { half } => Obstacle::Box {
-                center,
-                half,
-                orientation,
-            },
-        }
+    /// Moment cinétique de rotation `I ω` autour du centre de masse (kg m²/s), dans
+    /// le repère du monde, à l'orientation courante.
+    pub fn spin_momentum(&self) -> DVec3 {
+        self.inertia_at(self.orientation) * self.angular_velocity
+    }
+
+    /// Surfaces du corps (une par forme) pour un centre et une orientation donnés.
+    pub(crate) fn obstacles_at(&self, center: DVec3, orientation: DQuat) -> Vec<Obstacle> {
+        self.pieces
+            .iter()
+            .map(|piece| {
+                let center = center + orientation * piece.offset;
+                let orientation = orientation * piece.rotation;
+                match piece.shape {
+                    Primitive::Sphere { radius } => Obstacle::Sphere { center, radius },
+                    Primitive::Capsule {
+                        half_length,
+                        radius,
+                    } => Obstacle::Capsule {
+                        center,
+                        half_length,
+                        radius,
+                        orientation,
+                    },
+                    Primitive::Cylinder {
+                        half_height,
+                        radius,
+                    } => Obstacle::Cylinder {
+                        center,
+                        half_height,
+                        radius,
+                        orientation,
+                    },
+                    Primitive::Box { half } => Obstacle::Box {
+                        center,
+                        half,
+                        orientation,
+                    },
+                }
+            })
+            .collect()
     }
 
     /// Quantité de mouvement `m v` (kg m/s).

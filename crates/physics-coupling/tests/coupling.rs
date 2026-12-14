@@ -408,6 +408,56 @@ fn a_piece_created_rotated_rests_on_a_deformable_column() {
 }
 
 #[test]
+fn an_assembled_body_rests_on_the_column_by_its_total_weight() {
+    use engine_core::{Compound, Part};
+    // Dalle de `0,3 × 0,3 × 0,05 m` et poteau décentré de `0,1 × 0,1 × 0,2 m` : un
+    // corps de deux formes, au centre de masse hors de la dalle. `Compound` le
+    // recentre ; le couplage voit les deux formes et l'inertie complète du cœur.
+    let slab = Arc::new(Cuboid::new(DVec3::new(0.15, 0.15, 0.025)).unwrap());
+    let post = Arc::new(Cuboid::new(DVec3::new(0.05, 0.05, 0.1)).unwrap());
+    let compound = Compound::new(vec![
+        Part {
+            offset: DVec3::ZERO,
+            shape: slab,
+        },
+        Part {
+            offset: DVec3::new(-0.05, 0.0, 0.125),
+            shape: post,
+        },
+    ])
+    .unwrap();
+    let shift = compound.center_offset();
+    let mut coupling = column();
+    coupling.solid = coupling.solid.clone().with_tolerance(1e-10, 1e-24).unwrap();
+    let mass = 800.0;
+    // Dessous de la dalle sur la colonne (z = 1), dalle centrée en (0,1 ; 0,1).
+    let at = DVec3::new(0.1, 0.1, 1.0 + 0.025) + shift;
+    let (mut simulation, id) = simulation(mass, at, DVec3::ZERO, G);
+    simulation
+        .set_collider(id, Collider::new(Arc::new(compound), 0.0).unwrap())
+        .unwrap();
+    coupling.attach(id, DVec3::new(0.0, 0.0, -mass * G));
+    for _ in 0..300 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let body = simulation.body(id).unwrap();
+    let bottom = body.position().0.z - (shift.z + 0.025);
+    let sunk = 1.0 - bottom;
+    let expected = (mass * G + 0.5 * coupling.solid.mass() * G) / (1e9 * 0.04);
+    assert!(
+        (sunk - expected).abs() <= 0.1 * expected,
+        "{sunk} m contre {expected} m"
+    );
+    // Le centre de masse décentré incline un peu la dalle, sans la renverser.
+    let tilt = simulation
+        .rotation(id)
+        .unwrap()
+        .orientation
+        .to_scaled_axis();
+    assert!(tilt.length() < 0.01, "{tilt}");
+}
+
+#[test]
 fn a_body_without_a_simple_shape_is_refused() {
     let mut coupling = solid(DVec3::new(0.2, 0.2, 1.0), (1, 1, 2), 1e9);
     coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();

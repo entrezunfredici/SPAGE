@@ -1,9 +1,11 @@
 //! Cas « Solides déformables, corps rigides mobiles » de
 //! `.agents/validation/reference-cases.md`.
 
-use engine_core::Primitive;
+use std::sync::Arc;
+
+use engine_core::{Compound, Cuboid, Part, Primitive, Shape};
 use glam::DVec3;
-use physics_deformable::{Material, RigidBody, Scheme, Solid, State, TetMesh};
+use physics_deformable::{Material, Piece, RigidBody, Scheme, Solid, State, TetMesh};
 
 const G: f64 = engine_core::EARTH_GRAVITY;
 
@@ -166,7 +168,7 @@ fn box_resting_between_the_vertices(young: f64) -> (Solid, State, RigidBody) {
             )
             .unwrap();
     }
-    (block, state, bodies[0])
+    (block, state, bodies[0].clone())
 }
 
 /// Vitesse horizontale perdue par la boîte lancée à `speed`, sur `steps` pas, avec
@@ -331,4 +333,133 @@ fn a_flat_plate_on_the_whole_face_gives_the_uniform_pressure() {
         "{}",
         bodies[0].velocity
     );
+}
+
+/// Corps en L : deux pavés (`0,3 × 0,1 × 0,1` et `0,1 × 0,1 × 0,3` de côtés pleins),
+/// recentrés sur leur centre de masse par `Compound` ; tenseur d'inertie complet du
+/// cœur (non diagonal dans ce repère).
+fn l_shaped(mass: f64, center: DVec3) -> RigidBody {
+    let long = Arc::new(Cuboid::new(DVec3::new(0.15, 0.05, 0.05)).unwrap());
+    let tall = Arc::new(Cuboid::new(DVec3::new(0.05, 0.05, 0.15)).unwrap());
+    let compound = Compound::new(vec![
+        Part {
+            offset: DVec3::new(0.0, 0.0, 0.0),
+            shape: long,
+        },
+        Part {
+            offset: DVec3::new(-0.1, 0.0, 0.2),
+            shape: tall,
+        },
+    ])
+    .unwrap();
+    let list = compound.primitives().unwrap();
+    let pieces = list
+        .into_iter()
+        .map(|(shape, offset, rotation)| Piece {
+            shape,
+            offset,
+            rotation,
+        })
+        .collect();
+    let properties = compound.mass_properties().unwrap();
+    RigidBody::assembly(pieces, properties.inertia, mass, center).unwrap()
+}
+
+#[test]
+fn an_l_shaped_body_conserves_momentum_and_angular_momentum() {
+    let (block, mut state) = solid(DVec3::new(0.4, 0.4, 0.2), (3, 3, 2), 1e6);
+    let no_load = vec![DVec3::ZERO; state.positions.len()];
+    // Le L tombe de biais sur le bloc : son pied long touche en premier, hors centre.
+    let mut body = l_shaped(4.0, DVec3::new(0.12, 0.2, 0.43));
+    body.velocity = DVec3::new(0.0, 0.0, -2.0);
+    body.orientation = glam::DQuat::from_rotation_y(0.2);
+    let mut bodies = [body];
+    let p0 = block.momentum(&state) + bodies[0].momentum();
+    let l0 = block.angular_momentum(&state) + bodies[0].angular_momentum();
+    let e0 = block.energy(&state.positions).unwrap()
+        + block.kinetic_energy(&state)
+        + bodies[0].kinetic_energy();
+    let mut touched = 0;
+    for _ in 0..1500 {
+        touched += block
+            .step_with_bodies(
+                &mut state,
+                &no_load,
+                &[],
+                1e-4,
+                Scheme::BackwardEuler,
+                &[],
+                &mut bodies,
+                0.0,
+            )
+            .unwrap();
+    }
+    let p = block.momentum(&state) + bodies[0].momentum();
+    let l = block.angular_momentum(&state) + bodies[0].angular_momentum();
+    let e = block.energy(&state.positions).unwrap()
+        + block.kinetic_energy(&state)
+        + bodies[0].kinetic_energy();
+    assert!(touched > 0 || bodies[0].velocity.z > -2.0, "pas de contact");
+    assert!((p - p0).length() <= 1e-6 * p0.length(), "{p} contre {p0}");
+    assert!((l - l0).length() <= 1e-4 * p0.length(), "{l} contre {l0}");
+    assert!(e <= e0 * (1.0 + 1e-9), "{e} J contre {e0} J");
+    // Le choc a fait tourner le L (moment hors centre) et l'a freiné.
+    assert!(bodies[0].velocity.z > -2.0 + 0.1, "{}", bodies[0].velocity);
+    assert!(bodies[0].angular_velocity.length() > 1e-3);
+}
+
+#[test]
+fn a_piece_rotated_inside_the_body_equals_the_body_rotated_in_the_world() {
+    let (block, state0) = solid(DVec3::new(0.4, 0.4, 0.2), (2, 2, 2), 1e6);
+    let no_load = vec![DVec3::ZERO; state0.positions.len()];
+    let half = DVec3::new(0.12, 0.06, 0.05);
+    let turn = glam::DQuat::from_rotation_z(0.6);
+    let run = |mut body: RigidBody| {
+        let mut state = state0.clone();
+        body.velocity = DVec3::new(0.0, 0.0, -1.0);
+        let mut bodies = [body];
+        for _ in 0..600 {
+            block
+                .step_with_bodies(
+                    &mut state,
+                    &no_load,
+                    &[],
+                    1e-4,
+                    Scheme::BackwardEuler,
+                    &[],
+                    &mut bodies,
+                    0.0,
+                )
+                .unwrap();
+        }
+        (state, bodies[0].clone())
+    };
+    // A : forme tournée dans le corps, orientation du corps nulle.
+    let properties = Cuboid::new(half).unwrap().mass_properties().unwrap();
+    let inertia = {
+        let r = glam::DMat3::from_quat(turn);
+        r * properties.inertia * r.transpose()
+    };
+    let a = RigidBody::assembly(
+        vec![Piece {
+            shape: Primitive::Box { half },
+            offset: DVec3::ZERO,
+            rotation: turn,
+        }],
+        inertia,
+        3.0,
+        DVec3::new(0.2, 0.2, 0.26),
+    )
+    .unwrap();
+    // B : forme droite, corps tourné dans le monde.
+    let mut b = RigidBody::new(Primitive::Box { half }, 3.0, DVec3::new(0.2, 0.2, 0.26)).unwrap();
+    b.orientation = turn;
+    let (state_a, body_a) = run(a);
+    let (state_b, body_b) = run(b);
+    assert!((body_a.center - body_b.center).length() <= 1e-9);
+    assert!((body_a.velocity - body_b.velocity).length() <= 1e-9);
+    assert!((body_a.angular_velocity - body_b.angular_velocity).length() <= 1e-9);
+    for (p, q) in state_a.positions.iter().zip(&state_b.positions) {
+        assert!((*p - *q).length() <= 1e-9);
+    }
 }

@@ -52,6 +52,8 @@ pub struct Solid {
     pub(crate) samples: Vec<Sample>,
     /// Raideur de pénalité des faces (N/m³ : pression par mètre de pénétration).
     pub(crate) face_stiffness: f64,
+    /// Largeur du lissage de la pénalité (m) : voir `PENALTY_SMOOTHING`.
+    pub(crate) face_smoothing: f64,
 }
 
 /// Préconditionneur de Jacobi du gradient conjugué.
@@ -80,6 +82,7 @@ impl Solid {
             }
         }
         let (samples, face_stiffness) = contact::face_samples(&mesh, material.young());
+        let face_smoothing = contact::face_smoothing(&samples);
         Self {
             mesh,
             material,
@@ -91,6 +94,7 @@ impl Solid {
             tolerance: (STEP_TOLERANCE, CG_TOLERANCE),
             samples,
             face_stiffness,
+            face_smoothing,
         }
     }
 
@@ -545,7 +549,7 @@ impl Solid {
                 _ => Vec::new(),
             };
             for c in &touching {
-                let force = c.normal * (c.stiffness * c.depth);
+                let force = c.normal * c.force;
                 let sample = &c.sample;
                 for (node, w) in sample.nodes.iter().zip(&sample.weights) {
                     residual[*node] += force * *w;

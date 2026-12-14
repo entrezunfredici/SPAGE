@@ -88,6 +88,11 @@ struct Hinge {
     motor: Option<(f64, f64)>,
 }
 
+/// Position, orientation et vitesses de quelques corps à un instant
+/// ([`Simulation::snapshot`]).
+#[derive(Debug, Clone)]
+pub struct Snapshot(Vec<(BodyId, Particle, Option<Spin>)>);
+
 /// Corps endormi pris comme obstacle fixe pendant un pas.
 type Obstacle = (BodyId, DVec3, DQuat, Collider);
 
@@ -420,6 +425,41 @@ impl Simulation {
         self.wake(id);
         self.world.set_particle(id, pushed);
         Ok(())
+    }
+
+    /// Déplace un corps mobile entre deux pas, sans changer sa vitesse, et le
+    /// réveille. Un recouvrement créé ainsi est écarté au pas suivant.
+    pub fn set_position(&mut self, id: BodyId, position: Position) -> Result<(), SimulationError> {
+        let Some(particle) = self.world.particle(id) else {
+            return Err(SimulationError::IncompatibleModel("corps mobile inconnu"));
+        };
+        let moved = Particle::new(position, particle.velocity(), particle.mass())?;
+        self.wake(id);
+        self.world.set_particle(id, moved);
+        Ok(())
+    }
+
+    /// Mouvement de ces corps mobiles, pour l'annuler avec
+    /// [`Simulation::restore`]. Un corps inconnu est ignoré.
+    pub fn snapshot(&self, bodies: impl IntoIterator<Item = BodyId>) -> Snapshot {
+        Snapshot(
+            bodies
+                .into_iter()
+                .filter_map(|id| Some((id, self.world.particle(id)?, self.world.spin(id))))
+                .collect(),
+        )
+    }
+
+    /// Redonne aux corps, au bit près, la position, l'orientation et les vitesses
+    /// de l'instantané. Un corps retiré depuis est ignoré. Un corps réveillé
+    /// entre-temps le reste : il se rendormira.
+    pub fn restore(&mut self, snapshot: &Snapshot) {
+        for &(id, particle, spin) in &snapshot.0 {
+            if self.world.particle(id).is_some() {
+                self.world.set_particle(id, particle);
+                self.world.set_spin(id, spin);
+            }
+        }
     }
 
     fn wake(&mut self, id: BodyId) {

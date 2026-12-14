@@ -330,6 +330,18 @@ struct Pass {
 /// Passes du point fixe qui repartent de la solution de la passe précédente.
 const WARM_PASSES: usize = 12;
 
+/// Résultat d'un pas avec corps rigides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepReport {
+    /// Sommets en contact à la fin du pas.
+    pub touching: usize,
+    /// Sous-pas faits : `1` si le pas est passé tel quel, plus s'il a fallu le subdiviser.
+    pub substeps: usize,
+}
+
+/// Niveaux de subdivision d'un pas qui échoue (`2^4 = 16` sous-pas au plus).
+const MAX_SPLITS: usize = 4;
+
 /// Itérations au plus du couplage avec les corps rigides.
 const BODY_ITERATIONS: usize = 80;
 
@@ -646,8 +658,115 @@ impl Solid {
     /// lourd ne diverge donc pas. L'erreur `NotConverged` signale un point fixe
     /// non atteint (ensemble de contacts qui oscille) ; l'état et les corps sont
     /// alors inchangés.
+    ///
+    /// **Robustesse.** Un pas qui échoue (`NotConverged`, `InvertedElement`) est
+    /// refait en deux demi-pas, récursivement jusqu'à [`MAX_SPLITS`] niveaux
+    /// (`2^MAX_SPLITS` sous-pas au plus) : un impact brutal sur un solide mou avec un
+    /// pas grossier ne coûte plus la simulation. Si tout échoue, l'état et les corps
+    /// sont inchangés.
     #[allow(clippy::too_many_arguments)]
     pub fn step_with_bodies(
+        &self,
+        state: &mut State,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        time_step: f64,
+        scheme: Scheme,
+        obstacles: &[Obstacle],
+        bodies: &mut [RigidBody],
+        friction: f64,
+    ) -> Result<usize, DeformableError> {
+        self.step_with_bodies_report(
+            state, loads, fixed, time_step, scheme, obstacles, bodies, friction,
+        )
+        .map(|report| report.touching)
+    }
+
+    /// Comme [`Self::step_with_bodies`], et rend aussi le nombre de sous-pas faits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_bodies_report(
+        &self,
+        state: &mut State,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        time_step: f64,
+        scheme: Scheme,
+        obstacles: &[Obstacle],
+        bodies: &mut [RigidBody],
+        friction: f64,
+    ) -> Result<StepReport, DeformableError> {
+        let (saved_state, saved_bodies) = (state.clone(), bodies.to_vec());
+        let result = self.step_split(
+            state, loads, fixed, time_step, scheme, obstacles, bodies, friction, MAX_SPLITS,
+        );
+        if result.is_err() {
+            *state = saved_state;
+            bodies.clone_from_slice(&saved_bodies);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_split(
+        &self,
+        state: &mut State,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        time_step: f64,
+        scheme: Scheme,
+        obstacles: &[Obstacle],
+        bodies: &mut [RigidBody],
+        friction: f64,
+        splits: usize,
+    ) -> Result<StepReport, DeformableError> {
+        let failure = match self.step_once(
+            state, loads, fixed, time_step, scheme, obstacles, bodies, friction,
+        ) {
+            Ok(touching) => {
+                return Ok(StepReport {
+                    touching,
+                    substeps: 1,
+                });
+            }
+            Err(e @ (DeformableError::NotConverged(_) | DeformableError::InvertedElement(_))) => e,
+            Err(other) => return Err(other),
+        };
+        if splits == 0 {
+            return Err(failure);
+        }
+        // Les demi-pas laissent l'état et les corps à moitié avancés en cas d'échec :
+        // l'appelant (`step_with_bodies`) les restaure.
+        let half = time_step / 2.0;
+        let first = self.step_split(
+            state,
+            loads,
+            fixed,
+            half,
+            scheme,
+            obstacles,
+            bodies,
+            friction,
+            splits - 1,
+        )?;
+        let second = self.step_split(
+            state,
+            loads,
+            fixed,
+            half,
+            scheme,
+            obstacles,
+            bodies,
+            friction,
+            splits - 1,
+        )?;
+        Ok(StepReport {
+            touching: second.touching,
+            substeps: first.substeps + second.substeps,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_once(
         &self,
         state: &mut State,
         loads: &[DVec3],
@@ -896,14 +1015,31 @@ impl Solid {
         }
         let mut next = result.ok_or(DeformableError::NotConverged("ensemble de contacts"))?;
         // Frottement de Coulomb des sommets tenus sur la surface : la poussée normale
-        // (impulsion `J = max(0, −n·F) h`) borne la quantité de mouvement tangentielle
+        // (impulsion `J`, déduite de la réaction `−n·F`) borne la quantité de mouvement tangentielle
         // retirée, `μ J / m` en vitesse, relativement à la surface. Les impulsions
         // reçues par les corps sont celles que reçoivent les sommets, changées de signe.
         let masses = self.masses();
+        // Impulsion d'un résidu `F` : `m (v' − v)` vaut `h F` en Euler implicite, mais
+        // `h F / 2` en trapèzes, dont l'équation est multipliée par deux.
+        let reaction_time = match scheme {
+            Scheme::BackwardEuler => h,
+            Scheme::Trapezoidal => 0.5 * h,
+        };
         let mut impulses = vec![(DVec3::ZERO, DVec3::ZERO); motions.len()];
         for i in 0..n {
             let Some(held) = active[i] else { continue };
-            let push = (-reactions[i].dot(held.normal)).max(0.0) * h;
+            let mut push = (-reactions[i].dot(held.normal)).max(0.0) * reaction_time;
+            if scheme == Scheme::Trapezoidal {
+                // Les trapèzes donnent `2 d / h − v₀` au sommet tenu, qui oscillerait
+                // autour de la vitesse `d / h` de la surface. `step_constrained` la lui
+                // donne : c'est une impulsion, que le corps doit recevoir aussi. Bornée
+                // par la poussée, elle ne tire jamais et s'annule quand le sommet
+                // décolle (sinon le point fixe sur les corps saute à cet instant).
+                let full = masses[i] * (state.velocities[i].dot(held.normal) - held.shift / h);
+                let kept = full.clamp(-push, push);
+                next.velocities[i] += held.normal * ((kept - full) / masses[i]);
+                push += kept;
+            }
             let mut on_node = held.normal * push;
             if friction > 0.0 {
                 let relative = next.velocities[i] - speed_of(held.surface, state.positions[i]);

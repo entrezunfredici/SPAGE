@@ -544,10 +544,19 @@ impl Solid {
                     residual[i] -= end_velocity[i] * (alpha * self.masses[i]) + stiff_v[i] * beta;
                 }
             }
-            let touching = match faces {
+            let mut touching = match faces {
                 Some(surfaces) if self.face_stiffness > 0.0 => self.penalty_contacts(&x, surfaces),
                 _ => Vec::new(),
             };
+            if trapezoid {
+                // L'équation des trapèzes est multipliée par deux (`f(x') + f₀`,
+                // `2 charges`). La pénalité, prise à la fin du pas, y compte aussi deux
+                // fois : le point pousse alors de `κ S ψ(d)`, comme en Euler implicite.
+                for c in &mut touching {
+                    c.force *= 2.0;
+                    c.stiffness *= 2.0;
+                }
+            }
             for c in &touching {
                 let force = c.normal * c.force;
                 let sample = &c.sample;

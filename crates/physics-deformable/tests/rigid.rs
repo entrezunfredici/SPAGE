@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use engine_core::{Compound, Cuboid, Part, Primitive, Shape};
-use glam::DVec3;
+use glam::{DQuat, DVec3, EulerRot};
 use physics_deformable::{Material, Piece, RigidBody, Scheme, Solid, State, TetMesh};
 
 const G: f64 = engine_core::EARTH_GRAVITY;
@@ -462,4 +462,192 @@ fn a_piece_rotated_inside_the_body_equals_the_body_rotated_in_the_world() {
     for (p, q) in state_a.positions.iter().zip(&state_b.positions) {
         assert!((*p - *q).length() <= 1e-9);
     }
+}
+
+/// Générateur congruentiel déterministe, pour des cas « aléatoires » reproductibles.
+fn uniform(seed: &mut u64) -> f64 {
+    *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*seed >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Un impact brutal (jusqu'à 10 m/s) sur un bloc mou avec un pas grossier faisait
+/// échouer le point fixe (`couplage rigide`) ou Newton (`pas de temps`). Le pas est
+/// maintenant refait en demi-pas. Cas tirés d'un balayage de 60 lancers (graine fixe) :
+/// à l'origine, 6 de ceux-ci échouaient aux pas 2, 6, 14, 21, 36 et 37.
+#[test]
+fn a_brutal_impact_is_subdivided_instead_of_failing() {
+    // (indice du cas dans le balayage, pas jusqu'auquel on simule).
+    let wanted = [(0, 12), (22, 16), (42, 24), (33, 31), (20, 47)];
+    let mut seed = 12345u64;
+    for case in 0..=42 {
+        let young = 10f64.powf(5.0 + 3.0 * uniform(&mut seed));
+        let mass = 10f64.powf(-1.0 + 2.5 * uniform(&mut seed));
+        let speed = 10.0 * uniform(&mut seed);
+        let angle = 3.0 * uniform(&mut seed);
+        let spin = DVec3::new(
+            uniform(&mut seed) - 0.5,
+            uniform(&mut seed) - 0.5,
+            uniform(&mut seed) - 0.5,
+        ) * 20.0;
+        let tilt = DQuat::from_euler(
+            EulerRot::XYZ,
+            uniform(&mut seed),
+            uniform(&mut seed),
+            uniform(&mut seed),
+        );
+        let sphere = uniform(&mut seed) < 0.5;
+        let h = 10f64.powf(-4.0 + 1.5 * uniform(&mut seed));
+        let Some(&(_, steps)) = wanted.iter().find(|(c, _)| *c == case) else {
+            continue;
+        };
+        let (block, mut state) = solid(DVec3::new(0.4, 0.4, 0.2), (4, 4, 2), young);
+        let shape = if sphere {
+            Primitive::Sphere { radius: 0.08 }
+        } else {
+            Primitive::Box {
+                half: DVec3::new(0.08, 0.06, 0.05),
+            }
+        };
+        let mut body = RigidBody::new(shape, mass, DVec3::new(0.2, 0.2, 0.34)).unwrap();
+        body.orientation = tilt;
+        body.velocity = DVec3::new(speed * angle.cos() * 0.3, speed * angle.sin() * 0.3, -speed);
+        body.angular_velocity = spin;
+        let mut bodies = [body];
+        let loads = vec![DVec3::ZERO; state.positions.len()];
+        let clamp: Vec<(usize, [bool; 3])> = block
+            .mesh()
+            .rest()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.z == 0.0)
+            .map(|(i, _)| (i, [true; 3]))
+            .collect();
+        let mut most = 1;
+        for step in 0..steps {
+            bodies[0].load = DVec3::new(0.0, 0.0, -G * mass);
+            let report = block
+                .step_with_bodies_report(
+                    &mut state,
+                    &loads,
+                    &clamp,
+                    h,
+                    Scheme::BackwardEuler,
+                    &[],
+                    &mut bodies,
+                    0.4,
+                )
+                .unwrap_or_else(|e| panic!("cas {case}, pas {step} : {e:?}"));
+            most = most.max(report.substeps);
+        }
+        // Chaque cas a échoué sans subdivision : il en faut au moins une.
+        assert!((2..=16).contains(&most), "cas {case} : {most} sous-pas");
+        assert!(state.positions.iter().all(|p| p.is_finite()));
+    }
+}
+
+/// Troisième loi de Newton dans les deux schémas, par les sommets et par les faces,
+/// avec et sans frottement : sans force extérieure, la quantité de mouvement totale
+/// ne change pas pendant le choc. Tolérance : arrondis et arrêt de Newton, très en
+/// dessous de l'impulsion échangée (environ 5 N·s).
+#[test]
+fn an_impact_conserves_momentum_with_both_schemes() {
+    for scheme in [Scheme::BackwardEuler, Scheme::Trapezoidal] {
+        for (sphere, friction) in [(true, 0.0), (true, 0.4), (false, 0.4)] {
+            let (block, mut state) = solid(DVec3::new(0.4, 0.4, 0.2), (4, 4, 2), 1e6);
+            let shape = if sphere {
+                Primitive::Sphere { radius: 0.08 }
+            } else {
+                // Entre les sommets (espacés de 0,1 m) : seules les faces la touchent.
+                Primitive::Box {
+                    half: DVec3::new(0.03, 0.03, 0.08),
+                }
+            };
+            let mut ball = RigidBody::new(shape, 5.0, DVec3::new(0.25, 0.25, 0.2805)).unwrap();
+            ball.velocity = DVec3::new(0.2, 0.0, -1.0);
+            let before = ball.momentum();
+            let mut bodies = [ball];
+            let loads = vec![DVec3::ZERO; state.positions.len()];
+            let total = block.momentum(&state) + before;
+            let energy = |state: &State, body: &RigidBody| {
+                block.energy(&state.positions).unwrap()
+                    + block.kinetic_energy(state)
+                    + body.kinetic_energy()
+            };
+            let start = energy(&state, &bodies[0]);
+            let (mut lost, mut exchanged) = (0.0_f64, 0.0_f64);
+            for _ in 0..100 {
+                block
+                    .step_with_bodies(
+                        &mut state,
+                        &loads,
+                        &[],
+                        5e-4,
+                        scheme,
+                        &[],
+                        &mut bodies,
+                        friction,
+                    )
+                    .unwrap();
+                let now = block.momentum(&state) + bodies[0].momentum();
+                lost = lost.max((now - total).length());
+                exchanged = exchanged.max((bodies[0].momentum() - before).length());
+                let gained = energy(&state, &bodies[0]) / start - 1.0;
+                assert!(gained <= 1e-9, "énergie créée : {gained}, {scheme:?}");
+            }
+            let case = format!("{scheme:?}, sphère {sphere}, frottement {friction}");
+            assert!(exchanged > 1.0, "{case} : choc absent ({exchanged} N·s)");
+            assert!(lost <= 1e-6 * exchanged, "{case} : {lost} N·s perdus");
+        }
+    }
+}
+
+/// Une boîte au repos sur une colonne sans poids propre : la base encastrée porte
+/// exactement le poids de la boîte, et l'enfoncement est celui d'une barre
+/// comprimée, quel que soit le schéma.
+#[test]
+fn a_resting_box_weighs_the_same_with_both_schemes() {
+    let (mass, young, length) = (20.0, 1e6, 0.4);
+    let mut sunk = Vec::new();
+    for scheme in [Scheme::BackwardEuler, Scheme::Trapezoidal] {
+        let (column, mut state) = solid(DVec3::new(0.2, 0.2, length), (2, 2, 4), young);
+        let column = column.with_damping(5.0, 5e-3).unwrap();
+        let shape = Primitive::Box {
+            half: DVec3::new(0.15, 0.15, 0.05),
+        };
+        let mut body = RigidBody::new(shape, mass, DVec3::new(0.1, 0.1, length + 0.05)).unwrap();
+        body.load = DVec3::Z * -G * mass;
+        let mut bodies = [body];
+        let base: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+            .filter(|&i| state.positions[i].z == 0.0)
+            .map(|i| (i, [true; 3]))
+            .collect();
+        let loads = vec![DVec3::ZERO; state.positions.len()];
+        for _ in 0..200 {
+            column
+                .step_with_bodies(
+                    &mut state,
+                    &loads,
+                    &base,
+                    4e-3,
+                    scheme,
+                    &[],
+                    &mut bodies,
+                    0.5,
+                )
+                .unwrap();
+        }
+        let forces = column.forces(&state.positions).unwrap();
+        let carried = -base.iter().map(|(i, _)| forces[*i].z).sum::<f64>();
+        assert!(
+            (carried - mass * G).abs() <= 1e-3 * mass * G,
+            "{scheme:?} : {carried} N portés pour {} N",
+            mass * G
+        );
+        sunk.push(length + 0.05 - bodies[0].center.z);
+    }
+    let expected = mass * G * length / (young * 0.04);
+    assert!((sunk[0] - sunk[1]).abs() <= 1e-3 * expected, "{sunk:?} m");
+    assert!((sunk[0] - expected).abs() <= 0.1 * expected, "{sunk:?} m");
 }

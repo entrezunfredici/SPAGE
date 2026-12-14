@@ -60,13 +60,15 @@ pub(crate) fn dissipate(bodies: &mut [Motion], links: &[(usize, usize)]) -> Vec<
     }
 
     let mut spin = vec![1.0; count];
-    for group in 0..count {
-        let members: Vec<usize> = (0..count)
-            .filter(|&i| touched[i] && root(&mut parents, i) == group)
-            .collect();
-        if members.is_empty() {
-            continue;
-        }
+    if links.is_empty() {
+        return spin;
+    }
+    // Une seule passe : corps de chaque groupe, rangés sous sa racine.
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (i, _) in touched.iter().enumerate().filter(|(_, touched)| **touched) {
+        groups[root(&mut parents, i)].push(i);
+    }
+    for members in groups.into_iter().filter(|members| !members.is_empty()) {
         let excess: f64 = members
             .iter()
             .map(|&i| {

@@ -133,7 +133,7 @@ fn convex_gap(a: Piece<'_>, b: Piece<'_>) -> Option<Gap> {
             normal: closest.try_normalize().unwrap_or(DVec3::Z),
         },
         Err(simplex) => {
-            let (outward, depth) = epa(&support, simplex, size);
+            let (outward, depth) = epa(&support, simplex.points().to_vec(), size);
             Gap {
                 distance: -depth - radii,
                 normal: -outward,
@@ -144,23 +144,48 @@ fn convex_gap(a: Piece<'_>, b: Piece<'_>) -> Option<Gap> {
 
 const ITERATIONS: usize = 128;
 
+/// Un à quatre sommets de A - B, sans allocation : GJK en essaie jusqu'à quinze
+/// sous-ensembles par itération, pour chaque paire de formes et chaque pas.
+#[derive(Clone, Copy)]
+struct Simplex {
+    points: [DVec3; 4],
+    count: usize,
+}
+
+impl Simplex {
+    const EMPTY: Self = Self {
+        points: [DVec3::ZERO; 4],
+        count: 0,
+    };
+
+    fn push(&mut self, point: DVec3) {
+        self.points[self.count] = point;
+        self.count += 1;
+    }
+
+    fn points(&self) -> &[DVec3] {
+        &self.points[..self.count]
+    }
+}
+
 /// Gilbert-Johnson-Keerthi : point de A - B le plus proche de l'origine, ou le
 /// simplexe qui la contient.
-fn gjk(support: &impl Fn(DVec3) -> DVec3, offset: DVec3, size: f64) -> Result<DVec3, Vec<DVec3>> {
+fn gjk(support: &impl Fn(DVec3) -> DVec3, offset: DVec3, size: f64) -> Result<DVec3, Simplex> {
     let mut closest = support(-offset.try_normalize().unwrap_or(DVec3::X));
-    let mut simplex = vec![closest];
+    let mut simplex = Simplex::EMPTY;
+    simplex.push(closest);
     for _ in 0..ITERATIONS {
         if closest.length() <= 1e-10 * size {
             return Err(simplex);
         }
         let next = support(-closest);
         let squared = closest.length_squared();
-        if squared - closest.dot(next) <= 1e-12 * squared || simplex.contains(&next) {
+        if squared - closest.dot(next) <= 1e-12 * squared || simplex.points().contains(&next) {
             return Ok(closest);
         }
         simplex.push(next);
         let (nearer, kept) = nearest_on_simplex(&simplex);
-        if kept.len() == 4 {
+        if kept.count == 4 {
             return Err(kept);
         }
         if nearer.length_squared() >= squared {
@@ -174,19 +199,21 @@ fn gjk(support: &impl Fn(DVec3) -> DVec3, offset: DVec3, size: f64) -> Result<DV
 
 /// Point du simplexe le plus proche de l'origine et sommets qui le portent. Les
 /// quinze sous-ensembles au plus sont essayés : simple et sûr.
-fn nearest_on_simplex(points: &[DVec3]) -> (DVec3, Vec<DVec3>) {
-    let mut best: Option<(DVec3, Vec<DVec3>)> = None;
-    for mask in 1..(1_u32 << points.len()) {
-        let subset: Vec<DVec3> = (0..points.len())
-            .filter(|&i| mask & (1 << i) != 0)
-            .map(|i| points[i])
-            .collect();
-        let Some(point) = project_origin(&subset) else {
+fn nearest_on_simplex(simplex: &Simplex) -> (DVec3, Simplex) {
+    let mut best: Option<(DVec3, Simplex)> = None;
+    for mask in 1..(1_u32 << simplex.count) {
+        let mut subset = Simplex::EMPTY;
+        for (i, &point) in simplex.points().iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                subset.push(point);
+            }
+        }
+        let Some(point) = project_origin(subset.points()) else {
             continue;
         };
         let better = best.as_ref().is_none_or(|(current, kept)| {
             let (new, old) = (point.length_squared(), current.length_squared());
-            new < old || (new == old && subset.len() < kept.len())
+            new < old || (new == old && subset.count < kept.count)
         });
         if better {
             best = Some((point, subset));
@@ -200,7 +227,11 @@ fn nearest_on_simplex(points: &[DVec3]) -> (DVec3, Vec<DVec3>) {
 fn project_origin(points: &[DVec3]) -> Option<DVec3> {
     let base = points[0];
     let n = points.len() - 1;
-    let edges: Vec<DVec3> = points[1..].iter().map(|&point| point - base).collect();
+    let mut edges = [DVec3::ZERO; 3];
+    for (edge, &point) in edges.iter_mut().zip(&points[1..]) {
+        *edge = point - base;
+    }
+    let edges = &edges[..n];
     let mut system = [[0.0_f64; 4]; 3];
     for row in 0..n {
         for column in 0..n {

@@ -147,9 +147,12 @@ mod tests {
             direct.step().unwrap();
         }
 
+        // Le fil rend la scène après `BATCH` s même s'il reste des pas (lent en
+        // debug) : on compte les pas réellement faits et on redemande le reste.
         let mut worker = Worker::new(wall()).unwrap();
-        for _ in 0..30 {
-            worker.start(3).unwrap();
+        let mut done = 0;
+        while done < 90 {
+            worker.start(3.min(90 - done)).unwrap();
             // Un second départ pendant le calcul ne fait rien.
             worker.start(3).unwrap();
             let report = loop {
@@ -158,7 +161,9 @@ mod tests {
                 }
                 thread::yield_now();
             };
-            assert_eq!((report.steps, report.error.is_none()), (3, true));
+            assert!(report.error.is_none(), "{:?}", report.error);
+            assert!(report.steps >= 1 && report.steps <= 3, "{}", report.steps);
+            done += report.steps;
         }
         assert_eq!(bits(worker.scene().unwrap()), bits(&direct));
     }

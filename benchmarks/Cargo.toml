@@ -1,0 +1,17 @@
+[package]
+name = "benchmarks"
+description = "Mesures de performance reproductibles de SPAGE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+physics-dynamics.workspace = true
+physics-structures = { path = "../crates/physics-structures" }
+physics-deformable = { path = "../crates/physics-deformable" }
+physics-coupling = { path = "../crates/physics-coupling" }
+
+[lints]
+workspace = true

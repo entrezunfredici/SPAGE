@@ -749,7 +749,19 @@ impl Scene {
             player.drive(&mut self.simulation, self.target, GRAVITY, TIME_STEP)?;
         }
         self.couple_soft();
-        let report = self.structures.step(&mut self.simulation)?;
+        let before = self.simulation.step();
+        let report = match self.structures.step(&mut self.simulation) {
+            Ok(report) => report,
+            Err(error) => {
+                // La simulation n'a pas avancé : le solide ne doit pas l'avoir fait.
+                if self.simulation.step() == before
+                    && let Some(soft) = &mut self.soft
+                {
+                    soft.coupling.undo(&mut self.simulation);
+                }
+                return Err(error);
+            }
+        };
         for broke in report.broken {
             let place = match broke.support {
                 Support::Ground => " AU SOL",

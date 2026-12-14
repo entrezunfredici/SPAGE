@@ -13,7 +13,7 @@ mod rigid;
 mod solve;
 mod thermal;
 
-pub use contact::Obstacle;
+pub use contact::{Obstacle, StepReport};
 pub use curve::Curve;
 pub use error::DeformableError;
 pub use glam::{DMat3, DVec3};

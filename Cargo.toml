@@ -8,6 +8,7 @@ members = [
     "crates/physics-coupling",
     "apps/simulation-cli",
     "apps/sandbox",
+    "benchmarks",
 ]
 
 [workspace.package]

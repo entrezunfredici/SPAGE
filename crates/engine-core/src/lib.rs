@@ -46,5 +46,5 @@ pub use shape::{
     Capsule, Compound, ConvexHull, Cuboid, Cylinder, Oriented, Part, Plane, Primitive, Shape,
     Sphere,
 };
-pub use simulation::Simulation;
+pub use simulation::{Simulation, Snapshot};
 pub use world::BodyId;

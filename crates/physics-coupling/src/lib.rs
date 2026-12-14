@@ -11,6 +11,10 @@
 //! 3. donne cette impulsion aux corps de la simulation ;
 //! 4. avance la simulation, qui applique ses propres lois et contacts.
 //!
+//! Quand un impact oblige le solide à subdiviser son pas, la simulation n'en fait
+//! toujours qu'un : la pose de départ du corps est décalée pour que les deux
+//! l'amènent au même endroit.
+//!
 //! **La simulation doit utiliser `Integrator::SemiImplicitEuler`** (sinon `advance` refuse) (`v₁ = v₀ + h a`,
 //! `r₁ = r₀ + h v₁`), qui avance le corps comme le solide l'a supposé (`r₁ = r₀ + h v₁`).
 //! Avec Verlet vitesse (défaut), la position avance de `v₀ h + ½ a h²` : un corps
@@ -23,7 +27,8 @@
 //! le corps porte (autres corps posés dessus) : le solide ne voit pas ces corps, et
 //! un pas de retard sur ce poids double la compression (mesuré).
 
-use engine_core::{BodyId, DVec3, Integrator, Simulation, SimulationError};
+use engine_core::quantities::Position;
+use engine_core::{BodyId, DQuat, DVec3, Integrator, Simulation, SimulationError, Snapshot};
 use physics_deformable::{DeformableError, Obstacle, Piece, RigidBody, Scheme, Solid, State};
 
 /// Erreur d'un pas couplé.
@@ -76,8 +81,12 @@ pub struct Coupling {
     pub scheme: Scheme,
     /// Compter le poids porté : voir [`Self::carry_weight`].
     carry: bool,
+    /// Sous-pas du dernier pas : voir [`Self::substeps`].
+    substeps: usize,
     time_step: f64,
     bodies: Vec<Coupled>,
+    /// État du solide et des corps avant le dernier couplage : voir [`Self::undo`].
+    before: Option<(State, Snapshot)>,
 }
 
 impl Coupling {
@@ -94,9 +103,17 @@ impl Coupling {
             friction: 0.0,
             scheme: Scheme::BackwardEuler,
             carry: false,
+            substeps: 1,
             time_step,
             bodies: Vec::new(),
+            before: None,
         }
+    }
+
+    /// Sous-pas que le solide a faits pour le dernier pas : `1` en temps normal, plus
+    /// quand un impact brutal a obligé à le subdiviser (jusqu'à 16).
+    pub fn substeps(&self) -> usize {
+        self.substeps
     }
 
     /// Inscrit un corps de la simulation et la force extérieure constante que la
@@ -128,19 +145,37 @@ impl Coupling {
         self.bodies.clear();
     }
 
-    /// Avance le solide puis la simulation d'un pas. Une erreur du solide laisse
-    /// la simulation et le solide inchangés.
+    /// Avance le solide puis la simulation d'un pas. Tout ou rien : une erreur de
+    /// l'un ou de l'autre laisse le solide et la simulation inchangés.
     pub fn advance(&mut self, simulation: &mut Simulation) -> Result<(), CouplingError> {
         self.couple(simulation)?;
-        simulation.advance()?;
+        if let Err(error) = simulation.advance() {
+            self.undo(simulation);
+            return Err(error.into());
+        }
         Ok(())
+    }
+
+    /// Annule le dernier [`Self::couple`] : solide et corps inscrits reprennent, au
+    /// bit près, leur état d'avant. Pour un appelant qui avance lui-même la
+    /// simulation, quand ce pas échoue. Retourne `false` s'il n'y a rien à annuler.
+    pub fn undo(&mut self, simulation: &mut Simulation) -> bool {
+        let Some((state, bodies)) = self.before.take() else {
+            return false;
+        };
+        self.state = state;
+        simulation.restore(&bodies);
+        true
     }
 
     /// Avance le solide d'un pas et donne leurs impulsions aux corps, **sans**
     /// avancer la simulation : pour un appelant qui l'avance lui-même (par
     /// exemple `Structures::step`, qui avance puis évalue les efforts). À appeler
-    /// une fois par pas, juste avant d'avancer la simulation.
+    /// une fois par pas, juste avant d'avancer la simulation ; si elle échoue,
+    /// appeler [`Self::undo`].
     pub fn couple(&mut self, simulation: &mut Simulation) -> Result<(), CouplingError> {
+        // Le couplage d'avant n'est plus annulable, même si celui-ci échoue.
+        self.before = None;
         if simulation.integrator() != Integrator::SemiImplicitEuler {
             return Err(CouplingError::Integrator);
         }
@@ -199,7 +234,7 @@ impl Coupling {
         }
         let before = rigid.clone();
         let mut state = self.state.clone();
-        self.solid.step_with_bodies(
+        let report = self.solid.step_with_bodies_report(
             &mut state,
             &self.loads,
             &self.fixed,
@@ -209,24 +244,53 @@ impl Coupling {
             &mut rigid,
             self.friction,
         )?;
+        self.substeps = report.substeps;
         // Tout est calculé : on applique, puis la simulation avance.
-        for (((coupled, load), old), new) in self.bodies.iter().zip(&loads).zip(&before).zip(&rigid)
-        {
-            let impulse = old.mass * (new.velocity - old.velocity) - *load * self.time_step;
+        let ids = self.bodies.iter().map(|coupled| coupled.id);
+        let bodies = simulation.snapshot(ids);
+        let given = self.give(simulation, &loads, &before, &rigid);
+        let previous = std::mem::replace(&mut self.state, state);
+        self.before = Some((previous, bodies));
+        if given.is_err() {
+            self.undo(simulation);
+        }
+        given
+    }
+
+    /// Donne aux corps de la simulation ce que le solide leur a fait, de l'état
+    /// `before` à l'état `after`.
+    fn give(
+        &self,
+        simulation: &mut Simulation,
+        loads: &[DVec3],
+        before: &[RigidBody],
+        after: &[RigidBody],
+    ) -> Result<(), CouplingError> {
+        let h = self.time_step;
+        for (((coupled, load), old), new) in self.bodies.iter().zip(loads).zip(before).zip(after) {
+            let impulse = old.mass * (new.velocity - old.velocity) - *load * h;
             simulation.apply_impulse(coupled.id, impulse)?;
-            // L'orientation du corps ne change pas pendant ce pas : seule sa vitesse
-            // angulaire.
-            if let Some(spin) = simulation.rotation(coupled.id) {
+            // La simulation fait un seul pas à la vitesse finale. Si le solide en a
+            // fait plusieurs, il a conduit le corps ailleurs : on décale le départ
+            // pour que l'arrivée soit la sienne.
+            let mut start = old.orientation;
+            if self.substeps > 1 {
+                let at = new.center - new.velocity * h;
+                simulation.set_position(coupled.id, Position(at))?;
+                let turn = DQuat::from_scaled_axis(new.angular_velocity * h);
+                start = (turn.inverse() * new.orientation).normalize();
+            }
+            // Sinon l'orientation ne change pas ici : seule la vitesse angulaire.
+            if simulation.rotation(coupled.id).is_some() {
                 // Le moment cinétique de la simulation reçoit ce que le solide a donné
                 // (`ΔL = I' ω' − I ω`) ; sa vitesse angulaire en découle à l'orientation
                 // qu'elle a (celle du début du pas).
                 let change = new.spin_momentum() - old.spin_momentum();
                 let angular_velocity =
-                    old.inverse_inertia_at(old.orientation) * (old.spin_momentum() + change);
-                simulation.set_rotation(coupled.id, spin.orientation, angular_velocity)?;
+                    old.inverse_inertia_at(start) * (old.spin_momentum() + change);
+                simulation.set_rotation(coupled.id, start, angular_velocity)?;
             }
         }
-        self.state = state;
         Ok(())
     }
 }

@@ -247,7 +247,7 @@ pub(crate) fn body_bounds(shape: &dyn Shape, position: DVec3, orientation: DQuat
 
 /// Rayon d'un corps autour de son centre.
 pub(crate) fn body_radius(shape: &dyn Shape) -> f64 {
-    radius(&alone(shape, DQuat::IDENTITY), 0)
+    radii(&alone(shape, DQuat::IDENTITY), 1)[0]
 }
 
 /// Vrai si une pièce de l'un est à moins de `margin` d'une pièce de l'autre.
@@ -340,14 +340,16 @@ fn at_start<'a>(
     (p.at(a.start, a.orientation), q.at(b.start, b.orientation))
 }
 
-/// Rayon du corps autour de son centre ; nul pour un plan.
-fn radius(items: &[Item<'_>], body: usize) -> f64 {
-    items
-        .iter()
-        .filter(|item| item.body == body)
-        .map(|item| item.offset.length() + item.size)
-        .filter(|size| size.is_finite())
-        .fold(0.0, f64::max)
+/// Rayon de chacun des `count` corps autour de son centre ; nul pour un plan.
+fn radii(items: &[Item<'_>], count: usize) -> Vec<f64> {
+    let mut radii = vec![0.0_f64; count];
+    for item in items {
+        let size = item.offset.length() + item.size;
+        if size.is_finite() {
+            radii[item.body] = radii[item.body].max(size);
+        }
+    }
+    radii
 }
 
 /// Premières prédictions de collision : à partir de ce nombre de paires, on les
@@ -450,7 +452,7 @@ pub(crate) fn solve(
 ) -> Cache {
     let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
     let items = pieces(solids, &colliders);
-    let radii: Vec<f64> = (0..solids.len()).map(|b| radius(&items, b)).collect();
+    let radii = radii(&items, solids.len());
 
     // Vitesse ajoutée par les forces pendant ce pas : seuil entre appui et choc.
     let gained: Vec<f64> = solids
@@ -530,13 +532,15 @@ fn rest(
         return (Impulses::new(), vec![false; solids.len()], true);
     }
 
+    // Marge propre à chaque corps : la somme de deux couvre celle de la paire, plus
+    // bas. Un corps qui tourne vite n'élargit donc que ses propres recherches.
     let boxes: Vec<Bounds> = items
         .iter()
         .map(|item| {
             let solid = &solids[item.body];
-            let bounds = item.bounds;
-            let margin = RESTING * largest * time_step + 1e-9 * bounds.size().min(1.0);
-            bounds.swept(solid.start, solid.start, margin)
+            let reach = (RESTING * gained[item.body] + spin[item.body]) * time_step;
+            let margin = reach + 1e-9 * geometry::scale(item.size, item.size);
+            item.bounds.swept(solid.start, solid.start, margin)
         })
         .collect();
     let mut constraints = Vec::new();

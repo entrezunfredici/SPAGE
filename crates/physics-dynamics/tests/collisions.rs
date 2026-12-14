@@ -749,11 +749,17 @@ fn impossible_associations_are_refused() {
 /// Tour de `levels` cubes de 10 cm de côté, `10 kg` chacun, frottement `0.5`,
 /// posée avec des décalages horizontaux alternés de `offset`, pas de `1/120 s`.
 fn leaning_tower(levels: usize, offset: f64) -> (Simulation, Vec<(BodyId, DVec3)>) {
-    let place = |index: usize| {
+    leaning_towers(1, levels, offset)
+}
+
+/// `count` tours comme [`leaning_tower`], à un mètre les unes des autres.
+fn leaning_towers(count: usize, levels: usize, offset: f64) -> (Simulation, Vec<(BodyId, DVec3)>) {
+    let place = |rank: usize| {
+        let (tower, index) = (rank / levels, rank % levels);
         // Décalage alterné : la tour n'est pas parfaitement alignée.
         let sign = if index.is_multiple_of(2) { 1.0 } else { -1.0 };
         let shift = if index == 0 { 0.0 } else { sign * offset };
-        DVec3::new(shift, 0.0, 0.05 + 0.1 * index as f64)
+        DVec3::new(shift, tower as f64, 0.05 + 0.1 * index as f64)
     };
     let mut simulation = Simulation::new(
         particle(place(0), DVec3::ZERO, 10.0),
@@ -761,7 +767,7 @@ fn leaning_tower(levels: usize, offset: f64) -> (Simulation, Vec<(BodyId, DVec3)
         Time(1.0 / 120.0),
     )
     .unwrap();
-    for index in 1..levels {
+    for index in 1..count * levels {
         simulation
             .add_body(particle(place(index), DVec3::ZERO, 10.0), Vec::new())
             .unwrap();
@@ -820,6 +826,28 @@ fn a_ten_box_tower_stands_for_five_seconds() {
     assert!(offset <= 1e-5, "écart maximal {offset} m");
     assert!(speed <= 1e-4, "vitesse maximale {speed} m/s");
     assert_eq!(simulation.contact_report().unconverged_steps, 0);
+}
+
+/// Huit tours de dix : 960 inconnues de contact, plus que la résolution exacte
+/// n'en accepte d'un bloc. Chaque tour étant résolue à part, elles tiennent comme
+/// une seule ; et le résultat ne dépend pas du nombre de fils.
+#[test]
+fn many_towers_stand_like_one() {
+    let run = |compute: Compute| {
+        let (mut simulation, placed) = leaning_towers(8, 10, 0.0);
+        simulation.set_compute(compute);
+        let (offset, speed) = drift(&mut simulation, &placed, 0.2);
+        assert!(offset <= 1e-5, "écart maximal {offset} m");
+        assert!(speed <= 1e-4, "vitesse maximale {speed} m/s");
+        assert_eq!(simulation.contact_report().unconverged_steps, 0);
+        placed
+            .iter()
+            .flat_map(|&(id, _)| position(&simulation, id).to_array())
+            .map(f64::to_bits)
+            .collect::<Vec<_>>()
+    };
+    let serial = run(Compute::serial());
+    assert_eq!(serial, run(Compute::with_threads(8).unwrap()));
 }
 
 #[test]

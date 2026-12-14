@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    BodyId, Collider, ConvexHull, Cuboid, DVec3, ForceModel, Integrator, Particle, Simulation,
-    Sphere,
+    BodyId, Collider, ConvexHull, Cuboid, DVec3, ForceModel, Integrator, Particle, Primitive,
+    Simulation, Sphere,
 };
 use physics_coupling::{Coupling, CouplingError};
-use physics_deformable::{Material, Solid, TetMesh};
+use physics_deformable::{Material, RigidBody, Solid, TetMesh};
 use physics_dynamics::UniformGravity;
 
 const G: f64 = engine_core::EARTH_GRAVITY;
@@ -70,6 +70,8 @@ fn a_box_of_the_simulation_rests_on_a_deformable_column() {
         "{sunk} m contre {expected} m"
     );
     assert!(body.velocity().0.z.abs() <= 1e-4, "{}", body.velocity().0);
+    // Un pas calme n'est pas subdivisé.
+    assert_eq!(coupling.substeps(), 1);
 }
 
 #[test]
@@ -485,4 +487,111 @@ fn a_body_without_a_simple_shape_is_refused() {
         coupling.couple(&mut simulation),
         Err(CouplingError::Body(_))
     ));
+}
+
+/// Boule de 10 kg lancée à 10 m/s sur un bloc mou encastré à sa base.
+fn brutal_impact(young: f64, h: f64) -> (Coupling, Simulation, BodyId) {
+    let mesh = TetMesh::block(DVec3::new(0.4, 0.4, 0.2), (4, 4, 2)).unwrap();
+    let block = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap());
+    let state = block.rest_state();
+    let mut coupling = Coupling::new(block, state, h);
+    coupling.fixed = (0..coupling.state.positions.len())
+        .filter(|&i| coupling.state.positions[i].z == 0.0)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let mass = 10.0;
+    let ball = Particle::new(
+        Position(DVec3::new(0.21, 0.19, 0.30)),
+        Velocity(DVec3::Z * -10.0),
+        Mass(mass),
+    )
+    .unwrap();
+    let mut simulation = Simulation::new(ball, gravity(G), Time(h))
+        .unwrap()
+        .with_integrator(Integrator::SemiImplicitEuler);
+    let id = simulation.bodies().next().unwrap();
+    let collider = Collider::new(Arc::new(Sphere::new(RADIUS).unwrap()), 0.0).unwrap();
+    simulation.set_collider(id, collider).unwrap();
+    coupling.attach(id, DVec3::Z * -mass * G);
+    (coupling, simulation, id)
+}
+
+const RADIUS: f64 = 0.08;
+
+/// Quand le solide subdivise son pas, la simulation n'en fait qu'un : les deux
+/// doivent pourtant mettre la boule au même endroit et à la même vitesse. La
+/// référence est le solide avancé seul depuis le même état.
+#[test]
+fn a_subdivided_step_leaves_the_body_where_the_solid_put_it() {
+    let h = 1.0 / 120.0;
+    let (mut coupling, mut simulation, id) = brutal_impact(1.5e5, h);
+    let mut most = 1;
+    for step in 0..6 {
+        let ball = simulation.body(id).unwrap();
+        let shape = Primitive::Sphere { radius: RADIUS };
+        let mut alone = RigidBody::new(shape, ball.mass().0, ball.position().0).unwrap();
+        alone.velocity = ball.velocity().0;
+        alone.angular_velocity = simulation.rotation(id).unwrap().angular_velocity;
+        alone.load = DVec3::Z * -ball.mass().0 * G;
+        let mut alone = [alone];
+        let mut state = coupling.state.clone();
+        let report = coupling
+            .solid
+            .step_with_bodies_report(
+                &mut state,
+                &coupling.loads,
+                &coupling.fixed,
+                h,
+                coupling.scheme,
+                &[],
+                &mut alone,
+                coupling.friction,
+            )
+            .unwrap();
+        coupling.advance(&mut simulation).unwrap();
+        assert_eq!(coupling.substeps(), report.substeps);
+        most = most.max(report.substeps);
+        let ball = simulation.body(id).unwrap();
+        let gap = (ball.position().0 - alone[0].center).length();
+        let slip = (ball.velocity().0 - alone[0].velocity).length();
+        assert!(gap <= 1e-12, "pas {step} : {gap} m d'écart");
+        assert!(slip <= 1e-12, "pas {step} : {slip} m/s d'écart");
+    }
+    assert!(most > 1, "aucun pas subdivisé : le cas ne teste rien");
+}
+
+/// Un pas couplé est tout ou rien : si la simulation échoue après le solide, les
+/// deux reprennent leur état au bit près, et la suite est celle d'un calcul où
+/// l'échec n'a pas eu lieu.
+#[test]
+fn a_failing_simulation_step_undoes_the_solid_step() {
+    let run = |fail: bool| {
+        let (mut coupling, mut simulation, id) = brutal_impact(1e6, 1e-3);
+        for step in 0..40 {
+            if fail && step == 30 {
+                // Corps dont la position dépasse le plus grand nombre fini.
+                let lost = Particle::new(
+                    Position(DVec3::X * f64::MAX),
+                    Velocity(DVec3::X * f64::MAX),
+                    Mass(1.0),
+                )
+                .unwrap();
+                let lost = simulation.add_body(lost, Vec::new()).unwrap();
+                let solid = coupling.state.clone();
+                let body = simulation.body(id);
+                assert!(matches!(
+                    coupling.advance(&mut simulation),
+                    Err(CouplingError::Simulation(_))
+                ));
+                assert_eq!(coupling.state, solid);
+                assert_eq!(simulation.body(id), body);
+                // Déjà annulé : il ne reste rien à défaire.
+                assert!(!coupling.undo(&mut simulation));
+                simulation.remove_body(lost);
+            }
+            coupling.advance(&mut simulation).unwrap();
+        }
+        (coupling.state, simulation.body(id), simulation.rotation(id))
+    };
+    assert_eq!(run(true), run(false));
 }

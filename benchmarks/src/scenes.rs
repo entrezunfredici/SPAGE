@@ -340,7 +340,10 @@ fn towers(compute: &Compute, count: usize, height: usize) -> Scene {
 /// Cubes lâchés de travers entre quatre murs.
 fn heap(compute: &Compute, count: usize) -> Scene {
     const SIDE: usize = 5;
-    const PITCH: f64 = 0.25;
+    // Plus que la diagonale d'un cube (`0,2 √3 ≈ 0,346 m`) : quelle que soit leur
+    // inclinaison, les cubes ne se recouvrent pas au départ. (À `0,25 m`, ils se
+    // recouvraient de `5 cm`, et leur écartement ajoutait de l'énergie.)
+    const PITCH: f64 = 0.36;
     let mut simulation = ground(compute);
     simulation.use_interactive_contacts(INTERACTIVE);
     let wall = SIDE as f64 * PITCH * 0.5 + 0.02;
@@ -356,7 +359,7 @@ fn heap(compute: &Compute, count: usize) -> Scene {
         let at = DVec3::new(
             (column as f64 - 2.0) * PITCH,
             (row as f64 - 2.0) * PITCH,
-            0.2 + 0.3 * (index / (SIDE * SIDE)) as f64,
+            0.2 + PITCH * (index / (SIDE * SIDE)) as f64,
         );
         let id = add(&mut simulation, &collider, at, 8.0);
         let angles = [(); 3].map(|()| uniform(&mut seed) - 0.5);
@@ -513,6 +516,20 @@ mod tests {
             assert!(steps > 0);
         }
         assert!(Scene::build("inconnu", &Compute::serial()).is_none());
+    }
+
+    /// Un recouvrement au départ est écarté par le moteur, qui ajoute alors de
+    /// l'énergie : `ΔE` ne jugerait plus les contacts.
+    #[test]
+    fn no_scenario_starts_with_overlapping_bodies() {
+        for (name, _, _) in SCENARIOS {
+            let rigid = match Scene::build(name, &Compute::serial()).unwrap() {
+                Scene::Rigid(rigid) | Scene::Wall(rigid, _) | Scene::Soft(rigid, _) => rigid,
+                Scene::Elastic(_) => continue,
+            };
+            // Les piles se touchent : l'arrondi, pas plus (jeu du moteur : `1e-9`).
+            assert!(rigid.overlap() <= 1e-9, "{name} : {}", rigid.overlap());
+        }
     }
 
     /// L'empreinte ne vaut comme preuve de non-régression que si un même calcul la

@@ -360,6 +360,7 @@ const EDGE: f64 = 0.999;
 /// résolu.
 fn refine(solids: &mut [Solid], constraints: &mut [Constraint], dense: usize) -> bool {
     let mut held = Held::none(constraints);
+    let mut factor: Option<Factor> = None;
     let mut progress = false;
     for _ in 0..ROUNDS {
         let unknowns = unknowns(constraints, &held);
@@ -367,7 +368,26 @@ fn refine(solids: &mut [Solid], constraints: &mut [Constraint], dense: usize) ->
         if n == 0 || n > dense {
             return false;
         }
-        let Some(delta) = solve_dense(solids, constraints, &unknowns) else {
+        // Une inconnue nouvelle (un contact redevenu adhérent) oblige à refactoriser ;
+        // de nombreux retraits aussi, quand ils coûtent plus qu'une factorisation.
+        let known = factor
+            .as_ref()
+            .is_some_and(|f| unknowns.iter().all(|&u| f.rank(u).is_some()) && f.worth_keeping(n));
+        if !known {
+            factor = Factor::new(solids, constraints, &unknowns);
+        }
+        let mut delta = factor
+            .as_mut()
+            .and_then(|f| f.solve(solids, constraints, &unknowns));
+        // Les retraits ont rendu le complément de Schur trop mal conditionné :
+        // une factorisation neuve des seules inconnues restantes.
+        if delta.is_none() && known {
+            factor = Factor::new(solids, constraints, &unknowns);
+            delta = factor
+                .as_mut()
+                .and_then(|f| f.solve(solids, constraints, &unknowns));
+        }
+        let Some(delta) = delta else {
             return false;
         };
         // Par contrainte : poussée et frottement avant, et variation du pas complet.
@@ -481,80 +501,216 @@ fn unknowns(constraints: &[Constraint], held: &Held) -> Vec<(usize, DVec3)> {
 /// Essais d'ensemble actif avant d'y renoncer.
 const ROUNDS: usize = 60;
 
-/// Résout `A Δ = b` pour les `unknowns` : impulsion selon chaque direction qui
-/// amène la vitesse normale à la cible et annule le glissement.
-fn solve_dense(
-    solids: &[Solid],
-    constraints: &[Constraint],
-    unknowns: &[(usize, DVec3)],
-) -> Option<Vec<f64>> {
-    let n = unknowns.len();
-    // Effet, selon `di` en `ci`, d'une impulsion `dj` en `cj`.
-    let coupling = |ci: &Constraint, di: DVec3, cj: &Constraint, dj: DVec3| {
-        let mut sum = 0.0;
-        for (bi, si, ri) in [(ci.a, 1.0, ci.arm_a), (ci.b, -1.0, ci.arm_b)] {
-            for (bj, sj, rj) in [(cj.a, 1.0, cj.arm_a), (cj.b, -1.0, cj.arm_b)] {
-                if bi != bj {
-                    continue;
+/// Produit scalaire, dans l'ordre. (Quatre accumulateurs, mesurés le
+/// 15 décembre 2026, ne rendaient pas `refine` plus rapide et changeaient
+/// l'arrondi : deux tours sur treize ne convergeaient plus.)
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Système `A Δ = b` de [`refine`] pour un ensemble d'inconnues, factorisé une
+/// fois : `A = L Lᵀ` (Cholesky). Les tours suivants de l'ensemble actif ne font
+/// que **retirer** des inconnues (contact gelé ou glissant) ; elles sont alors
+/// imposées nulles par un complément de Schur, en `O(n²)` par inconnue retirée au
+/// lieu d'une nouvelle factorisation en `O(n³)`.
+///
+/// Avec `E` les colonnes de l'identité des inconnues retirées, `Y = L⁻¹ E` et
+/// `w = L⁻¹ b` : `Δ = L⁻ᵀ (w − Y λ)`, où `(Yᵀ Y) λ = Yᵀ w`. `Yᵀ Y = S Sᵀ` est
+/// factorisée au fur et à mesure (une ligne par inconnue retirée). Méthode
+/// classique des contraintes d'égalité ; Nocedal et Wright, *Numerical
+/// Optimization*, § 16.2 (cité de mémoire).
+struct Factor {
+    unknowns: Vec<(usize, DVec3)>,
+    /// `L`, ligne par ligne, triangle inférieur (`n × n`).
+    lower: Vec<f64>,
+    /// Rang de la première inconnue de chaque contrainte, ou `usize::MAX`.
+    first: Vec<usize>,
+    removed: Vec<bool>,
+    /// Colonnes de `Y`, et lignes de `S` (triangle inférieur).
+    columns: Vec<Vec<f64>>,
+    schur: Vec<Vec<f64>>,
+}
+
+impl Factor {
+    /// Factorise `A` pour ces inconnues ; `None` si elle n'est pas définie
+    /// positive (après la régularisation de `1e-9` de la diagonale).
+    fn new(
+        solids: &[Solid],
+        constraints: &[Constraint],
+        unknowns: &[(usize, DVec3)],
+    ) -> Option<Self> {
+        let n = unknowns.len();
+        // `A` ne couple deux inconnues que par un corps commun : assemblée corps par
+        // corps (rang, signe, bras).
+        let mut touching: Vec<Vec<(usize, f64, DVec3)>> = vec![Vec::new(); solids.len()];
+        for (rank, &(index, _)) in unknowns.iter().enumerate() {
+            let c = &constraints[index];
+            touching[c.a].push((rank, 1.0, c.arm_a));
+            touching[c.b].push((rank, -1.0, c.arm_b));
+        }
+        let mut lower = vec![0.0; n * n];
+        for (body, list) in solids.iter().zip(&touching) {
+            if body.inverse_mass == 0.0 {
+                continue;
+            }
+            for &(i, si, ri) in list {
+                let di = unknowns[i].1;
+                let turn = body.inverse_inertia * ri.cross(di);
+                for &(j, sj, rj) in list.iter().take_while(|entry| entry.0 <= i) {
+                    let dj = unknowns[j].1;
+                    lower[i * n + j] +=
+                        si * sj * (body.inverse_mass * di.dot(dj) + turn.dot(rj.cross(dj)));
                 }
-                let body = &solids[bi];
-                sum += si
-                    * sj
-                    * (body.inverse_mass * di.dot(dj)
-                        + ri.cross(di).dot(body.inverse_inertia * rj.cross(dj)));
             }
         }
-        sum
-    };
-    let mut matrix = vec![0.0; n * n];
-    for (row, &(i, di)) in unknowns.iter().enumerate() {
-        for (column, &(j, dj)) in unknowns.iter().enumerate().take(row + 1) {
-            let value = coupling(&constraints[i], di, &constraints[j], dj);
-            matrix[row * n + column] = value;
-            matrix[column * n + row] = value;
+        // Cholesky `L Lᵀ`, en place, ligne par ligne.
+        for i in 0..n {
+            let diagonal = lower[i * n + i];
+            let (done, rest) = lower.split_at_mut(i * n);
+            let row = &mut rest[..n];
+            for k in 0..i {
+                let above = &done[k * n..k * n + k];
+                row[k] = (row[k] - dot(&row[..k], above)) / done[k * n + k];
+            }
+            let pivot = diagonal * (1.0 + 1e-9) - dot(&row[..i], &row[..i]);
+            if pivot <= diagonal * 1e-12 || pivot.is_nan() {
+                return None;
+            }
+            row[i] = pivot.sqrt();
         }
-    }
-    let mut rhs: Vec<f64> = unknowns
-        .iter()
-        .map(|&(i, d)| {
-            let c = &constraints[i];
-            let goal = if d == c.normal { c.target } else { 0.0 };
-            goal - c.relative(solids).dot(d)
+        let mut first = vec![usize::MAX; constraints.len()];
+        for (rank, &(index, _)) in unknowns.iter().enumerate().rev() {
+            first[index] = rank;
+        }
+        Some(Self {
+            unknowns: unknowns.to_vec(),
+            lower,
+            first,
+            removed: vec![false; n],
+            columns: Vec::new(),
+            schur: Vec::new(),
         })
-        .collect();
-    // Cholesky `L Lᵀ`, en place dans le triangle inférieur.
-    for k in 0..n {
-        let diagonal = matrix[k * n + k];
-        let mut pivot = diagonal * (1.0 + 1e-9);
-        for m in 0..k {
-            pivot -= matrix[k * n + m].powi(2);
+    }
+
+    /// Garder cette factorisation pour `remaining` inconnues coûte-t-il moins
+    /// que d'en refaire une ? En multiplications : un retrait `n²/2` (`L⁻¹ e`)
+    /// plus `m n` (ligne de `S`), une résolution `n² + 2 m n` ; une
+    /// factorisation neuve `r³/6` plus sa résolution `r²`.
+    fn worth_keeping(&self, remaining: usize) -> bool {
+        let n = self.unknowns.len() as f64;
+        let m = self.columns.len() as f64;
+        let r = remaining as f64;
+        let k = (self.unknowns.len() - self.columns.len() - remaining) as f64;
+        let kept = k * (n * n / 2.0 + (m + k / 2.0) * n) + n * n + 2.0 * (m + k) * n;
+        let fresh = r * r * r / 6.0 + r * r;
+        kept < fresh
+    }
+
+    /// Rang d'une inconnue dans la factorisation, si elle y est encore.
+    fn rank(&self, (index, direction): (usize, DVec3)) -> Option<usize> {
+        let start = *self.first.get(index)?;
+        (start..self.unknowns.len())
+            .take_while(|&rank| self.unknowns[rank].0 == index)
+            .find(|&rank| self.unknowns[rank].1 == direction && !self.removed[rank])
+    }
+
+    /// `b ← L⁻¹ b`.
+    fn forward(&self, b: &mut [f64]) {
+        let n = b.len();
+        for i in 0..n {
+            let row = &self.lower[i * n..i * n + i];
+            b[i] = (b[i] - dot(row, &b[..i])) / self.lower[i * n + i];
         }
-        if pivot <= diagonal * 1e-12 || pivot.is_nan() {
-            return None;
+    }
+
+    /// Impulsions qui amènent les `unknowns` (un sous-ensemble des inconnues
+    /// factorisées, dans le même ordre) à la cible ; les autres restent nulles.
+    fn solve(
+        &mut self,
+        solids: &[Solid],
+        constraints: &[Constraint],
+        unknowns: &[(usize, DVec3)],
+    ) -> Option<Vec<f64>> {
+        let n = self.unknowns.len();
+        let ranks: Vec<usize> = unknowns
+            .iter()
+            .map(|&u| self.rank(u))
+            .collect::<Option<_>>()?;
+        let mut kept = vec![false; n];
+        for &rank in &ranks {
+            kept[rank] = true;
         }
-        let root = pivot.sqrt();
-        matrix[k * n + k] = root;
-        for i in k + 1..n {
-            let mut value = matrix[i * n + k];
-            for m in 0..k {
-                value -= matrix[i * n + m] * matrix[k * n + m];
+        for gone in 0..n {
+            if kept[gone] || self.removed[gone] {
+                continue;
             }
-            matrix[i * n + k] = value / root;
+            self.removed[gone] = true;
+            let mut column = vec![0.0; n];
+            column[gone] = 1.0;
+            self.forward(&mut column);
+            // Nouvelle ligne de `S` : `S s = Yᵀ y`, puis la diagonale.
+            let mut row = Vec::with_capacity(self.schur.len() + 1);
+            for (m, (other, above)) in self.columns.iter().zip(&self.schur).enumerate() {
+                row.push((dot(&column, other) - dot(&row[..m], &above[..m])) / above[m]);
+            }
+            let pivot = dot(&column, &column) - dot(&row, &row);
+            if pivot <= 1e-12 * dot(&column, &column) || pivot.is_nan() {
+                return None;
+            }
+            row.push(pivot.sqrt());
+            self.schur.push(row);
+            self.columns.push(column);
         }
+
+        let goals: Vec<f64> = unknowns
+            .iter()
+            .map(|&(index, direction)| {
+                let c = &constraints[index];
+                let goal = if direction == c.normal { c.target } else { 0.0 };
+                goal - c.relative(solids).dot(direction)
+            })
+            .collect();
+        let delta = self.substitute(&ranks, &goals);
+        delta.iter().all(|d| d.is_finite()).then_some(delta)
     }
-    for i in 0..n {
-        for m in 0..i {
-            rhs[i] -= matrix[i * n + m] * rhs[m];
+
+    /// `Δ` des inconnues de rangs `ranks` pour le second membre `goals` (dans le
+    /// même ordre), les inconnues retirées imposées nulles.
+    fn substitute(&self, ranks: &[usize], goals: &[f64]) -> Vec<f64> {
+        let n = self.unknowns.len();
+        let mut w = vec![0.0; n];
+        for (&rank, &goal) in ranks.iter().zip(goals) {
+            w[rank] = goal;
         }
-        rhs[i] /= matrix[i * n + i];
-    }
-    for i in (0..n).rev() {
-        for m in i + 1..n {
-            rhs[i] -= matrix[m * n + i] * rhs[m];
+        self.forward(&mut w);
+        // `S Sᵀ λ = Yᵀ w`, puis `w ← w − Y λ`.
+        let m = self.columns.len();
+        let mut lambda: Vec<f64> = self.columns.iter().map(|y| dot(y, &w)).collect();
+        for i in 0..m {
+            lambda[i] = (lambda[i] - dot(&self.schur[i][..i], &lambda[..i])) / self.schur[i][i];
         }
-        rhs[i] /= matrix[i * n + i];
+        for i in (0..m).rev() {
+            lambda[i] /= self.schur[i][i];
+            let value = lambda[i];
+            for k in 0..i {
+                lambda[k] -= self.schur[i][k] * value;
+            }
+        }
+        for (y, value) in self.columns.iter().zip(&lambda) {
+            for (w, y) in w.iter_mut().zip(y) {
+                *w -= value * y;
+            }
+        }
+        // `Lᵀ Δ = w`.
+        for i in (0..n).rev() {
+            w[i] /= self.lower[i * n + i];
+            let value = w[i];
+            for k in 0..i {
+                w[k] -= self.lower[i * n + k] * value;
+            }
+        }
+        ranks.iter().map(|&rank| w[rank]).collect()
     }
-    rhs.iter().all(|d| d.is_finite()).then_some(rhs)
 }
 
 /// Au plus `limit` passages, jusqu'à ce que rien ne change de plus de
@@ -982,5 +1138,58 @@ mod tests {
             let shared = &together[..some.len()];
             assert_eq!(bits(&some, &[]), bits(shared, &[]), "{count} piles");
         }
+    }
+
+    /// Retirer des inconnues d'une factorisation gardée donne la solution d'une
+    /// factorisation refaite sans elles.
+    #[test]
+    fn a_kept_factorization_solves_like_a_new_one() {
+        let (mut solids, mut constraints) = piles(&[5, 4, 6], 0.5);
+        let prepared: Vec<Prepared> = constraints.iter().map(|c| c.prepare(&solids)).collect();
+        passes(&mut solids, &mut constraints, &prepared, 0.0, 20);
+        let all = unknowns(&constraints, &Held::none(&constraints));
+        assert!(all.len() > 30);
+        let mut kept = Factor::new(&solids, &constraints, &all).unwrap();
+        let full = kept.solve(&solids, &constraints, &all).unwrap();
+        // Retraits successifs, comme ceux de l'ensemble actif.
+        let mut left = all.clone();
+        for step in [7, 3, 11] {
+            left = left
+                .iter()
+                .enumerate()
+                .filter(|(rank, _)| rank % step != 1)
+                .map(|(_, &u)| u)
+                .collect();
+            let found = kept.solve(&solids, &constraints, &left).unwrap();
+            let fresh = Factor::new(&solids, &constraints, &left)
+                .unwrap()
+                .solve(&solids, &constraints, &left)
+                .unwrap();
+            // Le système est mal conditionné (régularisé à `1e-9`) : on compare les
+            // résidus des équations, pas les impulsions.
+            let before = left
+                .iter()
+                .map(|&(i, d)| {
+                    let c = &constraints[i];
+                    let goal = if d == c.normal { c.target } else { 0.0 };
+                    (goal - c.relative(&solids).dot(d)).abs()
+                })
+                .fold(0.0, f64::max);
+            for delta in [&found, &fresh] {
+                let mut moved = solids.clone();
+                for (&(i, d), step) in left.iter().zip(delta) {
+                    constraints[i].apply(&mut moved, d * *step);
+                }
+                for &(i, d) in &left {
+                    let c = &constraints[i];
+                    let goal = if d == c.normal { c.target } else { 0.0 };
+                    let error = (goal - c.relative(&moved).dot(d)).abs();
+                    assert!(error <= 1e-6 * before, "{error} pour {before}");
+                }
+            }
+        }
+        assert!(full.iter().all(|d| d.is_finite()));
+        // Une inconnue déjà retirée n'est plus connue : il faut refactoriser.
+        assert!(kept.solve(&solids, &constraints, &all).is_none());
     }
 }

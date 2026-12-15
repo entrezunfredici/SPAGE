@@ -299,6 +299,121 @@ fn response(e: &Element, r: &DMat3, mu: f64, lambda: f64, delta: [DVec3; 4]) -> 
     corners((d_p * e.dm_inv.transpose()) * (e.volume * e.stretch))
 }
 
+/// Place des blocs `3 × 3` de `K` : une ligne par sommet, une colonne par
+/// sommet voisin (qui partage un élément), dans l'ordre croissant. Ne dépend que
+/// du maillage : calculée une fois.
+#[derive(Debug, Clone)]
+pub(crate) struct Pattern {
+    /// Début de chaque ligne dans `columns` (`sommets + 1` entrées).
+    rows: Vec<usize>,
+    columns: Vec<usize>,
+    /// Pour chaque entrée de l'incidence (élément, coin), la place des quatre
+    /// blocs `K_coin,b` dans la ligne du coin.
+    slots: Vec<[usize; 4]>,
+}
+
+impl Pattern {
+    pub(crate) fn new(elements: &[Element], incidence: &Incidence) -> Self {
+        let nodes = incidence.start.len() - 1;
+        let mut rows = Vec::with_capacity(nodes + 1);
+        rows.push(0);
+        let mut columns = Vec::new();
+        let mut slots = vec![[0; 4]; incidence.entries.len()];
+        for node in 0..nodes {
+            let range = incidence.start[node]..incidence.start[node + 1];
+            let mut near: Vec<usize> = incidence.entries[range.clone()]
+                .iter()
+                .flat_map(|&(element, _)| elements[element].nodes)
+                .collect();
+            near.sort_unstable();
+            near.dedup();
+            let base = columns.len();
+            for entry in range {
+                let element = &elements[incidence.entries[entry].0];
+                slots[entry] = element
+                    .nodes
+                    .map(|other| base + near.binary_search(&other).expect("voisin de l'élément"));
+            }
+            columns.extend(near);
+            rows.push(columns.len());
+        }
+        Self {
+            rows,
+            columns,
+            slots,
+        }
+    }
+
+    /// `K` à rotations fixées, par blocs. Bloc des coins `a`, `b` d'un élément,
+    /// avec `q_c = R g_c` (`g_c` : lignes de `D_m⁻¹`, `g₃ = −g₀ − g₁ − g₂`) :
+    /// `K_ab = W s e [μ (q_a·q_b) I + μ q_b q_aᵀ + λ q_a q_bᵀ]`, développement de
+    /// [`response`] (`e` : facteur du module). Chaque ligne additionne ses
+    /// éléments dans l'ordre croissant : mêmes bits quel que soit le nombre de fils.
+    pub(crate) fn assemble(
+        &self,
+        elements: &[Element],
+        incidence: &Incidence,
+        compute: &Compute,
+        material: &Material,
+        rotations: &[DMat3],
+    ) -> Vec<DMat3> {
+        let (mu, lambda) = (material.mu(), material.lambda());
+        let mut blocks = vec![DMat3::ZERO; self.columns.len()];
+        let mut lines: Vec<&mut [DMat3]> = Vec::with_capacity(self.rows.len() - 1);
+        let mut rest = blocks.as_mut_slice();
+        for pair in self.rows.windows(2) {
+            let (line, tail) = rest.split_at_mut(pair[1] - pair[0]);
+            lines.push(line);
+            rest = tail;
+        }
+        compute.for_each_mut(&mut lines, |node, line| {
+            let base = self.rows[node];
+            for entry in incidence.start[node]..incidence.start[node + 1] {
+                let (index, corner) = incidence.entries[entry];
+                let (e, r) = (&elements[index], rotations[index]);
+                let g = e.dm_inv.transpose();
+                let q = [
+                    g.x_axis,
+                    g.y_axis,
+                    g.z_axis,
+                    -(g.x_axis + g.y_axis + g.z_axis),
+                ]
+                .map(|column| r * column);
+                let weight = e.volume * e.stretch * e.modulus;
+                let (mu, lambda) = (mu * weight, lambda * weight);
+                let qa = q[corner];
+                for (qb, slot) in q.iter().zip(self.slots[entry]) {
+                    let block = DMat3::from_cols(
+                        qa * (lambda * qb.x) + *qb * (mu * qa.x),
+                        qa * (lambda * qb.y) + *qb * (mu * qa.y),
+                        qa * (lambda * qb.z) + *qb * (mu * qa.z),
+                    ) + DMat3::from_diagonal(DVec3::splat(mu * qa.dot(*qb)));
+                    line[slot - base] += block;
+                }
+            }
+        });
+        blocks
+    }
+
+    /// `out = K x` pour des blocs rendus par [`Self::assemble`].
+    pub(crate) fn apply(
+        &self,
+        compute: &Compute,
+        blocks: &[DMat3],
+        x: &[DVec3],
+        out: &mut [DVec3],
+    ) {
+        compute.for_each_mut(out, |node, value| {
+            let range = self.rows[node]..self.rows[node + 1];
+            let mut sum = DVec3::ZERO;
+            for (&column, block) in self.columns[range.clone()].iter().zip(&blocks[range]) {
+                sum += *block * x[column];
+            }
+            *value = sum;
+        });
+    }
+}
+
 /// Diagonale de `K` (coefficients `K[3i+a, 3i+a]`), pour le préconditionneur de
 /// Jacobi : la réponse de chaque élément à un déplacement unité d'un sommet, selon
 /// un axe.
@@ -331,6 +446,70 @@ pub(crate) fn stiffness_diagonal(
 mod tests {
     use super::*;
     use glam::DQuat;
+
+    /// La matrice assemblée donne le même produit que la réponse élément par
+    /// élément, à l'arrondi près.
+    #[test]
+    fn the_assembled_stiffness_multiplies_like_the_elements() {
+        let mesh = TetMesh::block(DVec3::new(1.0, 0.5, 0.3), (4, 3, 2)).unwrap();
+        let material = Material::new(2e6, 0.35, 1000.0).unwrap();
+        let mut elements = elements(&mesh);
+        for (i, e) in elements.iter_mut().enumerate() {
+            e.stretch = 1.0 + 0.01 * (i % 3) as f64;
+            e.modulus = 1.0 - 0.1 * (i % 4) as f64;
+        }
+        let incidence = Incidence::new(&elements, mesh.rest.len());
+        let rotations: Vec<DMat3> = (0..elements.len())
+            .map(|i| {
+                let axis = DVec3::new(1.0, (i as f64).sin(), 0.5).normalize();
+                DMat3::from_quat(DQuat::from_axis_angle(axis, 0.1 * i as f64))
+            })
+            .collect();
+        let delta: Vec<DVec3> = (0..mesh.rest.len())
+            .map(|k| DVec3::new((k as f64).sin(), (2.0 * k as f64).cos(), 0.3) * 1e-3)
+            .collect();
+        let compute = Compute::serial();
+        let mut expected = vec![DVec3::ZERO; delta.len()];
+        let mut scratch = Vec::new();
+        stiffness_apply(
+            &elements,
+            &incidence,
+            &compute,
+            &material,
+            &rotations,
+            &delta,
+            &mut expected,
+            &mut scratch,
+        );
+        let pattern = Pattern::new(&elements, &incidence);
+        let blocks = pattern.assemble(&elements, &incidence, &compute, &material, &rotations);
+        let mut found = vec![DVec3::ZERO; delta.len()];
+        pattern.apply(&compute, &blocks, &delta, &mut found);
+        let scale = expected.iter().map(|v| v.length()).fold(0.0, f64::max);
+        for (a, b) in expected.iter().zip(&found) {
+            assert!((*a - *b).length() <= 1e-13 * scale, "{a} contre {b}");
+        }
+        // Symétrique, comme `K`.
+        let largest = blocks
+            .iter()
+            .flat_map(|b| b.to_cols_array())
+            .fold(0.0, |m: f64, v| m.max(v.abs()));
+        for node in 0..delta.len() {
+            for slot in pattern.rows[node]..pattern.rows[node + 1] {
+                let other = pattern.columns[slot];
+                let back = (pattern.rows[other]..pattern.rows[other + 1])
+                    .find(|&s| pattern.columns[s] == node)
+                    .unwrap();
+                let difference = blocks[slot] - blocks[back].transpose();
+                assert!(
+                    difference
+                        .to_cols_array()
+                        .iter()
+                        .all(|v| v.abs() <= 1e-12 * largest)
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_polar_rotation_recovers_a_rotation_times_a_stretch() {

@@ -28,7 +28,7 @@ Symboles : `X` position au repos, `x` position déformée, `F = ∂x/∂X` gradi
 
 `( (1 + β/h) K(x) + M/h² ) Δx = (1/h) M (v_n − v) + f_e(x) + f_d(x, v)`,
 
-où `K = −∂f/∂x` (symétrique, définie positive), `f_d = −β K v` l'amortissement de Rayleigh, puis `v ← v + Δx/h`. Résolution par gradient conjugué, sans assembler `K`. Avec `h → ∞` : problème **quasi statique** `K Δx = f` (utile pour la flèche d'une poutre à l'équilibre).
+où `K = −∂f/∂x` (symétrique, définie positive), `f_d = −β K v` l'amortissement de Rayleigh, puis `v ← v + Δx/h`. Résolution par gradient conjugué ; `K` (rotations gelées) est assemblée une fois par résolution, par blocs `3 × 3` (un par paire de sommets voisins) : `K_ab = W s e [μ (q_a·q_b) I + μ q_b q_aᵀ + λ q_a q_bᵀ]`, `q_c = R g_c`, `g_c` lignes de `D_m⁻¹`, `g₃ = −g₀ − g₁ − g₂`, `s` dilatation thermique, `e` facteur du module ; chaque ligne additionne ses éléments dans l'ordre croissant (mêmes bits quel que soit le nombre de fils). L'amortissement au début et à la fin du pas garde le produit élément par élément (un seul produit). Avec `h → ∞` : problème **quasi statique** `K Δx = f` (utile pour la flèche d'une poutre à l'équilibre).
 
 ## Chaleur (M1, étape 3)
 

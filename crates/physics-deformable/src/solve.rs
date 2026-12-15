@@ -5,7 +5,7 @@ use glam::DVec3;
 use crate::contact::{self, Gap, PenaltyContact, Sample};
 use engine_core::Compute;
 
-use crate::element::{self, Element, Incidence};
+use crate::element::{self, Element, Incidence, Pattern};
 use crate::{DeformableError, Material, TetMesh};
 
 /// Schéma d'intégration en temps (implicite, résolu par Newton).
@@ -39,6 +39,8 @@ pub struct Solid {
     pub(crate) elements: Vec<Element>,
     /// Éléments de chaque sommet (assemblage parallèle, mêmes bits qu'en série).
     pub(crate) incidence: Incidence,
+    /// Place des blocs de la rigidité assemblée.
+    pub(crate) pattern: Pattern,
     /// Politique de calcul parallèle (par défaut tous les cœurs).
     pub(crate) compute: Compute,
     /// Masse concentrée en chaque sommet (kg) : `ρ W / 4` par élément.
@@ -75,6 +77,7 @@ impl Solid {
     pub fn new(mesh: TetMesh, material: Material) -> Self {
         let elements = element::elements(&mesh);
         let incidence = Incidence::new(&elements, mesh.rest.len());
+        let pattern = Pattern::new(&elements, &incidence);
         let mut masses = vec![0.0; mesh.rest.len()];
         for e in &elements {
             for &n in &e.nodes {
@@ -88,6 +91,7 @@ impl Solid {
             material,
             elements,
             incidence,
+            pattern,
             compute: Compute::new(),
             masses,
             damping: (0.0, 0.0),
@@ -671,7 +675,15 @@ impl Solid {
         precondition(&r, &mut z);
         let mut p = z.clone();
         let mut k_p = vec![DVec3::ZERO; n];
-        let mut scratch = Vec::new();
+        // `K` assemblée une fois par résolution : chaque produit ne lit plus que
+        // ses blocs, au lieu de refaire la réponse de chaque élément.
+        let blocks = self.pattern.assemble(
+            &self.elements,
+            &self.incidence,
+            &self.compute,
+            &self.material,
+            rotations,
+        );
         let mut rr = dot(&r, &r);
         let mut rz = dot(&r, &z);
         let stop = self.tolerance.1 * rr;
@@ -679,16 +691,7 @@ impl Solid {
             if rr <= stop {
                 return Ok(solution);
             }
-            element::stiffness_apply(
-                &self.elements,
-                &self.incidence,
-                &self.compute,
-                &self.material,
-                rotations,
-                &p,
-                &mut k_p,
-                &mut scratch,
-            );
+            self.pattern.apply(&self.compute, &blocks, &p, &mut k_p);
             if stiff_shift != 1.0 {
                 for k in k_p.iter_mut() {
                     *k *= stiff_shift;

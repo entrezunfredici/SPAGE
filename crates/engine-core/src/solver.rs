@@ -25,6 +25,9 @@ pub(crate) struct Solid {
     /// Inverse de l'inertie dans le monde ; nulle si le corps ne tourne pas.
     pub(crate) inverse_inertia: DMat3,
     pub(crate) collider: Collider,
+    /// Orientation de fin suivie par le balayage, quand un choc a changé la
+    /// rotation pendant le pas ; sinon, la rotation est intégrée sur le pas.
+    pub(crate) turned: Option<DQuat>,
 }
 
 /// Contrainte en un point de contact.
@@ -1002,6 +1005,7 @@ mod tests {
             inverse_mass,
             inverse_inertia: DMat3::from_diagonal(DVec3::splat(10.0 * inverse_mass)),
             collider: collider.clone(),
+            turned: None,
         };
         let mut solids = vec![solid(0, 0.0, DVec3::ZERO)];
         let mut constraints = Vec::new();

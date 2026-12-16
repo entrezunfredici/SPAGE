@@ -825,6 +825,7 @@ impl Simulation {
                 inverse_mass: 1.0 / self.inertia_with_shape(body.id, body.particle).0,
                 inverse_inertia,
                 collider,
+                turned: None,
             });
             owners.push(index);
         }
@@ -886,6 +887,7 @@ impl Simulation {
                     inverse_mass: 0.0,
                     inverse_inertia: DMat3::ZERO,
                     collider,
+                    turned: None,
                 });
             }
         }
@@ -909,6 +911,7 @@ impl Simulation {
                     inverse_mass: 0.0,
                     inverse_inertia: DMat3::ZERO,
                     collider: collider.clone(),
+                    turned: None,
                 });
             }
         }
@@ -934,9 +937,19 @@ impl Simulation {
             }
         }
 
-        for body in next.iter_mut() {
+        // Un corps dont un choc a changé la rotation pendant le pas garde
+        // l'orientation suivie par le balayage, morceau par morceau : la tourner
+        // sur tout le pas à sa vitesse finale la ferait trop tourner.
+        let mut paths = vec![None; next.len()];
+        for (solid, &index) in solids.iter().zip(&owners) {
+            paths[index] = solid.turned;
+        }
+        for (body, path) in next.iter_mut().zip(paths) {
             if let Some(spin) = &mut body.spin {
-                turn(spin);
+                match path {
+                    Some(orientation) if frame.is_none() => spin.orientation = orientation,
+                    _ => turn(spin),
+                }
             }
         }
 

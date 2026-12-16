@@ -352,6 +352,25 @@ fn radii(items: &[Item<'_>], count: usize) -> Vec<f64> {
     radii
 }
 
+/// Plus grande distance d'un point de chaque corps à son centre : borne de la
+/// vitesse qu'un point doit à la rotation. Plus grande que [`radii`], qui ne
+/// donne que le demi-côté (un coin de cube est à `√3` fois plus loin). La boîte
+/// de la pièce dans son repère contient la forme ; une sphère a son rayon.
+fn reaches(items: &[Item<'_>], count: usize) -> Vec<f64> {
+    let mut reaches = vec![0.0_f64; count];
+    for item in items {
+        let far = item.shape.sphere_radius().unwrap_or_else(|| {
+            let local = Bounds::of(item.shape, DQuat::IDENTITY);
+            local.min.abs().max(local.max.abs()).length()
+        });
+        let reach = item.offset.length() + far;
+        if reach.is_finite() {
+            reaches[item.body] = reaches[item.body].max(reach);
+        }
+    }
+    reaches
+}
+
 /// Premières prédictions de collision : à partir de ce nombre de paires, on les
 /// répartit sur plusieurs cœurs.
 const PARALLEL_PAIRS: usize = 512;
@@ -522,8 +541,9 @@ pub(crate) fn solve(
             }
         })
         .collect();
+    let reach = reaches(&items, solids.len());
     let jam = sweep(
-        &items, solids, &radii, &gained, &forced, time_step, gaps, report, log,
+        &items, solids, &reach, &gained, &forced, time_step, gaps, report, log,
     );
     let (jammed, jam_converged) = unjam(
         &items,
@@ -545,9 +565,8 @@ pub(crate) fn solve(
 ///
 /// Un contact est « au repos » si le rapprochement des centres ne dépasse pas ce
 /// que les forces ont ajouté pendant le pas ; au-delà, c'est un choc, traité par
-/// le balayage, sauf si les corps tournent eux aussi plus vite que ce seuil. Un
-/// point qui se précipite à cause de la **rotation** est invisible au balayage :
-/// son rebond est donc traité ici.
+/// le balayage. Un point qui se précipite à cause de la seule **rotation** est
+/// invisible au balayage : son rebond est donc traité ici.
 #[allow(clippy::too_many_arguments)]
 fn rest(
     items: &[Item<'_>],
@@ -599,12 +618,7 @@ fn rest(
         };
         let threshold = RESTING * gain + slack / time_step;
         let centers = (a.start, b.start);
-        // Un choc des centres va au balayage, qui garde les orientations du début
-        // du pas : s'il tourne vite aussi, ses points restent ici, résolus avec
-        // leur vitesse de rotation.
-        if -found.normal.dot(a.velocity - b.velocity) > threshold
-            && spin[p.body] + spin[q.body] <= threshold
-        {
+        if -found.normal.dot(a.velocity - b.velocity) > threshold {
             continue;
         }
         let restitution = a.collider.restitution.min(b.collider.restitution);
@@ -668,6 +682,22 @@ fn rest(
                 .push((c.arm_a, compression, c.drag));
         }
     }
+    // Tenu seulement si les contacts ont changé sa vitesse de plus d'un millième
+    // de ce que les forces lui ont donné. En dessous, l'impulsion est négligée et
+    // l'état intégré est gardé : `start + v h` est d'ordre un, et retirerait
+    // `½ m g² h²` par pas à des corps qui volent ensemble avec Verlet.
+    for (((held, solid), (velocity, angular)), (&gain, &radius)) in held
+        .iter_mut()
+        .zip(solids.iter())
+        .zip(&untouched)
+        .zip(gained.iter().zip(radii))
+    {
+        let change =
+            (solid.velocity - *velocity).length() + (solid.angular - *angular).length() * radius;
+        if change <= 1e-3 * gain {
+            *held = false;
+        }
+    }
     for ((solid, &held), (velocity, angular)) in solids.iter_mut().zip(&held).zip(untouched) {
         if !held || solid.inverse_mass == 0.0 {
             // Aucune impulsion nette : l'état intégré est conservé tel quel.
@@ -689,8 +719,15 @@ const IMPACTS_PER_BODY: u32 = 32;
 /// Trajectoire d'un corps pendant le balayage du pas, repéré de 0 à 1.
 struct Track {
     position: DVec3,
-    /// Instant auquel `position` est valable.
+    /// Instant auquel `position` et `orientation` sont valables.
     time: f64,
+    orientation: DQuat,
+    /// Vitesse angulaire (rad/s) depuis `time`.
+    angular: DVec3,
+    /// Angle déjà parcouru depuis le début du pas (rad).
+    angle: f64,
+    /// Un choc a changé la rotation pendant le pas.
+    rotated: bool,
     /// Déplacement qu'aurait le corps sur un pas entier.
     motion: DVec3,
     impacts: u32,
@@ -701,6 +738,19 @@ struct Track {
 impl Track {
     fn at(&self, time: f64) -> DVec3 {
         self.position + self.motion * (time - self.time)
+    }
+
+    /// Orientation à l'instant `time` du pas (de 0 à 1), `h` la durée du pas :
+    /// vitesse angulaire constante entre deux chocs.
+    fn turned(&self, time: f64, h: f64) -> DQuat {
+        (DQuat::from_scaled_axis(self.angular * ((time - self.time) * h)) * self.orientation)
+            .normalize()
+    }
+
+    /// Déplacement possible d'un point à `radius` du centre, dû à la rotation
+    /// depuis le début du pas jusqu'à sa fin : jamais plus de `2 radius`.
+    fn spread(&self, h: f64, radius: f64) -> f64 {
+        (radius * (self.angle + self.angular.length() * (1.0 - self.time) * h)).min(2.0 * radius)
     }
 }
 
@@ -736,34 +786,101 @@ impl Eq for Event {}
 
 fn predict(
     items: &[Item<'_>],
-    solids: &[Solid],
     tracks: &[Track],
+    (radii, h): (&[f64], f64),
     resting: &[f64],
     pair: (usize, usize),
     now: f64,
 ) -> Option<Event> {
     let (p, q) = (items[pair.0], items[pair.1]);
     let (a, b) = (&tracks[p.body], &tracks[q.body]);
-    let (turn_a, turn_b) = (solids[p.body].orientation, solids[q.body].orientation);
     let remaining = 1.0 - now;
     let (from_a, from_b) = (a.at(now), b.at(now));
-    let swept = |item: &Item<'_>, from: DVec3, motion: DVec3| {
-        item.bounds.swept(from, from + motion * remaining, 0.0)
+    let (turn_a, turn_b) = (a.turned(now, h), b.turned(now, h));
+    let swept = |item: &Item<'_>, track: &Track, from: DVec3| {
+        let turning = track.spread(h, radii[item.body]);
+        item.bounds
+            .swept(from, from + track.motion * remaining, turning)
     };
-    if !swept(&p, from_a, a.motion).overlaps(&swept(&q, from_b, b.motion)) {
+    if !swept(&p, a, from_a).overlaps(&swept(&q, b, from_b)) {
         return None;
     }
     // Un rapprochement aussi lent qu'un appui n'est pas un choc.
-    let slack = (1e-9 * geometry::scale(p.size, q.size))
-        .max(resting[p.body].max(resting[q.body]) * remaining);
+    let scale = geometry::scale(p.size, q.size);
+    let slack = (1e-9 * scale).max(resting[p.body].max(resting[q.body]) * remaining);
     let motion = (a.motion - b.motion) * remaining;
-    let fraction = geometry::impact(p.at(from_a, turn_a), q.at(from_b, turn_b), motion, slack)?;
+    // Déplacement des points dû à la rotation, sur le reste du pas.
+    let spins =
+        (a.angular.length() * radii[p.body] + b.angular.length() * radii[q.body]) * remaining * h;
+    // Aucun point ne se rapproche plus vite que `|Δx| + spins` : en dessous du
+    // seuil d'un appui, aucune branche ne peut trouver de choc.
+    if motion.length() + spins <= slack {
+        return None;
+    }
+    let fraction = if spins <= 1e-9 * scale {
+        geometry::impact(p.at(from_a, turn_a), q.at(from_b, turn_b), motion, slack)?
+    } else {
+        // Avancée conservative avec rotation (Mirtich 1996) : l'écart ne se
+        // ferme pas plus vite que le rapprochement des centres selon la normale,
+        // plus `|ω| r` pour chaque corps. Avancer de `écart / vitesse` ne
+        // dépasse donc jamais le premier contact.
+        let at = |u: f64| {
+            let time = now + u * remaining;
+            (
+                p.at(a.at(time), a.turned(time, h)),
+                q.at(b.at(time), b.turned(time, h)),
+            )
+        };
+        let tolerance = 1e-6 * scale;
+        let (first_a, first_b) = at(0.0);
+        let mut gap = geometry::gap(first_a, first_b)?;
+        // Déjà au contact, l'avancée ne progresse plus : choc tout de suite si
+        // un point approche plus vite qu'un appui, rotation comprise. `collide`
+        // retient alors tous les points atteints avant la fin du pas.
+        if gap.distance <= tolerance {
+            let found = manifold(gap, first_a, first_b, tolerance + motion.length() + spins)?;
+            let (speed_a, speed_b) = (a.motion / h, b.motion / h);
+            let hit = found.points.iter().any(|point| {
+                let relative = speed_a + a.angular.cross(point.position - from_a)
+                    - speed_b
+                    - b.angular.cross(point.position - from_b);
+                let approach = -found.normal.dot(relative) * remaining * h;
+                approach > slack && point.gap <= approach + tolerance
+            });
+            return hit.then_some(Event {
+                time: now,
+                pair,
+                versions: (a.version, b.version),
+            });
+        }
+        let mut u = 0.0;
+        for _ in 0..ADVANCES {
+            let rate = (-gap.normal.dot(motion)).max(0.0) + spins;
+            u += gap.distance / rate;
+            if u >= 1.0 {
+                return None;
+            }
+            let (moved_a, moved_b) = at(u);
+            gap = geometry::gap(moved_a, moved_b)?;
+            if gap.distance <= tolerance {
+                break;
+            }
+        }
+        if (-gap.normal.dot(motion)).max(0.0) + spins <= slack {
+            return None;
+        }
+        u
+    };
     Some(Event {
         time: now + fraction * remaining,
         pair,
         versions: (a.version, b.version),
     })
 }
+
+/// Pas au plus de l'avancée conservative : au-delà, le contact est pris à
+/// l'endroit atteint, sans l'avoir dépassé.
+const ADVANCES: usize = 200;
 
 /// Impulsions d'un choc, à l'instant `now` du pas. Retourne la normale, ou
 /// `None` si aucun point n'a besoin d'impulsion.
@@ -782,14 +899,16 @@ fn collide(
 ) -> Option<DVec3> {
     let gap = gaps.gap(p, q)?;
     let touching = gap.distance.max(0.0) + 1e-6 * geometry::scale(p.size, q.size);
-    // Les orientations restent celles du début du pas : un point que la rotation
-    // amènera au contact avant la fin du pas est retenu aussi. Il ferme son écart
-    // sans le dépasser, comme dans les appuis ; sinon, `separate` l'écarterait
-    // après coup sans retirer sa vitesse, et créerait de l'énergie.
+    // Points que le mouvement (translation et rotation) peut amener au contact
+    // avant la fin du pas. Une face presque parallèle à l'autre touche par ses
+    // quatre coins à quelques micromètres près : n'en retenir qu'un ferait
+    // tourner le corps sans raison.
     let remaining = (1.0 - now) * time_step;
-    let turning =
-        (solids[a].angular.length() * radii[a] + solids[b].angular.length() * radii[b]) * remaining;
-    let found = manifold(gap, p, q, touching + turning)?;
+    let reach = ((solids[a].velocity - solids[b].velocity).length()
+        + solids[a].angular.length() * radii[a]
+        + solids[b].angular.length() * radii[b])
+        * remaining;
+    let found = manifold(gap, p, q, touching + reach)?;
 
     // Vitesses à l'instant du choc : les forces n'ont encore agi que sur la
     // partie écoulée du pas.
@@ -808,11 +927,14 @@ fn collide(
         .map(|point| {
             let mut c = Constraint::new(solids, (a, b), point.position, centers, found.normal);
             c.parts = parts;
-            if point.gap > touching {
+            let approach = -c.relative(solids).dot(c.normal);
+            // Atteint avant la fin du pas : il fait partie du choc, comme dans les
+            // appuis. Sinon, il ferme son écart sans le dépasser ; `separate`
+            // l'écarterait après coup sans retirer sa vitesse.
+            if point.gap > touching && point.gap > approach * remaining {
                 c.target = -point.gap / remaining;
                 return c;
             }
-            let approach = -c.relative(solids).dot(c.normal);
             // Un rapprochement dû aux seules forces du pas ne rebondit pas.
             if approach > threshold {
                 c.restitution = restitution;
@@ -871,6 +993,10 @@ fn sweep(
         .map(|s| Track {
             position: s.start,
             time: 0.0,
+            orientation: s.orientation,
+            angular: s.angular,
+            angle: 0.0,
+            rotated: false,
             motion: s.end - s.start,
             impacts: 0,
             arrested: false,
@@ -881,7 +1007,8 @@ fn sweep(
         .iter()
         .map(|item| {
             let solid = &solids[item.body];
-            item.bounds.swept(solid.start, solid.end, 0.0)
+            let turning = tracks[item.body].spread(time_step, radii[item.body]);
+            item.bounds.swept(solid.start, solid.end, turning)
         })
         .collect();
     // Déplacement par pas en dessous duquel un rapprochement est un appui.
@@ -889,7 +1016,8 @@ fn sweep(
     // Les premières prédictions sont indépendantes. La file les range par
     // instant puis par paire : leur ordre d'arrivée n'importe pas.
     let pairs = candidates(items, solids, &boxes);
-    let look = |&pair: &(usize, usize)| predict(items, solids, &tracks, &resting, pair, 0.0);
+    let look =
+        |&pair: &(usize, usize)| predict(items, &tracks, (radii, time_step), &resting, pair, 0.0);
     // En dessous, réveiller les threads coûte plus que le calcul.
     let first: Vec<Event> = gaps
         .compute()
@@ -911,13 +1039,16 @@ fn sweep(
         }
         let now = event.time;
         for body in [a, b] {
-            tracks[body].position = tracks[body].at(now);
-            tracks[body].time = now;
+            let track = &mut tracks[body];
+            track.orientation = track.turned(now, time_step);
+            track.angle += track.angular.length() * (now - track.time) * time_step;
+            track.position = track.at(now);
+            track.time = now;
         }
         let centers = (tracks[a].position, tracks[b].position);
         let pieces = (
-            p.at(centers.0, solids[a].orientation),
-            q.at(centers.1, solids[b].orientation),
+            p.at(centers.0, tracks[a].orientation),
+            q.at(centers.1, tracks[b].orientation),
         );
         let Some(normal) = collide(
             solids,
@@ -934,6 +1065,12 @@ fn sweep(
             continue;
         };
 
+        for body in [a, b] {
+            if solids[body].angular != tracks[body].angular {
+                tracks[body].angular = solids[body].angular;
+                tracks[body].rotated = true;
+            }
+        }
         if solids[a].inverse_mass > 0.0 && solids[b].inverse_mass > 0.0 {
             jam.impacts.push((a, b));
         }
@@ -977,7 +1114,10 @@ fn sweep(
                     && movable
                     && pair != event.pair
                 {
-                    queue.extend(predict(items, solids, &tracks, &resting, pair, now).map(Reverse));
+                    queue.extend(
+                        predict(items, &tracks, (radii, time_step), &resting, pair, now)
+                            .map(Reverse),
+                    );
                 }
             }
         }
@@ -990,6 +1130,9 @@ fn sweep(
             } else {
                 track.at(1.0)
             };
+            if track.rotated && !track.arrested {
+                solid.turned = Some(track.turned(1.0, time_step));
+            }
         }
     }
     jam.arrested = tracks.iter().map(|track| track.arrested).collect();
@@ -1041,6 +1184,8 @@ fn unjam(
         if inside && solid.inverse_mass > 0.0 {
             solid.velocity = velocity;
             solid.angular = angular;
+            // Les chocs du balayage sont oubliés : la rotation reprend du début.
+            solid.turned = None;
         }
     }
 

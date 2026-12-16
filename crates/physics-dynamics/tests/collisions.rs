@@ -630,26 +630,19 @@ fn dense_heaps_neither_leak_nor_create_energy() {
     }
 }
 
-/// Un choc rapide atteint tard dans le pas n'enfonce que peu : il était laissé
-/// aux appuis, qui ne le voyaient pas, et la correction des recouvrements
-/// soulevait ensuite le cube sans retirer sa vitesse. De même pour un coin que
-/// la rotation amène au sol pendant un choc. Quarante hauteurs placent le
-/// contact à tous les instants du pas ; l'inclinaison fait tourner le cube.
-///
-/// Mesuré (16 décembre 2026) : énergie créée sur les 40 chutes `185 J` avant
-/// correction, `5,1 J` après ; plus forte hausse d'un pas `1,21` puis `0,16 J`.
-/// Le reste ne diminue pas avec le pas de temps : cause non trouvée. Les bornes
-/// gardent le gain sans prétendre qu'il ne reste rien.
-#[test]
-fn a_box_hitting_the_floor_creates_little_energy() {
-    let (mut worst, mut created) = (0.0_f64, 0.0);
+/// Cube de 8 kg incliné, lâché vers le sol à 1 m/s depuis 40 hauteurs qui
+/// placent le premier contact à tous les instants du pas ; le choc sur un coin
+/// le fait tourner. Retourne, pour toutes les chutes, la plus forte hausse
+/// d'énergie d'un pas et l'énergie finale la plus haute rapportée au départ.
+fn tilted_box_drops(time_step: f64) -> (f64, f64) {
+    let (mut worst, mut highest) = (0.0_f64, 0.0_f64);
     for i in 0..40 {
         let start = particle(
             DVec3::new(0.0, 0.0, 0.3 + 2e-4 * f64::from(i)),
             DVec3::new(0.0, 0.0, -1.0),
             8.0,
         );
-        let mut simulation = Simulation::new(start, Vec::new(), Time(1.0 / 120.0)).unwrap();
+        let mut simulation = Simulation::new(start, Vec::new(), Time(time_step)).unwrap();
         let id = simulation.bodies().next().unwrap();
         simulation.add_field(gravity()).unwrap();
         simulation.set_collider(id, cube(0.1, 0.0)).unwrap();
@@ -658,17 +651,41 @@ fn a_box_hitting_the_floor_creates_little_energy() {
         simulation
             .add_static(Position(DVec3::ZERO), floor(0.0))
             .unwrap();
-        let mut before = simulation.mechanical_energy().0;
-        for _ in 0..60 {
+        let first = simulation.mechanical_energy().0;
+        let mut before = first;
+        for _ in 0..(0.5 / time_step).round() as u64 {
             simulation.advance().unwrap();
             let energy = simulation.mechanical_energy().0;
             worst = worst.max(energy - before);
-            created += (energy - before).max(0.0);
             before = energy;
         }
+        highest = highest.max(before / first);
     }
-    println!("créée {created} J, plus forte hausse {worst} J");
-    assert!(created <= 10.0 && worst <= 0.25, "{created} J, {worst} J");
+    (worst, highest)
+}
+
+/// Trois défauts créaient de l'énergie, que `separate` rendait ensuite en
+/// soulevant le cube sans retirer sa vitesse : un choc rapide atteint tard dans
+/// le pas, vu ni par le balayage ni par les appuis ; un choc qui ne retenait
+/// qu'un coin d'une face presque à plat ; la rotation donnée par un choc, que
+/// le balayage ne suivait pas. Mesuré avant correction (16 décembre 2026) :
+/// `185 J` créés sur ces 40 chutes, `1,21 J` au pire pas.
+#[test]
+fn a_box_hitting_the_floor_creates_no_energy() {
+    let (worst, highest) = tilted_box_drops(1.0 / 120.0);
+    assert!(worst <= 1e-9, "{worst} J");
+    assert!(highest < 1.0, "{highest}");
+}
+
+/// À pas plus fin, il reste de petites hausses au basculement (`0,032 J` au
+/// pire mesuré, moins de `0,2 %` de l'énergie de départ). Une version de la
+/// détection avec rotation y lançait le cube (`72 J` pour `28` au départ) :
+/// l'énergie finale ne doit jamais dépasser celle du départ.
+#[test]
+fn a_box_hitting_the_floor_with_a_fine_step_is_not_launched() {
+    let (worst, highest) = tilted_box_drops(1.0 / 480.0);
+    assert!(worst <= 0.05, "{worst} J");
+    assert!(highest < 1.0, "{highest}");
 }
 
 #[test]

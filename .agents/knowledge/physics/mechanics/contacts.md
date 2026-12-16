@@ -28,14 +28,14 @@ Une forme convexe est décrite par sa fonction support, éventuellement arrondie
 
 - **Écart et normale** : GJK quand les cœurs sont séparés, EPA quand ils se recouvrent ; point support contre un plan.
 - **Points de contact** : un point pour un sommet, les points les plus proches pour deux arêtes croisées, sinon la face la plus riche découpe l'autre.
-- **Premier contact** pendant un déplacement : racine du second degré pour deux sphères ; exact contre un plan ; sinon avancée conservative.
+- **Premier contact** pendant un déplacement : racine du second degré pour deux sphères ; exact contre un plan ; sinon avancée conservative. Si l'un des corps tourne, avancée conservative avec rotation : on avance de `d / (max(0, -n·Δx) + |ω_A| ρ_A h + |ω_B| ρ_B h)`, `Δx` le déplacement relatif sur le reste du pas, `ρ` la plus grande distance d'un point au centre (rayon d'une sphère, coin le plus éloigné de la boîte de la pièce sinon : un demi-côté de cube la sous-estime de `√3`) ; cette borne ne dépasse jamais le premier contact (Mirtich 1996). Une paire dont `|Δx| + (|ω_A| ρ_A + |ω_B| ρ_B) h` ne dépasse pas le seuil d'un appui n'est pas examinée : aucun de ses points ne peut approcher plus vite.
 
 ## Ordre d'un pas
 
-1. **Appuis.** Un contact est « au repos » si le rapprochement des centres ne dépasse pas `4 Δv`. Tous les points sont résolus ensemble (Gauss-Seidel projeté, sens alterné, démarrage à chaud). Un point qui se précipite par la seule rotation rebondit ici.
-2. **Chocs.** Les translations sont balayées, orientations figées. Le choc le plus proche est traité en premier, avec la vitesse **à l'instant du choc**. Un événement sans impulsion (la rotation éloigne le point) est ignoré.
+1. **Appuis.** Un contact est « au repos » si le rapprochement des centres ne dépasse pas `4 Δv`. Tous les points sont résolus ensemble (Gauss-Seidel projeté, sens alterné, démarrage à chaud). Un point qui se précipite par la seule rotation rebondit ici. Un corps n'est **tenu** que si les appuis changent sa vitesse de plus de `10⁻³ Δv` (rotation comprise, `|Δω| ρ`) : sa position devient alors `x₀ + v h`. En dessous, l'impulsion est négligée et l'état de l'intégrateur gardé : `x₀ + v h` est d'ordre un et retirait `½ m g² h²` par pas, avec Verlet, à des corps qui volent ensemble (colonne élastique).
+2. **Chocs.** Translations et rotations sont balayées : entre deux chocs, chaque corps avance à vitesse constante et tourne à vitesse angulaire constante. Le choc le plus proche est traité en premier, avec la vitesse **à l'instant du choc** et les orientations de cet instant. Un rapprochement est un choc si sa **vitesse** dépasse celle d'un appui (`4 Δv`), même atteint tard dans le pas. Deux pièces déjà au contact sont un choc tout de suite si un point proche approche plus vite qu'un appui, rotation comprise. Le choc retient tous les points que le mouvement atteint avant la fin du pas (`d ≤ approche × temps restant`), avec rebond ; les autres points proches ferment leur écart sans le dépasser. Un événement sans impulsion (la rotation éloigne le point) est ignoré. Un corps dont un choc a changé la rotation garde l'orientation suivie morceau par morceau, au lieu d'être tourné sur tout le pas à sa vitesse finale.
 3. **Groupes serrés.** Au-delà de 32 chocs dans un pas, le corps et ceux qu'il a touchés sont résolus d'un bloc, sans rebond. Un blocage qui dure repart des impulsions du pas précédent (démarrage à chaud). Gauss-Seidel ne parcourt que les contacts **utiles** (qui poussent ou sont violés, réexaminés tous les 5 passages), de proche en proche depuis le décor fixe, et s'arrête quand, sur tous les contacts, ni l'approche en trop ni la séparation en trop d'un contact qui pousse ne dépassent `10⁻⁴` fois la plus grande vitesse, au plus après 4000 passages.
-4. **Rotation** de chaque corps ([fiche](rotation.md)).
+4. **Rotation** de chaque corps ([fiche](rotation.md)), sauf ceux dont le balayage a suivi la rotation.
 5. **Recouvrements** restants : écartés en translation seule, pour ne pas changer l'énergie de rotation.
 6. **Bilan d'énergie**, pour les corps qui viennent de **rebondir** : `ΔE = Δ(énergie cinétique) - Σ F·(x - x_libre)` doit être négatif ou nul, avec `x_libre = x₀ + (v₀ + v₁) h / 2`. L'excès est retiré des vitesses. Il ne s'applique **pas** aux appuis ni aux basculements : appliqué partout, il retirait la vitesse donnée par la gravité et **figeait des corps en plein déséquilibre** (bug corrigé le 28 novembre 2026).
 
@@ -65,8 +65,9 @@ Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre
 ## Hypothèses et limites
 
 - Un seul coefficient de frottement : pas de distinction statique et dynamique, ni de résistance au roulement ou au pivotement.
-- La détection continue ne couvre que la **translation** : un corps allongé qui tourne très vite peut traverser un obstacle.
-- La correction des recouvrements peut encore ajouter un peu d'énergie : colonne élastique qui culbute, `0.36 %` au pic à `h = 1 ms`.
+- Entre deux chocs, la rotation suivie par le balayage est à vitesse angulaire constante : exacte pour une inertie isotrope, d'ordre un sinon (précession négligée sur le morceau de pas).
+- La correction des recouvrements soulève un corps sans retirer sa vitesse : tout recouvrement laissé par la résolution devient de l'énergie créée. Mesuré le 16 décembre 2026 sur un cube incliné lâché à `1 m/s` depuis 40 hauteurs : `185 J` créés avant les corrections des chocs, `0` à `h = 1/120` après ; à `h = 1/480`, hausses de `0,032 J` au pire pendant le basculement.
+- Colonne élastique qui culbute : énergie finale `0,986`, `0,997` et `0,963` de celle du départ à `h = 0,01`, `0,005` et `0,001 s` (seuils du test `0,90`, `0,90` et `0,96` ; jamais plus de `1,01`).
 - Un objet posé le centre exactement sur une arête est en équilibre théorique : il met quelques secondes à basculer, ou reste.
 - Sans frottement, une pile glisse lentement : le moindre bruit l'incline.
 - Un groupe serré non convergé qui repart du pas précédent n'offre pas de garantie sur l'énergie (aucune hausse sur les cas mesurés ; le bilan ne porte que sur les rebonds).
@@ -88,6 +89,7 @@ Consultées le 27 novembre 2026.
 - E. Catto, *Solver2D* ([article](https://box2d.org/posts/2024/02/solver2d/)) ; Jolt Physics, architecture, lue en partie en résumé ([documentation](https://jrouwe.github.io/JoltPhysics/)).
 - dyn4j : [GJK](https://dyn4j.org/2010/04/gjk-distance-closest-points/) et [EPA](https://dyn4j.org/2010/05/epa-expanding-polytope-algorithm/).
 - R. Sedgewick, K. Wayne, *Event-Driven Simulation* ([page](https://algs4.cs.princeton.edu/61event/index.php)).
+- B. Mirtich, *Impulse-based Dynamic Simulation of Rigid Body Systems*, thèse, UC Berkeley, décembre 1996 : avancée conservative avec borne sur la vitesse angulaire, **connue par des sources secondaires** (thèse non lue, consultées le 16 décembre 2026) : E. Drumwright, *True Rigidity: Interpenetration-free Multi-Body Simulation with Polytopic Contact*, Toyota Research Institute ([arXiv 1608.02171](https://arxiv.org/pdf/1608.02171)), qui en donne la borne et rappelle qu'elle tombe à zéro en contact permanent ; [archive SIGGRAPH](https://history.siggraph.org/?p=118268).
 
 Méthodes voisines, **connues par des résumés de recherche** (articles non lus) : propagation de choc, des contacts résolus par couches depuis le bas (Guendelman, Bridson, Fedkiw 2003, [page](https://graphics.stanford.edu/papers/rigid_bodies-sig03)) ; gradient projeté accéléré (Mazhar et al. 2015) ; répartition de masse pour le calcul parallèle (Tonge et al. 2012, [DOI](https://dx.doi.org/10.1145/2185520.2185601)). Le choix des contacts utiles et le critère d'arrêt sont propres au projet.
 

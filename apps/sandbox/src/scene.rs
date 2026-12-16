@@ -1629,11 +1629,21 @@ mod tests {
         assert_eq!(quiet.take_broken(), None);
         assert_eq!(quiet.structures.refined(), 0);
 
+        // L'affinage suit la contrainte : il se regarde pendant la mise en
+        // charge, jusqu'à la première casse. Ensuite, les morceaux tombés au sol
+        // ne sont plus sollicités et peuvent tous revenir au plan ordinaire.
         let mut scene = loaded_beam(fine);
-        run(&mut scene, 120);
-        assert!(scene.take_broken().is_some_and(|b| b.starts_with("CASSE")));
-        assert!(scene.structures.refined() > 0);
-        assert!(scene.structures.refined() < scene.len());
+        let (mut cracked, mut refined) = (false, 0);
+        for _ in 0..120 {
+            scene.step().unwrap();
+            if !cracked {
+                refined = refined.max(scene.structures.refined());
+                assert!(scene.structures.refined() < scene.len());
+            }
+            cracked |= scene.take_broken().is_some_and(|b| b.starts_with("CASSE"));
+        }
+        assert!(cracked);
+        assert!(refined > 0);
         // Les morceaux restent des solides d'au moins un cube de 2 cm.
         for object in scene.objects.values() {
             assert!(object.volume >= 8e-6 - 1e-12, "{}", object.volume);

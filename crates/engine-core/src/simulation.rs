@@ -713,9 +713,8 @@ impl Simulation {
         let mut impulses = log.impulses;
         let kept: Vec<ContactImpulse> = self
             .sleep
-            .iter()
-            .flat_map(|sleep| sleep.impulses())
-            .collect();
+            .as_mut()
+            .map_or_else(Vec::new, |sleep| sleep.impulses().to_vec());
         self.settle(&next, &impulses, gaps)?;
         impulses.extend(kept);
         self.impulses = impulses;

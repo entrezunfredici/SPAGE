@@ -123,35 +123,54 @@ fn surrounds(center: DVec3, points: &[DVec3], up: DVec3) -> bool {
         })
 }
 
+/// Corps voisin vu par [`balanced`], avec sa boîte.
+struct Near<'a> {
+    id: BodyId,
+    shape: &'a dyn Shape,
+    position: DVec3,
+    orientation: DQuat,
+    bounds: Bounds,
+}
+
+impl<'a> Near<'a> {
+    fn of(body: &'a Placed, bounds: Bounds) -> Self {
+        Self {
+            id: body.id,
+            shape: body.shape(),
+            position: body.position,
+            orientation: body.orientation,
+            bounds,
+        }
+    }
+}
+
 /// Vrai si le corps est tenu autour de son centre : vus à la verticale, les
 /// points où il touche quelque chose l'encadrent. La verticale est celle des
 /// forces de contact qu'il a reçues pendant le pas.
 ///
 /// Écarte un corps posé au ras d'un appui, qui peut encore basculer. Les
 /// contacts de côté et du dessus comptent : un débris coincé est bien tenu.
+///
+/// `total` : somme des impulsions de contact reçues par le corps.
 fn balanced<'a>(
     body: &Placed,
-    around: impl Iterator<Item = &'a Placed>,
-    impulses: &[ContactImpulse],
+    bounds: Bounds,
+    around: impl Iterator<Item = Near<'a>>,
+    total: DVec3,
     gaps: &mut Gaps,
 ) -> bool {
-    let total: DVec3 = impulses
-        .iter()
-        .filter(|i| i.body == body.id)
-        .map(|i| i.impulse)
-        .sum();
     let Some(up) = total.try_normalize() else {
         return false;
     };
-    let reach = inflate(body.bounds(), MARGIN);
+    let reach = inflate(bounds, MARGIN);
     let mut points = Vec::new();
     for other in around {
-        if other.id == body.id || !reach.overlaps(&other.bounds()) {
+        if other.id == body.id || !reach.overlaps(&other.bounds) {
             continue;
         }
         let found = contact::touching_points(
             (body.shape(), body.position, body.orientation),
-            (other.shape(), other.position, other.orientation),
+            (other.shape, other.position, other.orientation),
             MARGIN,
             gaps,
         );
@@ -160,12 +179,39 @@ fn balanced<'a>(
     surrounds(body.position, &points, up)
 }
 
+/// Paires de boîtes qui se recouvrent (tri puis balayage sur `x`, comme les
+/// contacts) : `near[i]` liste, dans l'ordre croissant, les voisins possibles
+/// de `i`.
+fn neighbours(boxes: &[Bounds]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| boxes[a].min.x.total_cmp(&boxes[b].min.x));
+    let mut near = vec![Vec::new(); boxes.len()];
+    for (rank, &first) in order.iter().enumerate() {
+        for &second in &order[rank + 1..] {
+            if boxes[second].min.x > boxes[first].max.x {
+                break;
+            }
+            if boxes[first].overlaps(&boxes[second]) {
+                near[first].push(second);
+                near[second].push(first);
+            }
+        }
+    }
+    for list in &mut near {
+        list.sort_unstable();
+    }
+    near
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Sleeping {
     still: BTreeMap<BodyId, Still>,
     sleepers: BTreeMap<BodyId, Sleeper>,
     groups: BTreeMap<u64, Group>,
     next: u64,
+    /// Impulsions de tous les groupes, dans l'ordre des groupes : refaites quand
+    /// un groupe s'endort ou se réveille, pas à chaque pas.
+    gathered: Option<Vec<ContactImpulse>>,
 }
 
 fn inflate(bounds: Bounds, margin: f64) -> Bounds {
@@ -182,16 +228,21 @@ impl Sleeping {
     }
 
     /// Impulsions d'appui des groupes endormis.
-    pub(crate) fn impulses(&self) -> impl Iterator<Item = ContactImpulse> + '_ {
-        self.groups
-            .values()
-            .flat_map(|group| group.impulses.iter().copied())
+    pub(crate) fn impulses(&mut self) -> &[ContactImpulse] {
+        let groups = &self.groups;
+        self.gathered.get_or_insert_with(|| {
+            groups
+                .values()
+                .flat_map(|group| group.impulses.iter().copied())
+                .collect()
+        })
     }
 
     fn wake_group(&mut self, number: u64, cache: &mut Cache) -> Vec<Placed> {
         let Some(group) = self.groups.remove(&number) else {
             return Vec::new();
         };
+        self.gathered = None;
         cache.put(group.cache);
         group
             .members
@@ -370,9 +421,37 @@ impl Sleeping {
         }
 
         let bounds: Vec<Bounds> = awake.iter().map(|a| a.body.bounds()).collect();
-        let mut seen = vec![false; awake.len()];
+        let fixed_bounds: Vec<Bounds> = fixed.iter().map(Placed::bounds).collect();
+        // Voisins possibles, une fois pour tout l'appel : éveillés (`0..n`), décor
+        // fixe, puis dormeurs d'avant l'appel (dans l'ordre des identifiants).
+        // Boîtes élargies de `MARGIN` : un sur-ensemble des paires que les
+        // tests ci-dessous retiennent ; ces tests et leur ordre sont ceux d'un
+        // parcours de tous les corps, donc les résultats aussi.
+        let (n, f) = (awake.len(), fixed.len());
+        let sleeping: Vec<(BodyId, &Sleeper)> =
+            self.sleepers.iter().map(|(&id, s)| (id, s)).collect();
+        let boxes: Vec<Bounds> = bounds
+            .iter()
+            .chain(&fixed_bounds)
+            .chain(sleeping.iter().map(|(_, s)| &s.bounds))
+            .map(|&b| inflate(b, MARGIN))
+            .collect();
+        let near = neighbours(&boxes);
+        // Impulsions reçues par chaque corps, additionnées dans l'ordre du pas.
+        let mut received: BTreeMap<BodyId, DVec3> = BTreeMap::new();
+        for impulse in impulses {
+            *received.entry(impulse.body).or_insert(DVec3::ZERO) += impulse.impulse;
+        }
+        // Rang dans le groupe en cours, et éveillés endormis pendant cet appel.
+        let mut rank: Vec<Option<usize>> = vec![None; n];
+        let mut slept = vec![false; n];
+        let mut seen = vec![false; n];
         let mut asleep = Vec::new();
-        for first in 0..awake.len() {
+        // Nouveaux dormeurs, rangés après le parcours (qui lit les anciens), et
+        // groupes endormis par cet appel.
+        let mut fresh = Vec::new();
+        let mut done: Vec<(u64, Vec<BodyId>)> = Vec::new();
+        for first in 0..n {
             if seen[first] || !ready[first] {
                 continue;
             }
@@ -386,7 +465,7 @@ impl Sleeping {
                 let id = awake[current].body.id;
                 whole &= ready[current] && supported.contains(&id) && !struck.contains(&id);
                 let around = inflate(bounds[current], MARGIN);
-                for other in 0..awake.len() {
+                for &other in near[current].iter().take_while(|&&other| other < n) {
                     if !seen[other]
                         && around.overlaps(&bounds[other])
                         && awake[current].body.touches(&awake[other].body, gaps)
@@ -400,24 +479,58 @@ impl Sleeping {
             if !whole {
                 continue;
             }
-            let asleep_already: Vec<Placed> = self
-                .sleepers
-                .iter()
-                .map(|(&id, s)| Placed {
-                    id,
-                    collider: s.collider.clone(),
-                    position: s.position,
-                    orientation: s.orientation,
-                })
-                .collect();
+            for (position, &member) in group.iter().enumerate() {
+                rank[member] = Some(position);
+            }
             let stable = group.iter().all(|&i| {
-                let around = group
+                // Dans l'ordre : le groupe, le décor fixe, puis tous les dormeurs
+                // par identifiant (ceux d'avant l'appel et ceux qu'il a endormis).
+                let mut members: Vec<usize> = near[i]
                     .iter()
-                    .map(|&j| &awake[j].body)
-                    .chain(fixed)
-                    .chain(&asleep_already);
-                balanced(&awake[i].body, around, impulses, gaps)
+                    .copied()
+                    .take_while(|&j| j < n)
+                    .filter(|&j| rank[j].is_some())
+                    .collect();
+                members.sort_by_key(|&j| rank[j]);
+                let mut asleep_near: Vec<Near> = near[i]
+                    .iter()
+                    .filter_map(|&k| {
+                        if k < n {
+                            slept[k].then(|| Near::of(&awake[k].body, bounds[k]))
+                        } else if k >= n + f {
+                            let (id, sleeper) = sleeping[k - n - f];
+                            Some(Near {
+                                id,
+                                shape: sleeper.collider.shape(),
+                                position: sleeper.position,
+                                orientation: sleeper.orientation,
+                                bounds: sleeper.bounds,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                asleep_near.sort_by_key(|near| near.id);
+                let around = members
+                    .into_iter()
+                    .map(|j| Near::of(&awake[j].body, bounds[j]))
+                    .chain(
+                        fixed
+                            .iter()
+                            .zip(&fixed_bounds)
+                            .map(|(b, &bounds)| Near::of(b, bounds)),
+                    )
+                    .chain(asleep_near);
+                let total = received
+                    .get(&awake[i].body.id)
+                    .copied()
+                    .unwrap_or(DVec3::ZERO);
+                balanced(&awake[i].body, bounds[i], around, total, gaps)
             });
+            for &member in &group {
+                rank[member] = None;
+            }
             if !stable {
                 // Inutile de reposer la question au pas suivant.
                 for &i in &group {
@@ -428,37 +541,59 @@ impl Sleeping {
                 continue;
             }
             let members: Vec<BodyId> = group.iter().map(|&i| awake[i].body.id).collect();
-            let inside: BTreeSet<BodyId> = members.iter().copied().collect();
             let number = self.next;
             self.next += 1;
-            for (&i, bounds) in group.iter().zip(group.iter().map(|&i| bounds[i])) {
+            for &i in &group {
                 let body = &awake[i].body;
+                slept[i] = true;
                 self.still.remove(&body.id);
-                self.sleepers.insert(
+                fresh.push((
                     body.id,
                     Sleeper {
                         collider: body.collider.clone(),
                         position: body.position,
                         orientation: body.orientation,
-                        bounds,
+                        bounds: bounds[i],
                         group: number,
                     },
-                );
+                ));
             }
-            let kept = impulses
-                .iter()
-                .filter(|i| inside.contains(&i.body) || inside.contains(&i.other.0))
-                .copied()
-                .collect();
+            asleep.extend(members.iter().copied());
+            done.push((number, members));
+        }
+        self.sleepers.extend(fresh);
+        // Impulsions et départ à chaud des groupes endormis, en un passage : une
+        // impulsion va à chaque groupe qui contient l'un de ses corps, une entrée
+        // du départ à chaud au premier groupe endormi qui en contient un.
+        let owner: BTreeMap<BodyId, usize> = done
+            .iter()
+            .enumerate()
+            .flat_map(|(rank, (_, members))| members.iter().map(move |&id| (id, rank)))
+            .collect();
+        let mut kept: Vec<Vec<ContactImpulse>> = vec![Vec::new(); done.len()];
+        for impulse in impulses {
+            let a = owner.get(&impulse.body).copied();
+            let b = owner.get(&impulse.other.0).copied();
+            if let Some(a) = a {
+                kept[a].push(*impulse);
+            }
+            if let Some(b) = b.filter(|&b| Some(b) != a) {
+                kept[b].push(*impulse);
+            }
+        }
+        if !done.is_empty() {
+            self.gathered = None;
+        }
+        let caches = cache.split(|id| owner.get(&id).copied(), done.len());
+        for (((number, members), impulses), cache) in done.into_iter().zip(kept).zip(caches) {
             self.groups.insert(
                 number,
                 Group {
-                    members: members.clone(),
-                    impulses: kept,
-                    cache: cache.take(&inside),
+                    members,
+                    impulses,
+                    cache,
                 },
             );
-            asleep.extend(members);
         }
         asleep
     }

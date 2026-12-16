@@ -1,6 +1,7 @@
 //! Pièces construites, regroupées en corps rigides qui se fusionnent à la pose et
 //! se séparent à la rupture.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -10,8 +11,9 @@ use engine_core::{
     Simulation, SimulationError, shape_gap,
 };
 
+use crate::analysis::{Factors, solve_kept};
 use crate::fracture::{Cut, Detail, Motion, STRESSED, Spread, cuts, ratios};
-use crate::{Effort, Fixing, Link, Load, Material, solve, utilization};
+use crate::{Effort, Fixing, Link, Load, Material, utilization};
 
 /// Identifiant d'une pièce, jamais réutilisé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -244,6 +246,8 @@ struct Assembly {
     anchored: bool,
     /// Position d'un corps ancré, qui n'a pas d'état dans la simulation.
     origin: DVec3,
+    /// Factorisations des efforts, reprises tant que rien n'a bougé.
+    factors: RefCell<Factors>,
 }
 
 /// État mondial d'une pièce.
@@ -786,6 +790,7 @@ impl Structures {
                 parts: group.to_vec(),
                 anchored,
                 origin: center,
+                factors: RefCell::default(),
             },
         );
         Ok(())
@@ -1215,7 +1220,7 @@ impl Structures {
                 .iter()
                 .filter_map(|&j| self.link(assembly, states, j))
                 .collect();
-            let efforts = solve(&loads, &links);
+            let efforts = solve_kept(&mut assembly.factors.borrow_mut(), &loads, &links);
             let before = joints.len();
             let lifting: Vec<usize> = joints
                 .iter()

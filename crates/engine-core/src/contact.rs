@@ -398,7 +398,8 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    /// Retire ce qui concerne ces corps.
+    /// Retire ce qui concerne ces corps (la référence de [`Self::split`]).
+    #[cfg(test)]
     pub(crate) fn take(&mut self, bodies: &BTreeSet<BodyId>) -> Self {
         let split = |all: &mut Impulses| {
             let inside = |key: &Key| {
@@ -415,6 +416,41 @@ impl Cache {
             resting: split(&mut self.resting),
             jammed: split(&mut self.jammed),
         }
+    }
+
+    /// Retire en un passage les impulsions de `count` lots de corps : une entrée
+    /// va au premier lot (`owner` : rang du lot d'un corps) qui contient l'un de
+    /// ses deux corps. Équivaut à des retraits successifs, lot par lot (test).
+    pub(crate) fn split(
+        &mut self,
+        owner: impl Fn(BodyId) -> Option<usize>,
+        count: usize,
+    ) -> Vec<Self> {
+        let mut parts: Vec<Self> = (0..count).map(|_| Self::default()).collect();
+        for (all, pick) in [
+            (
+                &mut self.resting,
+                (|part: &mut Self| &mut part.resting) as fn(&mut Self) -> &mut Impulses,
+            ),
+            (&mut self.jammed, |part: &mut Self| &mut part.jammed),
+        ] {
+            let moves: Vec<(Key, usize)> = all
+                .keys()
+                .filter_map(|key| {
+                    let first = [key[0], key[2]]
+                        .into_iter()
+                        .filter_map(|id| owner(BodyId::from_index(id)))
+                        .min()?;
+                    Some((*key, first))
+                })
+                .collect();
+            for (key, part) in moves {
+                if let Some(value) = all.remove(&key) {
+                    pick(&mut parts[part]).insert(key, value);
+                }
+            }
+        }
+        parts
     }
 
     /// Remet ce qui avait été retiré.
@@ -1174,4 +1210,44 @@ pub(crate) fn separate(solids: &mut [Solid], effort: Effort, gaps: &mut Gaps) ->
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un seul passage répartit le départ à chaud comme des retraits successifs,
+    /// groupe par groupe : une entrée va au premier groupe qui a l'un de ses corps.
+    #[test]
+    fn splitting_the_cache_matches_taking_group_by_group() {
+        let mut full = Cache::default();
+        for a in 0..12 {
+            for b in [a + 1, a + 5, 99] {
+                let entry = vec![(DVec3::splat(a as f64), b as f64, DVec3::X)];
+                full.resting.insert([a, 0, b, 0], entry.clone());
+                if (a + b) % 3 == 0 {
+                    full.jammed.insert([a, 1, b, 2], entry);
+                }
+            }
+        }
+        let groups: Vec<BTreeSet<BodyId>> = [vec![3, 4], vec![8, 1, 9], vec![5], vec![40]]
+            .into_iter()
+            .map(|ids| ids.into_iter().map(BodyId::from_index).collect())
+            .collect();
+        let mut one = Cache::default();
+        one.put(Cache {
+            resting: full.resting.clone(),
+            jammed: full.jammed.clone(),
+        });
+        let taken: Vec<Cache> = groups.iter().map(|g| full.take(g)).collect();
+        let owner = |id: BodyId| groups.iter().position(|g| g.contains(&id));
+        let split = one.split(owner, groups.len());
+        for (a, b) in taken.iter().zip(&split) {
+            assert_eq!(a.resting, b.resting);
+            assert_eq!(a.jammed, b.jammed);
+        }
+        assert_eq!(full.resting, one.resting);
+        assert_eq!(full.jammed, one.jammed);
+        assert!(taken.iter().any(|c| !c.resting.is_empty()));
+    }
 }

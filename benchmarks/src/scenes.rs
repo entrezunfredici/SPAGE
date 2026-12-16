@@ -19,7 +19,7 @@ const FRICTION: f64 = 0.5;
 const INTERACTIVE: usize = 150;
 
 /// Nom, description et nombre de pas mesurés de chaque scénario.
-pub const SCENARIOS: [(&str, &str, usize); 12] = [
+pub const SCENARIOS: [(&str, &str, usize); 13] = [
     ("tours-1x10", "1 tour de 10 cubes", 120),
     ("tours-5x10", "5 tours de 10 cubes", 30),
     ("tours-10x10", "10 tours de 10 cubes", 20),
@@ -31,6 +31,11 @@ pub const SCENARIOS: [(&str, &str, usize); 12] = [
         "sommeil-1000",
         "1000 cubes isolés qui s'endorment ensemble",
         75,
+    ),
+    (
+        "sommeil-4000",
+        "4000 cubes qui s'endorment, puis dorment près d'un corps qui tombe",
+        120,
     ),
     ("mur-200", "mur collé immobile de 200 pièces", 20),
     (
@@ -253,6 +258,19 @@ impl Scene {
             "toupie-200" => spinner(compute, 1000, 200.0),
             "sommeil-1000" => {
                 let mut simulation = apart(compute, 1000);
+                simulation.use_sleeping();
+                Self::Rigid(Rigid::new(simulation))
+            }
+            "sommeil-4000" => {
+                // Le corps qui tombe, loin des cubes, reste éveillé : après
+                // l'endormissement (vers le 60ᵉ pas), le coût des dormeurs.
+                let mut simulation = apart(compute, 4000);
+                add(
+                    &mut simulation,
+                    &cube(0.2),
+                    DVec3::new(-5.0, -5.0, 50.0),
+                    10.0,
+                );
                 simulation.use_sleeping();
                 Self::Rigid(Rigid::new(simulation))
             }

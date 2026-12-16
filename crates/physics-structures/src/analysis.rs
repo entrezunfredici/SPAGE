@@ -121,82 +121,143 @@ fn relative(link: &Link, loads: &[Load]) -> Block {
     block
 }
 
-/// Résout `matrice × x = x` en place (pivot partiel). Les lignes sans raideur
-/// restent nulles.
-fn eliminate(matrix: &mut [Vec<f64>], values: &mut [f64]) {
-    let size = values.len();
-    for pivot in 0..size {
-        let best = (pivot..size)
-            .max_by(|&a, &b| matrix[a][pivot].abs().total_cmp(&matrix[b][pivot].abs()))
-            .unwrap_or(pivot);
-        matrix.swap(pivot, best);
-        values.swap(pivot, best);
-        let head = matrix[pivot][pivot];
-        if head.abs() < 1e-14 {
-            continue;
-        }
-        let (upper, lower) = matrix.split_at_mut(pivot + 1);
-        let source = &upper[pivot];
-        for (offset, row) in lower.iter_mut().enumerate() {
-            let factor = row[pivot] / head;
-            if factor != 0.0 {
-                for column in pivot..size {
-                    row[column] -= factor * source[column];
-                }
-                values[pivot + 1 + offset] -= factor * values[pivot];
-            }
+/// Élimination de Gauss à pivot partiel, gardée pour d'autres seconds membres :
+/// sous la diagonale, les multiplicateurs ; au-dessus, la matrice réduite.
+#[derive(Debug)]
+struct Factored {
+    /// Ce dont la matrice dépend (bits des centres et des liaisons) : une
+    /// factorisation ne sert qu'à l'identique.
+    key: Vec<u64>,
+    matrix: Vec<Vec<f64>>,
+    /// Ligne échangée avec chaque pivot.
+    swaps: Vec<usize>,
+    /// Pivots nuls (ligne sans raideur), sans élimination.
+    skipped: Vec<bool>,
+}
+
+impl Factored {
+    fn new(key: Vec<u64>, mut matrix: Vec<Vec<f64>>) -> Self {
+        let (swaps, skipped) = Self::factor(&mut matrix);
+        Self {
+            key,
+            matrix,
+            swaps,
+            skipped,
         }
     }
-    for row in (0..size).rev() {
-        let known: f64 = ((row + 1)..size).map(|c| matrix[row][c] * values[c]).sum();
-        let head = matrix[row][row];
-        values[row] = if head.abs() < 1e-14 {
-            0.0
-        } else {
-            (values[row] - known) / head
-        };
+
+    /// Élimine en place. Sur une tranche et non sur le `Vec` possédé : mesuré
+    /// deux fois et demie plus rapide (40 ms contre 95 à 100 pour 1 200
+    /// inconnues), le compilateur gardant alors mieux l'adresse des lignes.
+    fn factor(matrix: &mut [Vec<f64>]) -> (Vec<usize>, Vec<bool>) {
+        let size = matrix.len();
+        let mut swaps = Vec::with_capacity(size);
+        let mut skipped = vec![false; size];
+        for pivot in 0..size {
+            let best = (pivot..size)
+                .max_by(|&a, &b| matrix[a][pivot].abs().total_cmp(&matrix[b][pivot].abs()))
+                .unwrap_or(pivot);
+            matrix.swap(pivot, best);
+            swaps.push(best);
+            let head = matrix[pivot][pivot];
+            if head.abs() < 1e-14 {
+                skipped[pivot] = true;
+                continue;
+            }
+            let (upper, lower) = matrix.split_at_mut(pivot + 1);
+            let source = &upper[pivot];
+            for row in lower.iter_mut() {
+                let factor = row[pivot] / head;
+                if factor != 0.0 {
+                    for column in pivot..size {
+                        row[column] -= factor * source[column];
+                    }
+                    row[pivot] = factor;
+                } else if row[pivot] != 0.0 {
+                    // Quotient sous-normal arrondi à zéro : rien à éliminer.
+                    row[pivot] = 0.0;
+                }
+            }
+        }
+        (swaps, skipped)
+    }
+
+    /// Résout en place pour le second membre `values`. Mêmes opérations, dans le
+    /// même ordre pour chaque ligne, que l'élimination menée avec lui : mêmes bits.
+    /// Les lignes sans raideur restent nulles.
+    fn solve(&self, values: &mut [f64]) {
+        let size = values.len();
+        for (pivot, &best) in self.swaps.iter().enumerate() {
+            values.swap(pivot, best);
+        }
+        for pivot in 0..size {
+            if self.skipped[pivot] {
+                continue;
+            }
+            let value = values[pivot];
+            for row in pivot + 1..size {
+                let factor = self.matrix[row][pivot];
+                if factor != 0.0 {
+                    values[row] -= factor * value;
+                }
+            }
+        }
+        for row in (0..size).rev() {
+            let known: f64 = ((row + 1)..size)
+                .map(|c| self.matrix[row][c] * values[c])
+                .sum();
+            let head = self.matrix[row][row];
+            values[row] = if head.abs() < 1e-14 {
+                0.0
+            } else {
+                (values[row] - known) / head
+            };
+        }
     }
 }
 
-/// Efforts de chaque liaison sous ces charges.
-///
-/// Un groupe sans liaison au sol doit avoir des charges équilibrées (inertie
-/// comprise) : une de ses pièces sert de référence.
-pub fn solve(loads: &[Load], links: &[Link]) -> Vec<Effort> {
-    let parts = loads.len();
-    // Pièces reliées entre elles, et au sol.
-    let mut group: Vec<usize> = (0..parts).collect();
-    loop {
-        let mut changed = false;
-        for link in links {
-            if let Some(b) = link.b {
-                let low = group[link.a].min(group[b]);
-                changed |= group[link.a] != low || group[b] != low;
-                group[link.a] = low;
-                group[b] = low;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let grounded = |g: usize| links.iter().any(|l| l.b.is_none() && group[l.a] == g);
-    // Les six inconnues d'une pièce de référence sont fixées à zéro.
-    let pinned: Vec<bool> = (0..parts).map(|i| group[i] == i && !grounded(i)).collect();
+/// Factorisations gardées d'un ensemble de pièces, d'un pas à l'autre : tant que
+/// pièces et liaisons sont aux mêmes places (un mur immobile), seules les charges
+/// changent et la matrice n'est pas refaite.
+#[derive(Debug, Default)]
+pub(crate) struct Factors {
+    kept: Vec<Factored>,
+}
 
-    let size = 6 * parts;
-    let mut matrix = vec![vec![0.0; size]; size];
-    let mut values = vec![0.0; size];
-    for (i, load) in loads.iter().enumerate() {
-        for k in 0..3 {
-            values[6 * i + k] = load.force[k];
-            values[6 * i + 3 + k] = load.moment[k];
-        }
+/// Factorisations gardées par ensemble : les efforts sous les appuis lissés et
+/// ceux du dernier pas partagent la même matrice ; un appui qui se soulève en
+/// demande une autre.
+const KEPT: usize = 2;
+
+/// Ce dont dépend la matrice des raideurs.
+fn key(loads: &[Load], links: &[Link]) -> Vec<u64> {
+    let mut key = Vec::with_capacity(1 + 3 * loads.len() + 17 * links.len());
+    key.push(loads.len() as u64);
+    for load in loads {
+        key.extend(load.center.to_array().map(f64::to_bits));
     }
-    let index = |link: &Link, k: usize| -> Option<usize> {
-        let part = if k < 6 { Some(link.a) } else { link.b }?;
-        Some(6 * part + k % 6)
-    };
+    for link in links {
+        key.push(link.a as u64);
+        key.push(link.b.map_or(u64::MAX, |b| b as u64));
+        key.extend(link.center.to_array().map(f64::to_bits));
+        for axis in link.axes {
+            key.extend(axis.to_array().map(f64::to_bits));
+        }
+        key.extend(link.half.map(f64::to_bits));
+    }
+    key
+}
+
+/// Matrice des raideurs ; les six inconnues d'une pièce de référence sont
+/// fixées à zéro.
+fn assemble(
+    loads: &[Load],
+    links: &[Link],
+    pinned: &[bool],
+    index: &impl Fn(&Link, usize) -> Option<usize>,
+) -> Vec<Vec<f64>> {
+    let size = 6 * loads.len();
+    let mut matrix = vec![vec![0.0; size]; size];
     for link in links {
         let block = relative(link, loads);
         let (slide, turn) = stiffness(link);
@@ -233,10 +294,71 @@ pub fn solve(loads: &[Load], links: &[Link]) -> Vec<Effort> {
                 matrix[other][k] = 0.0;
             }
             matrix[k][k] = 1.0;
-            values[k] = 0.0;
         }
     }
-    eliminate(&mut matrix, &mut values);
+    matrix
+}
+
+/// Efforts de chaque liaison sous ces charges.
+///
+/// Un groupe sans liaison au sol doit avoir des charges équilibrées (inertie
+/// comprise) : une de ses pièces sert de référence.
+pub fn solve(loads: &[Load], links: &[Link]) -> Vec<Effort> {
+    solve_kept(&mut Factors::default(), loads, links)
+}
+
+/// Comme [`solve`], en reprenant une factorisation de `factors` si pièces et
+/// liaisons n'ont pas bougé (mêmes bits qu'une factorisation neuve).
+pub(crate) fn solve_kept(factors: &mut Factors, loads: &[Load], links: &[Link]) -> Vec<Effort> {
+    let parts = loads.len();
+    // Pièces reliées entre elles, et au sol.
+    let mut group: Vec<usize> = (0..parts).collect();
+    loop {
+        let mut changed = false;
+        for link in links {
+            if let Some(b) = link.b {
+                let low = group[link.a].min(group[b]);
+                changed |= group[link.a] != low || group[b] != low;
+                group[link.a] = low;
+                group[b] = low;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let grounded = |g: usize| links.iter().any(|l| l.b.is_none() && group[l.a] == g);
+    // Les six inconnues d'une pièce de référence sont fixées à zéro.
+    let pinned: Vec<bool> = (0..parts).map(|i| group[i] == i && !grounded(i)).collect();
+
+    let size = 6 * parts;
+    let mut values = vec![0.0; size];
+    for (i, load) in loads.iter().enumerate() {
+        for k in 0..3 {
+            values[6 * i + k] = load.force[k];
+            values[6 * i + 3 + k] = load.moment[k];
+        }
+    }
+    for (i, _) in pinned.iter().enumerate().filter(|(_, p)| **p) {
+        values[6 * i..6 * i + 6].fill(0.0);
+    }
+    let index = |link: &Link, k: usize| -> Option<usize> {
+        let part = if k < 6 { Some(link.a) } else { link.b }?;
+        Some(6 * part + k % 6)
+    };
+    let key = key(loads, links);
+    let found = match factors.kept.iter().position(|f| f.key == key) {
+        Some(found) => found,
+        None => {
+            let matrix = assemble(loads, links, &pinned, &index);
+            if factors.kept.len() == KEPT {
+                factors.kept.remove(0);
+            }
+            factors.kept.push(Factored::new(key, matrix));
+            factors.kept.len() - 1
+        }
+    };
+    factors.kept[found].solve(&mut values);
 
     links
         .iter()
@@ -362,6 +484,154 @@ mod tests {
         let loads = [pull(-0.5, -100.0), pull(0.5, 100.0)];
         let efforts = solve(&loads, &[square(0, Some(1), DVec3::ZERO, DVec3::X)]);
         assert!((efforts[0].normal - 100.0).abs() <= 1e-9, "{efforts:?}");
+    }
+
+    /// L'élimination d'avant la factorisation gardée (15 décembre 2026) : la
+    /// référence au bit près.
+    fn eliminate(matrix: &mut [Vec<f64>], values: &mut [f64]) {
+        let size = values.len();
+        for pivot in 0..size {
+            let best = (pivot..size)
+                .max_by(|&a, &b| matrix[a][pivot].abs().total_cmp(&matrix[b][pivot].abs()))
+                .unwrap_or(pivot);
+            matrix.swap(pivot, best);
+            values.swap(pivot, best);
+            let head = matrix[pivot][pivot];
+            if head.abs() < 1e-14 {
+                continue;
+            }
+            let (upper, lower) = matrix.split_at_mut(pivot + 1);
+            let source = &upper[pivot];
+            for (offset, row) in lower.iter_mut().enumerate() {
+                let factor = row[pivot] / head;
+                if factor != 0.0 {
+                    for column in pivot..size {
+                        row[column] -= factor * source[column];
+                    }
+                    values[pivot + 1 + offset] -= factor * values[pivot];
+                }
+            }
+        }
+        for row in (0..size).rev() {
+            let known: f64 = ((row + 1)..size).map(|c| matrix[row][c] * values[c]).sum();
+            let head = matrix[row][row];
+            values[row] = if head.abs() < 1e-14 {
+                0.0
+            } else {
+                (values[row] - known) / head
+            };
+        }
+    }
+
+    /// Une factorisation reprise pour d'autres charges donne les mêmes bits que
+    /// l'élimination menée avec elles.
+    #[test]
+    fn a_kept_factorization_gives_the_same_bits() {
+        // Mur de 4 × 3 pièces décalées (boucles), ancré par sa rangée du bas, et
+        // deux pièces libres reliées entre elles (groupe flottant, pièce pinnée).
+        let mut centers = Vec::new();
+        let mut links = Vec::new();
+        for row in 0..3 {
+            for column in 0..4 {
+                let shift = if row % 2 == 0 { 0.0 } else { 0.1 };
+                centers.push(DVec3::new(
+                    0.2 * column as f64 + shift,
+                    0.0,
+                    0.1 * row as f64 + 0.05,
+                ));
+                let me = centers.len() - 1;
+                if row == 0 {
+                    links.push(square(me, None, centers[me] - DVec3::Z * 0.05, -DVec3::Z));
+                } else {
+                    let below = me - 4;
+                    let at = (centers[me] + centers[below]) * 0.5;
+                    links.push(square(below, Some(me), at, DVec3::Z));
+                    if column > 0 {
+                        links.push(square(below - 1, Some(me), at - DVec3::X * 0.1, DVec3::Z));
+                    }
+                }
+                if column > 0 {
+                    let at = (centers[me] + centers[me - 1]) * 0.5;
+                    links.push(square(me - 1, Some(me), at, DVec3::X));
+                }
+            }
+        }
+        centers.push(DVec3::new(3.0, 0.0, 1.0));
+        centers.push(DVec3::new(3.2, 0.0, 1.0));
+        links.push(square(12, Some(13), DVec3::new(3.1, 0.0, 1.0), DVec3::X));
+        let loads = |seed: f64| -> Vec<Load> {
+            centers
+                .iter()
+                .enumerate()
+                .map(|(i, &center)| {
+                    let wave = (seed + i as f64).sin();
+                    let force = if i >= 12 {
+                        // Groupe flottant équilibré.
+                        DVec3::X * if i == 12 { -50.0 } else { 50.0 }
+                    } else {
+                        DVec3::new(10.0 * wave, 3.0, -100.0 - 20.0 * wave)
+                    };
+                    Load {
+                        center,
+                        force,
+                        moment: DVec3::new(wave, -0.5 * wave, 0.2),
+                    }
+                })
+                .collect()
+        };
+        let reference = |loads: &[Load]| -> Vec<u64> {
+            // Même assemblage et mêmes inconnues que `solve_kept`, puis l'ancienne
+            // élimination ; on compare les déplacements, d'où viennent les efforts.
+            let parts = loads.len();
+            let pinned: Vec<bool> = (0..parts).map(|i| i == 12).collect();
+            let index = |link: &Link, k: usize| -> Option<usize> {
+                let part = if k < 6 { Some(link.a) } else { link.b }?;
+                Some(6 * part + k % 6)
+            };
+            let mut matrix = assemble(loads, &links, &pinned, &index);
+            let mut values: Vec<f64> = loads
+                .iter()
+                .flat_map(|l| [l.force.to_array(), l.moment.to_array()].concat())
+                .collect();
+            values[72..78].fill(0.0);
+            eliminate(&mut matrix, &mut values);
+            values.into_iter().map(f64::to_bits).collect()
+        };
+        let mut factors = Factors::default();
+        let bits = |efforts: Vec<Effort>| -> Vec<u64> {
+            efforts
+                .iter()
+                .flat_map(|e| [e.force.to_array(), e.moment.to_array()].concat())
+                .map(f64::to_bits)
+                .collect()
+        };
+        for seed in [0.0, 1.3, 2.7] {
+            let loads = loads(seed);
+            let kept = bits(solve_kept(&mut factors, &loads, &links));
+            assert_eq!(factors.kept.len(), 1, "factorisation reprise");
+            let fresh = bits(solve(&loads, &links));
+            assert_eq!(kept, fresh);
+            // Et l'ancienne élimination, sur les déplacements.
+            let mut again = Factors::default();
+            let key = key(&loads, &links);
+            let _ = solve_kept(&mut again, &loads, &links);
+            let mut values: Vec<f64> = loads
+                .iter()
+                .flat_map(|l| [l.force.to_array(), l.moment.to_array()].concat())
+                .collect();
+            values[72..78].fill(0.0);
+            again.kept[0].solve(&mut values);
+            assert_eq!(again.kept[0].key, key);
+            assert_eq!(
+                values.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                reference(&loads)
+            );
+        }
+        // Une pièce déplacée : nouvelle factorisation.
+        let mut moved = loads(0.0);
+        moved[3].center.x += 1e-9;
+        let _ = solve_kept(&mut factors, &moved, &links);
+        assert_eq!(factors.kept.len(), 2);
     }
 
     #[test]

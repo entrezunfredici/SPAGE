@@ -630,6 +630,47 @@ fn dense_heaps_neither_leak_nor_create_energy() {
     }
 }
 
+/// Un choc rapide atteint tard dans le pas n'enfonce que peu : il était laissé
+/// aux appuis, qui ne le voyaient pas, et la correction des recouvrements
+/// soulevait ensuite le cube sans retirer sa vitesse. De même pour un coin que
+/// la rotation amène au sol pendant un choc. Quarante hauteurs placent le
+/// contact à tous les instants du pas ; l'inclinaison fait tourner le cube.
+///
+/// Mesuré (16 décembre 2026) : énergie créée sur les 40 chutes `185 J` avant
+/// correction, `5,1 J` après ; plus forte hausse d'un pas `1,21` puis `0,16 J`.
+/// Le reste ne diminue pas avec le pas de temps : cause non trouvée. Les bornes
+/// gardent le gain sans prétendre qu'il ne reste rien.
+#[test]
+fn a_box_hitting_the_floor_creates_little_energy() {
+    let (mut worst, mut created) = (0.0_f64, 0.0);
+    for i in 0..40 {
+        let start = particle(
+            DVec3::new(0.0, 0.0, 0.3 + 2e-4 * f64::from(i)),
+            DVec3::new(0.0, 0.0, -1.0),
+            8.0,
+        );
+        let mut simulation = Simulation::new(start, Vec::new(), Time(1.0 / 120.0)).unwrap();
+        let id = simulation.bodies().next().unwrap();
+        simulation.add_field(gravity()).unwrap();
+        simulation.set_collider(id, cube(0.1, 0.0)).unwrap();
+        let tilt = engine_core::DQuat::from_euler(engine_core::EulerRot::XYZ, 0.3, 0.2, 0.0);
+        simulation.set_rotation(id, tilt, DVec3::ZERO).unwrap();
+        simulation
+            .add_static(Position(DVec3::ZERO), floor(0.0))
+            .unwrap();
+        let mut before = simulation.mechanical_energy().0;
+        for _ in 0..60 {
+            simulation.advance().unwrap();
+            let energy = simulation.mechanical_energy().0;
+            worst = worst.max(energy - before);
+            created += (energy - before).max(0.0);
+            before = energy;
+        }
+    }
+    println!("créée {created} J, plus forte hausse {worst} J");
+    assert!(created <= 10.0 && worst <= 0.25, "{created} J, {worst} J");
+}
+
 #[test]
 fn a_tumbling_elastic_column_hardly_gains_energy() {
     // Le bilan d'énergie ne porte que sur les rebonds : appliqué aux appuis, il

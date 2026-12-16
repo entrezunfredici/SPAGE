@@ -523,7 +523,7 @@ pub(crate) fn solve(
         })
         .collect();
     let jam = sweep(
-        &items, solids, &gained, &forced, time_step, gaps, report, log,
+        &items, solids, &radii, &gained, &forced, time_step, gaps, report, log,
     );
     let (jammed, jam_converged) = unjam(
         &items,
@@ -545,8 +545,9 @@ pub(crate) fn solve(
 ///
 /// Un contact est « au repos » si le rapprochement des centres ne dépasse pas ce
 /// que les forces ont ajouté pendant le pas ; au-delà, c'est un choc, traité par
-/// le balayage. Un point qui se précipite à cause de la seule **rotation** est
-/// invisible au balayage : son rebond est donc traité ici.
+/// le balayage, sauf si les corps tournent eux aussi plus vite que ce seuil. Un
+/// point qui se précipite à cause de la **rotation** est invisible au balayage :
+/// son rebond est donc traité ici.
 #[allow(clippy::too_many_arguments)]
 fn rest(
     items: &[Item<'_>],
@@ -598,7 +599,12 @@ fn rest(
         };
         let threshold = RESTING * gain + slack / time_step;
         let centers = (a.start, b.start);
-        if -found.normal.dot(a.velocity - b.velocity) > threshold {
+        // Un choc des centres va au balayage, qui garde les orientations du début
+        // du pas : s'il tourne vite aussi, ses points restent ici, résolus avec
+        // leur vitesse de rotation.
+        if -found.normal.dot(a.velocity - b.velocity) > threshold
+            && spin[p.body] + spin[q.body] <= threshold
+        {
             continue;
         }
         let restitution = a.collider.restitution.min(b.collider.restitution);
@@ -767,16 +773,23 @@ fn collide(
     (a, b): (usize, usize),
     (p, q): (Piece<'_>, Piece<'_>),
     centers: (DVec3, DVec3),
-    gained: &[f64],
+    (radii, gained): (&[f64], &[f64]),
     forced: &[DVec3],
-    now: f64,
+    (now, time_step): (f64, f64),
     parts: (usize, usize),
     gaps: &mut Gaps,
     log: &mut Log,
 ) -> Option<DVec3> {
     let gap = gaps.gap(p, q)?;
-    let margin = 1e-6 * geometry::scale(p.size, q.size);
-    let found = manifold(gap, p, q, gap.distance.max(0.0) + margin)?;
+    let touching = gap.distance.max(0.0) + 1e-6 * geometry::scale(p.size, q.size);
+    // Les orientations restent celles du début du pas : un point que la rotation
+    // amènera au contact avant la fin du pas est retenu aussi. Il ferme son écart
+    // sans le dépasser, comme dans les appuis ; sinon, `separate` l'écarterait
+    // après coup sans retirer sa vitesse, et créerait de l'énergie.
+    let remaining = (1.0 - now) * time_step;
+    let turning =
+        (solids[a].angular.length() * radii[a] + solids[b].angular.length() * radii[b]) * remaining;
+    let found = manifold(gap, p, q, touching + turning)?;
 
     // Vitesses à l'instant du choc : les forces n'ont encore agi que sur la
     // partie écoulée du pas.
@@ -795,6 +808,10 @@ fn collide(
         .map(|point| {
             let mut c = Constraint::new(solids, (a, b), point.position, centers, found.normal);
             c.parts = parts;
+            if point.gap > touching {
+                c.target = -point.gap / remaining;
+                return c;
+            }
             let approach = -c.relative(solids).dot(c.normal);
             // Un rapprochement dû aux seules forces du pas ne rebondit pas.
             if approach > threshold {
@@ -841,6 +858,7 @@ fn collide(
 fn sweep(
     items: &[Item<'_>],
     solids: &mut [Solid],
+    radii: &[f64],
     gained: &[f64],
     forced: &[DVec3],
     time_step: f64,
@@ -906,9 +924,9 @@ fn sweep(
             (a, b),
             pieces,
             centers,
-            gained,
+            (radii, gained),
             forced,
-            now,
+            (now, time_step),
             (p.part, q.part),
             gaps,
             log,

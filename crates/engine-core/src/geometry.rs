@@ -413,8 +413,11 @@ fn epa(support: &impl Fn(DVec3) -> DVec3, simplex: Vec<DVec3>, size: f64) -> (DV
 
 /// Premier contact pendant que `a` parcourt `motion` par rapport à `b`.
 ///
-/// Retourne la fraction du parcours, seulement si la suite du mouvement ferait
-/// s'enfoncer les pièces de plus de `slack`.
+/// Retourne la fraction du parcours, seulement si le rapprochement au contact,
+/// rapporté au parcours **entier**, dépasse `slack` : c'est une **vitesse**, pas
+/// la profondeur qui resterait après le contact. Un choc rapide atteint tard
+/// dans le pas n'enfonce que peu, mais il n'est pas pour autant un appui : les
+/// appuis ne voient que les écarts déjà petits au début du pas.
 pub(crate) fn impact(a: Piece<'_>, b: Piece<'_>, motion: DVec3, slack: f64) -> Option<f64> {
     let (fraction, rate) = match (a.shape.sphere_radius(), b.shape.sphere_radius()) {
         (Some(radius_a), Some(radius_b)) => {
@@ -427,7 +430,7 @@ pub(crate) fn impact(a: Piece<'_>, b: Piece<'_>, motion: DVec3, slack: f64) -> O
         }
         _ => advance(a, b, motion)?,
     };
-    (fraction < 1.0 && rate * (1.0 - fraction) > slack).then_some(fraction)
+    (fraction < 1.0 && rate > slack).then_some(fraction)
 }
 
 /// Deux sphères : `|d + u m| = R`, racine écrite pour éviter les annulations.
@@ -630,5 +633,18 @@ mod tests {
         assert_eq!(impact(a, b, -DVec3::X, 1e-9), None);
         let beside = piece(&cube, DVec3::new(-5.0, 1.001, 0.0));
         assert_eq!(impact(beside, b, 100.0 * DVec3::X, 1e-9), None);
+    }
+
+    /// Un choc rapide atteint à 90 % du parcours n'enfoncerait que de `0,1`,
+    /// moins que `slack` : il reste un choc, car le rapprochement vaut `1`.
+    #[test]
+    fn a_fast_contact_late_in_the_motion_is_an_impact() {
+        let cube = Cuboid::new(DVec3::splat(0.5)).unwrap();
+        let a = piece(&cube, DVec3::new(-1.9, 0.0, 0.0));
+        let b = piece(&cube, DVec3::ZERO);
+        let fraction = impact(a, b, DVec3::X, 0.5).unwrap();
+        assert!((fraction - 0.9).abs() <= 1e-9, "{fraction}");
+        // Un rapprochement plus lent que `slack` n'est pas un choc.
+        assert_eq!(impact(a, b, DVec3::X, 1.5), None);
     }
 }

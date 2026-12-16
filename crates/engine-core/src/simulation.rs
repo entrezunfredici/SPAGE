@@ -477,9 +477,10 @@ impl Simulation {
     /// Contacts **interactifs** : au plus `iterations` pour les appuis, et des
     /// recouvrements de quelques micromètres tolérés. Environ dix fois plus
     /// rapide sur une pile, qui s'enfonce et glisse alors davantage. Par défaut
-    /// (4000 itérations), la précision passe avant la vitesse.
+    /// (4000 itérations), la précision passe avant la vitesse. 60 tours pour
+    /// les recouvrements : à 20, un tas de 125 cubes en gardait `0,5 mm`.
     pub fn use_interactive_contacts(&mut self, iterations: usize) {
-        self.set_contact_effort(iterations, 20, 1e-5);
+        self.set_contact_effort(iterations, 60, 1e-5);
     }
 
     /// Règle l'effort consacré aux contacts, aussi entre deux pas :

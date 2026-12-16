@@ -79,8 +79,9 @@ impl Precision {
         let (iterations, separations, slop) = match self.0 {
             1 => (60, 8, 1e-4),
             2 => (100, 12, 3e-5),
-            3 => (150, 20, 1e-5),
-            4 => (600, 60, 1e-7),
+            // 60 tours : à 20, un tas de 125 cubes gardait `0,5 mm` de recouvrement.
+            3 => (150, 60, 1e-5),
+            4 => (600, 120, 1e-7),
             // Les valeurs par défaut du moteur.
             _ => (4_000, 200, 1e-9),
         };

@@ -507,12 +507,15 @@ pub(crate) fn solve(
 ) -> Cache {
     let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
     let items = pieces(solids, &colliders);
+    // Distance du point le plus éloigné : la vitesse qu'un point doit à la
+    // rotation, pour les appuis comme pour les chocs.
     let radii = radii(&items, solids.len());
+    let reach = reaches(&items, solids.len());
 
     // Vitesse ajoutée par les forces pendant ce pas : seuil entre appui et choc.
     let gained: Vec<f64> = solids
         .iter()
-        .zip(&radii)
+        .zip(&reach)
         .map(|(s, &r)| {
             (s.velocity - s.previous).length() + (s.angular - s.previous_angular).length() * r
         })
@@ -520,7 +523,7 @@ pub(crate) fn solve(
     let (resting, supported, resting_converged) = rest(
         &items,
         solids,
-        &radii,
+        (&radii, &reach),
         &gained,
         (time_step, iterations),
         &cache.resting,
@@ -541,7 +544,6 @@ pub(crate) fn solve(
             }
         })
         .collect();
-    let reach = reaches(&items, solids.len());
     let jam = sweep(
         &items, solids, &reach, &gained, &forced, time_step, gaps, report, log,
     );
@@ -565,19 +567,24 @@ pub(crate) fn solve(
 ///
 /// Un contact est « au repos » si le rapprochement des centres ne dépasse pas ce
 /// que les forces ont ajouté pendant le pas ; au-delà, c'est un choc, traité par
-/// le balayage. Un point qui se précipite à cause de la seule **rotation** est
-/// invisible au balayage : son rebond est donc traité ici.
+/// le balayage. Un point qui se précipite à cause de la seule **rotation** et
+/// qui est déjà à portée rebondit ici ; plus loin, le balayage, qui suit la
+/// rotation, le voit.
 #[allow(clippy::too_many_arguments)]
 fn rest(
     items: &[Item<'_>],
     solids: &mut [Solid],
-    radii: &[f64],
+    (radii, reach): (&[f64], &[f64]),
     gained: &[f64],
     (time_step, iterations): (f64, usize),
     previous: &Impulses,
     gaps: &mut Gaps,
     log: &mut Log,
 ) -> (Impulses, Vec<bool>, bool) {
+    // Portée due à la rotation, avec le demi-côté et non la distance du coin :
+    // elle ne fait que partager les contacts entre appuis et balayage, qui voit
+    // les autres. Avec le coin, plus de contacts lointains entrent ici, et à
+    // 150 itérations les tas (24 graines) créent `1,3 J` au lieu de `0,5 J`.
     let spin: Vec<f64> = solids
         .iter()
         .zip(radii)
@@ -690,7 +697,7 @@ fn rest(
         .iter_mut()
         .zip(solids.iter())
         .zip(&untouched)
-        .zip(gained.iter().zip(radii))
+        .zip(gained.iter().zip(reach))
     {
         let change =
             (solid.velocity - *velocity).length() + (solid.angular - *angular).length() * radius;

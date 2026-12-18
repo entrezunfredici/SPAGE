@@ -190,24 +190,11 @@ struct Prepared {
 pub(crate) const ITERATIONS: usize = 4_000;
 
 /// Un passage sur toutes les contraintes ; retourne le plus grand changement de
-/// vitesse.
-fn pass_once(
-    solids: &mut [Solid],
-    constraints: &mut [Constraint],
-    prepared: &[Prepared],
-    pass: usize,
-) -> f64 {
+/// vitesse. Toujours dans le même ordre : le gradient conjugué de [`passes`]
+/// suppose que chaque passage applique la même opération.
+fn pass_once(solids: &mut [Solid], constraints: &mut [Constraint], prepared: &[Prepared]) -> f64 {
     let mut change = 0.0_f64;
-    let count = constraints.len();
-    for step in 0..count {
-        // Un sens sur deux : l'information monte et descend dans une pile.
-        let index = if pass.is_multiple_of(2) {
-            step
-        } else {
-            count - 1 - step
-        };
-        let c = &mut constraints[index];
-        let values = &prepared[index];
+    for (c, values) in constraints.iter_mut().zip(prepared) {
         let relative = c.relative(solids);
         let response = values.response;
         let total = (c.push + (c.target - relative.dot(c.normal)) / response).max(0.0);
@@ -225,7 +212,8 @@ fn pass_once(
 }
 
 /// Gauss-Seidel projeté : impulsions successives et cumulées. La normale ne tire
-/// jamais ; le frottement reste dans le cône `|Pt| ≤ μ Pn`.
+/// jamais ; le frottement reste dans le cône `|Pt| ≤ μ Pn`. Les passages sont
+/// accélérés par un gradient conjugué non lisse ([`Conjugate`]).
 ///
 /// S'arrête quand plus aucune vitesse ne change de plus de `tolerance` ;
 /// retourne le dernier plus grand changement.
@@ -717,7 +705,9 @@ impl Factor {
 }
 
 /// Au plus `limit` passages, jusqu'à ce que rien ne change de plus de
-/// `tolerance` ; retourne le dernier plus grand changement.
+/// `tolerance` ; retourne le dernier plus grand changement. Chaque passage sauf
+/// le dernier est suivi du pas de [`Conjugate`], avec un coefficient par groupe :
+/// un groupe donne les mêmes bits seul ou avec d'autres.
 fn passes(
     solids: &mut [Solid],
     constraints: &mut [Constraint],
@@ -725,14 +715,157 @@ fn passes(
     tolerance: f64,
     limit: usize,
 ) -> f64 {
+    let ranks: Vec<usize> = (0..constraints.len()).collect();
+    let group = groups(solids, constraints);
+    let count = group.iter().map(|&g| g + 1).max().unwrap_or(0);
+    let mut conjugate = Conjugate::new(count);
     let mut change = 0.0;
     for pass in 0..limit {
-        change = pass_once(solids, constraints, prepared, pass);
-        if change <= tolerance {
+        conjugate.record(constraints, &ranks);
+        change = pass_once(solids, constraints, prepared);
+        if change <= tolerance || pass + 1 == limit {
             break;
         }
+        conjugate.step(solids, constraints, &ranks, |k| group[k]);
     }
     change
+}
+
+/// Gradient conjugué non lisse de type Fletcher-Reeves (Silcowitz-Hansen,
+/// Niebe, Erleben 2010, section 4) : un passage de Gauss-Seidel projeté donne le
+/// résidu `r = λ_après − λ_avant` ; avec `β = ‖r‖² / ‖r_précédent‖²`, on ajoute
+/// `β p` aux impulsions, puis `p ← β p + r`. Si `β > 1`, l'écart grandit : la
+/// direction repart de zéro. Pas entier, sans recherche linéaire (les auteurs
+/// n'y ont rien gagné).
+///
+/// Écart à l'article : après le pas ajouté, la poussée est ramenée à `≥ 0` et le
+/// frottement dans le cône. L'article raisonne sur des bornes en boîte, affines
+/// en `λ` ; le cône ne l'est pas, et sans projection un choc contre une pile
+/// endormie transmettait `7 %` de quantité de mouvement en moins.
+///
+/// Impulsions et vitesses restent liées : le pas ajouté est appliqué aux corps.
+struct Conjugate {
+    /// Impulsions avant le passage, puis résidu du passage.
+    before: Vec<(f64, DVec3)>,
+    direction: Vec<(f64, DVec3)>,
+    /// `‖r‖²` du passage précédent et du dernier, par groupe.
+    previous: Vec<f64>,
+    norm: Vec<f64>,
+    fresh: bool,
+}
+
+impl Conjugate {
+    fn new(groups: usize) -> Self {
+        Self {
+            before: Vec::new(),
+            direction: Vec::new(),
+            previous: vec![0.0; groups],
+            norm: vec![0.0; groups],
+            fresh: true,
+        }
+    }
+
+    /// La direction repart de zéro (l'ensemble des contraintes a changé).
+    fn restart(&mut self) {
+        self.fresh = true;
+    }
+
+    /// Retient les impulsions des contraintes `ranks` avant un passage.
+    fn record(&mut self, constraints: &[Constraint], ranks: &[usize]) {
+        self.before.clear();
+        self.before.extend(
+            ranks
+                .iter()
+                .map(|&i| (constraints[i].push, constraints[i].drag)),
+        );
+    }
+
+    /// Pas ajouté après un passage sur les mêmes `ranks` ; `group(k)` donne le
+    /// groupe de la `k`-ième.
+    fn step(
+        &mut self,
+        solids: &mut [Solid],
+        constraints: &mut [Constraint],
+        ranks: &[usize],
+        group: impl Fn(usize) -> usize,
+    ) {
+        self.norm.iter_mut().for_each(|n| *n = 0.0);
+        for (k, (&i, before)) in ranks.iter().zip(&mut self.before).enumerate() {
+            let c = &constraints[i];
+            let r = (c.push - before.0, c.drag - before.1);
+            self.norm[group(k)] += r.0 * r.0 + r.1.length_squared();
+            *before = r;
+        }
+        if self.fresh {
+            self.direction.clone_from(&self.before);
+            self.fresh = false;
+        } else {
+            let directions = self.direction.iter_mut().zip(&self.before);
+            for (k, (&i, (p, r))) in ranks.iter().zip(directions).enumerate() {
+                let g = group(k);
+                if self.previous[g] <= 0.0 || self.norm[g] > self.previous[g] {
+                    *p = (0.0, DVec3::ZERO);
+                    continue;
+                }
+                let beta = self.norm[g] / self.previous[g];
+                let c = &mut constraints[i];
+                let push = (c.push + beta * p.0).max(0.0);
+                let drag = (c.drag + beta * p.1).clamp_length_max(c.friction * push);
+                let (normal, tangent) = (push - c.push, drag - c.drag);
+                c.push = push;
+                c.drag = drag;
+                c.apply(solids, c.normal * normal + tangent);
+                *p = (normal + r.0, tangent + r.1);
+            }
+        }
+        self.previous.clone_from(&self.norm);
+    }
+}
+
+/// Recherche de la racine d'un corps, avec raccourcissement des chemins.
+fn root(parents: &mut [usize], mut body: usize) -> usize {
+    while parents[body] != body {
+        parents[body] = parents[parents[body]];
+        body = parents[body];
+    }
+    body
+}
+
+/// Racine de chaque corps : deux corps mobiles reliés par une contrainte ont la
+/// même. Un corps fixe ne relie rien.
+fn roots(solids: &[Solid], constraints: &[Constraint]) -> Vec<usize> {
+    let movable = |body: usize| solids[body].inverse_mass > 0.0;
+    let mut parents: Vec<usize> = (0..solids.len()).collect();
+    for c in constraints {
+        if movable(c.a) && movable(c.b) {
+            let (a, b) = (root(&mut parents, c.a), root(&mut parents, c.b));
+            parents[a] = b;
+        }
+    }
+    parents
+}
+
+/// Numéro de groupe de chaque contrainte, dans l'ordre d'apparition.
+fn groups(solids: &[Solid], constraints: &[Constraint]) -> Vec<usize> {
+    let mut parents = roots(solids, constraints);
+    let mut number = vec![usize::MAX; solids.len()];
+    let mut next = 0;
+    constraints
+        .iter()
+        .map(|c| {
+            let moving = if solids[c.a].inverse_mass > 0.0 {
+                c.a
+            } else {
+                c.b
+            };
+            let head = root(&mut parents, moving);
+            if number[head] == usize::MAX {
+                number[head] = next;
+                next += 1;
+            }
+            number[head]
+        })
+        .collect()
 }
 
 /// Contacts reliés par des corps mobiles, avec leur copie de ces corps.
@@ -764,21 +897,8 @@ impl Island {
 /// Découpe en groupes. Un corps fixe ne relie rien : aucune
 /// impulsion ne le fait bouger.
 fn islands(solids: &[Solid], constraints: &[Constraint], prepared: &[Prepared]) -> Vec<Island> {
-    fn root(parents: &mut [usize], mut body: usize) -> usize {
-        while parents[body] != body {
-            parents[body] = parents[parents[body]];
-            body = parents[body];
-        }
-        body
-    }
     let movable = |body: usize| solids[body].inverse_mass > 0.0;
-    let mut parents: Vec<usize> = (0..solids.len()).collect();
-    for c in constraints {
-        if movable(c.a) && movable(c.b) {
-            let (a, b) = (root(&mut parents, c.a), root(&mut parents, c.b));
-            parents[a] = b;
-        }
-    }
+    let mut parents = roots(solids, constraints);
 
     let mut islands: Vec<Island> = Vec::new();
     // Îlot de chaque racine, et rang local de chaque corps dans chaque îlot.
@@ -826,7 +946,9 @@ const SHARED: usize = 64;
 ///
 /// - Seuls les contacts **utiles** sont parcourus : ceux qui poussent ou sont
 ///   violés. Tous sont réexaminés tous les [`REVIEW`] passages.
-/// - Ils sont parcourus **de proche en proche** à partir du décor fixe.
+/// - Ils sont parcourus **de proche en proche** à partir du décor fixe, avec le
+///   pas de [`Conjugate`] après chaque passage ; sa direction repart de zéro
+///   quand l'examen change l'ensemble parcouru.
 /// - Arrêt quand, sur **tous** les contacts, ni l'approche en trop ni, là où
 ///   l'on pousse, la séparation en trop ne dépassent `accuracy` (m/s), ou après
 ///   `limit` passages.
@@ -902,9 +1024,15 @@ fn useful(
     limit: usize,
 ) -> f64 {
     let order = from_ground(solids, constraints);
-    let mut active = Vec::with_capacity(order.len());
+    let mut active: Vec<usize> = Vec::with_capacity(order.len());
+    let mut kept: Vec<usize> = Vec::with_capacity(order.len());
+    let mut conjugate = Conjugate::new(1);
     for pass in 0..=limit {
+        if pass > 0 {
+            conjugate.step(solids, constraints, &active, |_| 0);
+        }
         if pass % REVIEW == 0 || pass == limit {
+            kept.clone_from(&active);
             active.clear();
             let (mut lack, mut excess) = (0.0_f64, 0.0_f64);
             for &index in &order {
@@ -921,14 +1049,12 @@ fn useful(
             if (lack <= accuracy && excess <= accuracy) || pass == limit {
                 return lack;
             }
+            if kept != active {
+                conjugate.restart();
+            }
         }
-        let count = active.len();
-        for step in 0..count {
-            let index = active[if pass.is_multiple_of(2) {
-                step
-            } else {
-                count - 1 - step
-            }];
+        conjugate.record(constraints, &active);
+        for &index in &active {
             let c = &mut constraints[index];
             let values = &prepared[index];
             let relative = c.relative(solids).dot(c.normal);
@@ -988,6 +1114,35 @@ mod tests {
     /// Piles indépendantes de corps tombant sur un même sol fixe, de masses très
     /// différentes et avec frottement : assez longues à résoudre pour être
     /// réparties.
+    /// Le pas de [`Conjugate`] fait mieux que Gauss-Seidel seul à nombre de
+    /// passages égal, sans quitter les bornes (poussée `≥ 0`, cône).
+    #[test]
+    fn the_conjugate_step_converges_faster_than_gauss_seidel() {
+        let missing = |solids: &[Solid], constraints: &[Constraint]| {
+            constraints
+                .iter()
+                .map(|c| c.target - c.relative(solids).dot(c.normal))
+                .fold(0.0, f64::max)
+        };
+        for friction in [0.0, 0.5] {
+            let (mut plain, mut alone) = piles(&[12], friction);
+            let prepared: Vec<Prepared> = alone.iter().map(|c| c.prepare(&plain)).collect();
+            for _ in 0..300 {
+                pass_once(&mut plain, &mut alone, &prepared);
+            }
+            let (mut solids, mut constraints) = piles(&[12], friction);
+            passes(&mut solids, &mut constraints, &prepared, 0.0, 300);
+            let (slow, fast) = (missing(&plain, &alone), missing(&solids, &constraints));
+            // Mesuré : `0,42 → 8,0e-4 m/s` sans frottement, `0,42 → 2,6e-3` avec.
+            assert!(fast <= 0.01 * slow, "{friction} : {fast} pour {slow}");
+            assert!(
+                constraints
+                    .iter()
+                    .all(|c| c.push >= 0.0 && c.drag.length() <= c.friction * c.push + 1e-12)
+            );
+        }
+    }
+
     fn piles(heights: &[usize], friction: f64) -> (Vec<Solid>, Vec<Constraint>) {
         let collider = Collider::new(Arc::new(Sphere::new(0.5).unwrap()), 0.0)
             .unwrap()

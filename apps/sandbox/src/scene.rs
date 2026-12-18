@@ -1422,8 +1422,14 @@ mod tests {
         let (eye, direction) = look_at(target);
         let pending = scene.prepare(&heavy, eye, direction).unwrap();
         scene.confirm(pending.unwrap()).unwrap();
-        run(&mut scene, 240);
-        assert!(scene.take_broken().is_some_and(|b| b.starts_with("CASSE")));
+        // La dalle fendue, la cale peut céder ensuite : chaque rupture est lue
+        // au pas où elle a lieu.
+        let mut cracked = false;
+        for _ in 0..240 {
+            scene.step().unwrap();
+            cracked |= scene.take_broken().is_some_and(|b| b.starts_with("CASSE"));
+        }
+        assert!(cracked);
     }
 
     /// Le joueur marche vers `+x` contre le bloc témoin ; distance parcourue par

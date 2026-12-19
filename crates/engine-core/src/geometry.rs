@@ -204,8 +204,9 @@ fn gjk(support: &impl Fn(DVec3) -> DVec3, offset: DVec3, size: f64) -> Result<DV
 /// l'emportaient, GJK ne progresserait plus et s'arrêterait sur `closest` de
 /// toute façon (propriété du sous-algorithme de Johnson : Gilbert, Johnson et
 /// Keerthi 1988). Mesuré le 19 décembre 2026 : sous-algorithme 34 % et GJK
-/// 24 % plus rapides sur l'effondrement d'un mur de béton, résultats identiques
-/// au bit près sur tout le banc.
+/// 24 % plus rapides sur l'effondrement d'un mur de béton. Pas identique au bit
+/// près : l'empreinte d'un tas du banc change à l'arrondi (scène chaotique), ses
+/// grandeurs physiques non ; les autres empreintes du banc sont inchangées.
 fn nearest_on_simplex(simplex: &Simplex) -> (DVec3, Simplex) {
     let mut best: Option<(DVec3, Simplex)> = None;
     let newest = 1_u32 << (simplex.count - 1);

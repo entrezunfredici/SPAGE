@@ -23,6 +23,7 @@
 | [ADR 0019 — Fixations, efforts et rupture](design/adr/0019-structures.md) | Acceptée, révisable |
 | [ADR 0020 — Articulations et résolution exacte des piles](design/adr/0020-joints-and-solver.md) | Acceptée |
 | [ADR 0021 — Calcul parallèle dans le cœur](design/adr/0021-compute-in-the-core.md) | Acceptée, révisable |
+| [ADR 0023 — Le GPU pour la physique](design/adr/0023-gpu-for-physics.md) | Proposée, à valider |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

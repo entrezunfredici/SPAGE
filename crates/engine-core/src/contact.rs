@@ -14,7 +14,7 @@ use glam::{DMat3, DQuat, DVec3};
 use crate::geometry::{self, Bounds, Piece};
 use crate::manifold::manifold;
 use crate::memo::Gaps;
-use crate::rotation::Spin;
+use crate::rotation::{Spin, world_inverse};
 use crate::solver::{Constraint, ITERATIONS, Solid, iterate, iterate_useful, rebound};
 use crate::{BodyId, Shape, SimulationError};
 
@@ -573,12 +573,19 @@ pub(crate) fn solve(
         .zip(&restarted)
         .map(|(&time, &again)| if again { None } else { time })
         .collect();
+    let oriented: Vec<DQuat> = jam
+        .oriented
+        .iter()
+        .zip(&restarted)
+        .zip(solids.iter())
+        .map(|((&turned, &again), s)| if again { s.orientation } else { turned })
+        .collect();
     settle(
         &items,
         solids,
-        &last,
+        (&last, &oriented),
         (&radii, &gained),
-        time_step,
+        (time_step, iterations),
         gaps,
         log,
     );
@@ -769,6 +776,30 @@ struct Track {
     impacts: u32,
     arrested: bool,
     version: u32,
+    /// Moment cinétique (monde) depuis `time`.
+    momentum: DVec3,
+    /// Corps non sphérique : inverse de l'inertie dans son repère, et celle du
+    /// monde au début du pas. `None` pour une inertie isotrope, où la vitesse
+    /// angulaire est constante entre deux chocs.
+    body: Option<(DMat3, DMat3)>,
+    /// Orientation dans laquelle l'inertie du corps est exprimée en ce moment.
+    frame: DQuat,
+}
+
+/// Plus grand angle (rad) d'un morceau de rotation sans couple suivie par le
+/// balayage.
+const TURN_PIECE: f64 = 0.05;
+
+/// Inertie non isotrope : sans couple, la vitesse angulaire change avec
+/// l'orientation.
+fn anisotropic(inverse_inertia: DMat3) -> bool {
+    let trace = inverse_inertia.x_axis.x + inverse_inertia.y_axis.y + inverse_inertia.z_axis.z;
+    let spread = inverse_inertia - DMat3::from_diagonal(DVec3::splat(trace / 3.0));
+    inverse_inertia.determinant() != 0.0
+        && spread
+            .to_cols_array()
+            .iter()
+            .any(|v| v.abs() > 1e-12 * trace)
 }
 
 impl Track {
@@ -777,16 +808,64 @@ impl Track {
     }
 
     /// Orientation à l'instant `time` du pas (de 0 à 1), `h` la durée du pas :
-    /// vitesse angulaire constante entre deux chocs.
+    /// rotation sans couple entre deux chocs, à moment cinétique constant
+    /// (point milieu implicite de [`Spin::turn`] pour un corps non sphérique ;
+    /// vitesse angulaire constante, exacte, sinon).
     fn turned(&self, time: f64, h: f64) -> DQuat {
-        (DQuat::from_scaled_axis(self.angular * ((time - self.time) * h)) * self.orientation)
-            .normalize()
+        match self.body {
+            Some((inverse_inertia, _)) => {
+                let mut spin = Spin {
+                    orientation: self.orientation,
+                    momentum: self.momentum,
+                    inverse_inertia,
+                };
+                // Le point milieu n'est précis que par petits angles : d'un
+                // seul coup, la rotation de Cayley plafonne sous le demi-tour
+                // (un tétraèdre à 549 rad/s ne ramenait plus son coin).
+                let span = (time - self.time) * h;
+                let pieces = (self.rate() * span / TURN_PIECE).ceil().clamp(1.0, 4096.0);
+                for _ in 0..pieces as usize {
+                    spin.turn(span / pieces);
+                }
+                spin.orientation
+            }
+            None => (DQuat::from_scaled_axis(self.angular * ((time - self.time) * h))
+                * self.orientation)
+                .normalize(),
+        }
+    }
+
+    /// Vitesse angulaire à l'instant `time`.
+    fn angular_at(&self, time: f64, h: f64) -> DVec3 {
+        match self.body {
+            Some((inverse_inertia, _)) => {
+                world_inverse(self.turned(time, h), inverse_inertia) * self.momentum
+            }
+            None => self.angular,
+        }
+    }
+
+    /// Borne de `|ω|` jusqu'à la fin du pas : `|L|` fois la plus grande valeur
+    /// propre de `I⁻¹` (bornée par la plus grande somme de ligne) pour un corps
+    /// non sphérique, dont la vitesse angulaire varie.
+    fn rate(&self) -> f64 {
+        match self.body {
+            Some((inverse_inertia, _)) => {
+                let rows = inverse_inertia.transpose();
+                let largest = [rows.x_axis, rows.y_axis, rows.z_axis]
+                    .iter()
+                    .map(|row| row.abs().element_sum())
+                    .fold(0.0, f64::max);
+                self.momentum.length() * largest
+            }
+            None => self.angular.length(),
+        }
     }
 
     /// Déplacement possible d'un point à `radius` du centre, dû à la rotation
     /// depuis le début du pas jusqu'à sa fin : jamais plus de `2 radius`.
     fn spread(&self, h: f64, radius: f64) -> f64 {
-        (radius * (self.angle + self.angular.length() * (1.0 - self.time) * h)).min(2.0 * radius)
+        (radius * (self.angle + self.rate() * (1.0 - self.time) * h)).min(2.0 * radius)
     }
 }
 
@@ -852,8 +931,7 @@ fn predict(
     };
     let motion = (a.motion - b.motion) * remaining;
     // Déplacement des points dû à la rotation, sur le reste du pas.
-    let spins =
-        (a.angular.length() * radii[p.body] + b.angular.length() * radii[q.body]) * remaining * h;
+    let spins = (a.rate() * radii[p.body] + b.rate() * radii[q.body]) * remaining * h;
     // Aucun point ne se rapproche plus vite que `|Δx| + spins` : en dessous du
     // seuil d'un appui, aucune branche ne peut trouver de choc.
     if motion.length() + spins <= slack {
@@ -873,42 +951,76 @@ fn predict(
                 q.at(b.at(time), b.turned(time, h)),
             )
         };
+        // Borne plus serrée : la distance reste au moins égale à la séparation
+        // selon la normale `n` du début du saut, et un point qui tourne ne se
+        // rapproche selon `n` qu'à `|n × ω| r`, constant puisque `ω` l'est.
+        // Un cube qui tourne à plat sur le sol ne compte donc plus comme un
+        // rapprochement. Pour un corps non sphérique, `ω` varie : `|ω|` au plus.
+        let turning = |track: &Track, normal: DVec3| match track.body {
+            Some(_) => track.rate(),
+            None => track.angular.cross(normal).length(),
+        };
+        let rate = |normal: DVec3| {
+            (-normal.dot(motion)).max(0.0)
+                + (turning(a, normal) * radii[p.body] + turning(b, normal) * radii[q.body])
+                    * remaining
+                    * h
+        };
         let tolerance = 1e-6 * scale;
-        let (first_a, first_b) = at(0.0);
-        let mut gap = geometry::gap(first_a, first_b)?;
-        // Déjà au contact, l'avancée ne progresse plus : choc tout de suite si
-        // un point approche plus vite qu'un appui, rotation comprise. `collide`
-        // retient alors tous les points atteints avant la fin du pas.
-        if gap.distance <= tolerance {
-            let found = manifold(gap, first_a, first_b, tolerance + motion.length() + spins)?;
+        // Au contact (`u` atteint), l'avancée ne progresse plus : choc à cet
+        // instant si un point approche plus vite qu'un appui, rotation
+        // comprise. `collide` retient alors tous les points atteints avant la
+        // fin du pas.
+        let touch = |u: f64, gap: geometry::Gap, (on_a, on_b): (Piece<'_>, Piece<'_>)| {
+            let time = now + u * remaining;
+            let left = (1.0 - u) * remaining;
+            let found = manifold(
+                gap,
+                on_a,
+                on_b,
+                tolerance + gap.distance + (motion.length() + spins) * (1.0 - u),
+            )?;
+            let (center_a, center_b) = (a.at(time), b.at(time));
             let (speed_a, speed_b) = (a.motion / h, b.motion / h);
+            let (spin_a, spin_b) = (a.angular_at(time, h), b.angular_at(time, h));
             let hit = found.points.iter().any(|point| {
-                let relative = speed_a + a.angular.cross(point.position - from_a)
+                let relative = speed_a + spin_a.cross(point.position - center_a)
                     - speed_b
-                    - b.angular.cross(point.position - from_b);
-                let approach = -found.normal.dot(relative) * remaining * h;
-                approach > slack && point.gap <= approach + tolerance
+                    - spin_b.cross(point.position - center_b);
+                let approach = -found.normal.dot(relative) * left * h;
+                approach > slack * (1.0 - u) && point.gap <= approach + tolerance
             });
-            return hit.then_some(Event {
-                time: now,
+            hit.then_some(Event {
+                time,
                 pair,
                 versions: (a.version, b.version),
-            });
+            })
+        };
+        let first = at(0.0);
+        let mut gap = geometry::gap(first.0, first.1)?;
+        if gap.distance <= tolerance {
+            return touch(0.0, gap, first);
         }
         let mut u = 0.0;
         for _ in 0..ADVANCES {
-            let rate = (-gap.normal.dot(motion)).max(0.0) + spins;
-            u += gap.distance / rate;
+            u += gap.distance / rate(gap.normal);
             if u >= 1.0 {
                 return None;
             }
-            let (moved_a, moved_b) = at(u);
-            gap = geometry::gap(moved_a, moved_b)?;
+            let moved = at(u);
+            gap = geometry::gap(moved.0, moved.1)?;
             if gap.distance <= tolerance {
                 break;
             }
+            // Les corps glissent ou tournent l'un contre l'autre sans se
+            // rapprocher : les sauts ne finiraient pas le pas dans le budget.
+            // Même verdict qu'au contact, à cet instant ; un contact plus tardif
+            // est repris par `settle`.
+            if gap.distance * ADVANCES as f64 <= rate(gap.normal) * (1.0 - u) {
+                return touch(u, gap, moved);
+            }
         }
-        if (-gap.normal.dot(motion)).max(0.0) + spins <= slack {
+        if rate(gap.normal) <= slack {
             return None;
         }
         u
@@ -1045,6 +1157,19 @@ fn sweep(
             impacts: 0,
             arrested: false,
             version: 0,
+            momentum: if s.inverse_inertia.determinant() != 0.0 {
+                s.inverse_inertia.inverse() * s.angular
+            } else {
+                DVec3::ZERO
+            },
+            body: anisotropic(s.inverse_inertia).then(|| {
+                let axes = DMat3::from_quat(s.orientation);
+                (
+                    axes.transpose() * s.inverse_inertia * axes,
+                    s.inverse_inertia,
+                )
+            }),
+            frame: s.orientation,
         })
         .collect();
     let boxes: Vec<Bounds> = items
@@ -1083,6 +1208,7 @@ fn sweep(
         arrested: vec![false; solids.len()],
         last: vec![None; solids.len()],
         impacts: Vec::new(),
+        oriented: Vec::new(),
     };
     while let Some(Reverse(event)) = queue.pop() {
         let (p, q) = (items[event.pair.0], items[event.pair.1]);
@@ -1094,9 +1220,18 @@ fn sweep(
         for body in [a, b] {
             let track = &mut tracks[body];
             track.orientation = track.turned(now, time_step);
-            track.angle += track.angular.length() * (now - track.time) * time_step;
+            track.angle += track.rate() * (now - track.time) * time_step;
             track.position = track.at(now);
             track.time = now;
+            // L'impulsion d'un corps non sphérique est calculée avec son
+            // inertie et sa vitesse angulaire à l'instant du choc.
+            if let Some((inverse_inertia, _)) = track.body {
+                let solid = &mut solids[body];
+                solid.inverse_inertia = world_inverse(track.orientation, inverse_inertia);
+                solid.angular = solid.inverse_inertia * track.momentum;
+                track.angular = solid.angular;
+                track.frame = track.orientation;
+            }
         }
         let centers = (tracks[a].position, tracks[b].position);
         let pieces = (
@@ -1122,6 +1257,10 @@ fn sweep(
             if solids[body].angular != tracks[body].angular {
                 tracks[body].angular = solids[body].angular;
                 tracks[body].rotated = true;
+                if tracks[body].body.is_some() {
+                    tracks[body].momentum =
+                        solids[body].inverse_inertia.inverse() * solids[body].angular;
+                }
             }
         }
         if solids[a].inverse_mass > 0.0 && solids[b].inverse_mass > 0.0 {
@@ -1151,6 +1290,7 @@ fn sweep(
             // sans fin, contre ses voisins arrêtés.
             if track.arrested {
                 track.angular = DVec3::ZERO;
+                track.momentum = DVec3::ZERO;
             }
             track.version += 1;
         }
@@ -1198,6 +1338,14 @@ fn sweep(
     }
 
     for (solid, track) in solids.iter_mut().zip(&tracks) {
+        // Retour au repère du début du pas, à moment cinétique égal.
+        if let Some((_, start)) = track.body
+            && solid.inverse_inertia != start
+        {
+            let momentum = solid.inverse_inertia.inverse() * solid.angular;
+            solid.inverse_inertia = start;
+            solid.angular = start * momentum;
+        }
         if track.impacts > 0 {
             solid.end = if track.arrested {
                 track.position
@@ -1214,6 +1362,7 @@ fn sweep(
         .iter()
         .map(|track| (track.impacts > 0).then_some(track.time))
         .collect();
+    jam.oriented = tracks.iter().map(|track| track.orientation).collect();
     jam
 }
 
@@ -1232,9 +1381,9 @@ fn sweep(
 fn settle(
     items: &[Item<'_>],
     solids: &mut [Solid],
-    last: &[Option<f64>],
+    (last, oriented): (&[Option<f64>], &[DQuat]),
     (radii, gained): (&[f64], &[f64]),
-    time_step: f64,
+    (time_step, iterations): (f64, usize),
     gaps: &mut Gaps,
     log: &mut Log,
 ) {
@@ -1251,44 +1400,57 @@ fn settle(
             })
         })
         .collect();
-    // Orientation au dernier choc : la rotation du reste du pas en repart.
-    let lasts: Vec<DQuat> = solids
-        .iter()
-        .zip(&turned)
-        .zip(&spans)
-        .map(|((s, &end), &span)| (DQuat::from_scaled_axis(-s.angular * span) * end).normalize())
-        .collect();
-    // Les impulsions sont calculées avec l'inertie de cette orientation, à
-    // moment cinétique égal ; la rotation sans couple qui suit conserve alors
-    // exactement leur énergie de rotation, même pour un corps non sphérique.
     let starts: Vec<(DMat3, DVec3)> = solids
         .iter()
         .map(|s| (s.inverse_inertia, s.angular))
         .collect();
-    for (s, &last) in solids.iter_mut().zip(&lasts) {
+    // Vitesses, position et orientation de fin, avant cette étape.
+    let mut base: Vec<(DVec3, DVec3, DVec3, DQuat)> = solids
+        .iter()
+        .zip(turned)
+        .map(|(s, turned)| (s.velocity, s.angular, s.end, turned))
+        .collect();
+    // Orientation au dernier choc : la rotation du reste du pas en repart. Les
+    // impulsions sont calculées avec l'inertie de cette orientation, à moment
+    // cinétique égal ; la rotation sans couple qui suit conserve alors
+    // exactement leur énergie de rotation, même pour un corps non sphérique.
+    // Seuls les corps repris par cette étape sont convertis : la conversion de
+    // tous coûtait un tiers de l'étape dans une scène calme (mesuré).
+    let mut lasts: Vec<Option<DQuat>> = vec![None; solids.len()];
+    let mut frame = |solids: &mut [Solid], base: &mut [(DVec3, DVec3, DVec3, DQuat)], i: usize| {
+        if lasts[i].is_some() {
+            return;
+        }
+        let s = &mut solids[i];
+        // Un corps non sphérique ne tourne pas à vitesse angulaire constante :
+        // son orientation au dernier choc vient du balayage.
+        let last = if anisotropic(s.inverse_inertia) {
+            oriented[i]
+        } else {
+            (DQuat::from_scaled_axis(-s.angular * spans[i]) * base[i].3).normalize()
+        };
+        lasts[i] = Some(last);
         if s.inverse_inertia.determinant() != 0.0 {
             let rotation = DMat3::from_quat(last * s.orientation.conjugate());
             let momentum = s.inverse_inertia.inverse() * s.angular;
             s.inverse_inertia = rotation * s.inverse_inertia * rotation.transpose();
             s.angular = s.inverse_inertia * momentum;
+            base[i].1 = s.angular;
         }
-    }
-    // Vitesses, position et orientation de fin, avant cette étape.
-    let base: Vec<(DVec3, DVec3, DVec3, DQuat)> = solids
-        .iter()
-        .zip(turned)
-        .map(|(s, turned)| (s.velocity, s.angular, s.end, turned))
-        .collect();
+    };
     // Part des vitesses due aux rebonds : l'instant du choc n'est pas connu,
     // il est pris en fin de pas, où le rebond ne déplace encore rien. Placé
     // plus tôt, il finirait le corps trop haut et créerait de l'énergie.
     let mut bounced = vec![(DVec3::ZERO, DVec3::ZERO); solids.len()];
     // Position et orientation de fin prévues, pour chercher les recouvrements :
     // la vitesse nouvelle agit sur la durée restante, rebonds exceptés.
-    let ends = |solids: &[Solid], bounced: &[(DVec3, DVec3)]| -> Vec<(DVec3, DQuat)> {
+    let ends = |solids: &[Solid],
+                base: &[(DVec3, DVec3, DVec3, DQuat)],
+                bounced: &[(DVec3, DVec3)]|
+     -> Vec<(DVec3, DQuat)> {
         solids
             .iter()
-            .zip(&base)
+            .zip(base)
             .zip(&spans)
             .zip(bounced)
             .map(
@@ -1313,7 +1475,7 @@ fn settle(
     let mut known = BTreeSet::new();
     // Les vitesses changent : de nouvelles paires peuvent apparaître.
     for _ in 0..4 {
-        let at_end = ends(solids, &bounced);
+        let at_end = ends(solids, &base, &bounced);
         let boxes: Vec<Bounds> = items
             .iter()
             .map(|item| {
@@ -1353,6 +1515,8 @@ fn settle(
                 continue;
             };
             known.insert((first, second));
+            frame(solids, &mut base, a);
+            frame(solids, &mut base, b);
             let span = spans[a].min(spans[b]);
             for point in found.points {
                 let mut c = Constraint::new(
@@ -1386,15 +1550,19 @@ fn settle(
             .map(|s| s.velocity.length())
             .fold(0.0, f64::max)
             .max(1.0);
-        // Même précision que `collide` : un choc élastique doit rendre
-        // toute son énergie.
-        iterate(
-            gaps.compute(),
-            solids,
-            &mut constraints,
-            1e-13 * speed,
-            ITERATIONS,
-        );
+        // Un choc élastique doit rendre toute son énergie : même précision que
+        // `collide`. Sinon, ce sont des appuis : même effort que `rest`. À
+        // pleine précision, un tas de 60 cubes passait ici le double du temps
+        // de tout le reste du pas (mesuré).
+        let (tolerance, limit) = if constraints.iter().any(|c| c.restitution > 0.0) {
+            (1e-13 * speed, ITERATIONS)
+        } else {
+            (
+                1e-8 * gained.iter().copied().fold(0.0, f64::max),
+                iterations,
+            )
+        };
+        iterate(gaps.compute(), solids, &mut constraints, tolerance, limit);
         // Position : chaque point finit au contact. Vitesse : un choc arrête
         // toute l'approche, puis rend la part élastique.
         let stopped: Vec<(DVec3, DVec3)> = solids.iter().map(|s| (s.velocity, s.angular)).collect();
@@ -1432,7 +1600,7 @@ fn settle(
     }
     if !constraints.is_empty() {
         log.record(solids, &constraints, true);
-        let at_end = ends(solids, &bounced);
+        let at_end = ends(solids, &base, &bounced);
         for (i, (s, (end, _))) in solids.iter_mut().zip(at_end).enumerate() {
             let (velocity, angular, _, _) = base[i];
             if s.inverse_mass == 0.0 || (s.velocity == velocity && s.angular == angular) {
@@ -1444,10 +1612,11 @@ fn settle(
             // Tournée à vitesse angulaire constante, un corps non sphérique
             // changerait d'énergie de rotation (`1,9e-4` de l'énergie d'un choc
             // élastique à 100 m/s, mesuré).
-            if s.inverse_inertia.determinant() != 0.0 {
+            // Un corps dont la vitesse a changé a été repris, donc converti.
+            if let Some(last) = lasts[i].filter(|_| s.inverse_inertia.determinant() != 0.0) {
                 let axes = DMat3::from_quat(s.orientation);
                 let mut spin = Spin {
-                    orientation: lasts[i],
+                    orientation: last,
                     momentum: s.inverse_inertia.inverse() * s.angular,
                     inverse_inertia: axes.transpose() * starts[i].0 * axes,
                 };
@@ -1477,6 +1646,9 @@ struct Jam {
     last: Vec<Option<f64>>,
     /// Paires de corps mobiles qui se sont choquées pendant le pas.
     impacts: Vec<(usize, usize)>,
+    /// Orientation de chaque corps à son dernier choc (au début du pas sans
+    /// choc).
+    oriented: Vec<DQuat>,
 }
 
 /// Les contacts trop serrés pour être suivis un par un sont résolus d'un bloc.

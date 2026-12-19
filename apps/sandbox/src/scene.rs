@@ -318,21 +318,25 @@ fn material(name: &str) -> &'static Material {
     Material::named(name).expect("matériau de la table")
 }
 
-/// Pièce du décor, de 1 kg et immobile.
+/// Pièce du décor, en pin plein et immobile. Sa masse suit son volume : à 1 kg
+/// pour toutes, un cube de 40 cm (32 kg en pin) écrasé par un bloc de béton
+/// faisait un rapport de masses de 700 que les solveurs itératifs tenaient mal.
 fn decor(
     position: DVec3,
     form: Form,
     size: DVec3,
     color: [f32; 3],
 ) -> Result<Spawn, SimulationError> {
+    let model = model(form, size, 6)?;
+    let material = material("PIN");
     Ok(Spawn {
         position,
         orientation: DQuat::IDENTITY,
         velocity: DVec3::ZERO,
-        mass: 1.0,
-        model: model(form, size, 6)?,
+        mass: material.density * model.volume,
+        model,
         color,
-        material: material("PIN"),
+        material,
         brush: None,
     })
 }
@@ -709,7 +713,9 @@ impl Scene {
             [0.12, 0.12, 0.14],
         )?;
         spawn.velocity = velocity;
-        spawn.mass = 4.0;
+        // Un boulet de 20 kg (sphère creuse de 30 cm) : il renverse le mur de
+        // cubes de pin de 32 kg, qu'une balle de 4 kg ne pousse que de 6 cm.
+        spawn.mass = 20.0;
         spawn.material = material("ACIER");
         self.add(spawn, &[], Fixing::Resting)
     }

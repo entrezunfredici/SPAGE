@@ -918,6 +918,11 @@ impl Simulation {
 
         // Moment cinétique avant les contacts, pour ne reporter que leur effet.
         let before: Vec<DVec3> = solids.iter().map(|s| s.angular).collect();
+        // Direction des forces extérieures du pas, pour la séparation.
+        let pulls: Vec<DVec3> = solids
+            .iter()
+            .map(|s| (s.velocity - s.previous).normalize_or_zero())
+            .collect();
         if !solids.is_empty() {
             cache = contact::solve(
                 &mut solids,
@@ -965,7 +970,8 @@ impl Simulation {
             self.close_pins(&mut solids, next, &owners);
             let rounds = if self.pins.is_empty() { 1 } else { PIN_ROUNDS };
             for round in 0..rounds {
-                if !contact::separate(&mut solids, self.effort, gaps) && round + 1 == rounds {
+                if !contact::separate(&mut solids, &pulls, self.effort, gaps) && round + 1 == rounds
+                {
                     report.unconverged_steps += 1;
                 }
                 if !self.pins.is_empty() {

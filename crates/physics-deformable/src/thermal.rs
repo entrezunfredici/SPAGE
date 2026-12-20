@@ -126,6 +126,31 @@ impl Solid {
         self.incidence.gather(&self.compute, &parts, out);
     }
 
+    /// Pas thermique **avec rappel de la dilatation** : conduit la chaleur
+    /// ([`Self::conduct_heat`]) puis met à jour dilatation et module de chaque élément
+    /// ([`Self::set_temperatures`]) aux nouvelles températures, sans que l'appelant
+    /// ait à y penser. Les pas mécaniques qui suivent voient la température actuelle.
+    ///
+    /// La masse reste celle du maillage au repos : elle se conserve quand le solide se
+    /// dilate, donc `ρ(T) = ρ₀ / s³` en découle sans modèle de plus. Une erreur laisse
+    /// `temperatures` et le solide inchangés.
+    pub fn heat_step(
+        &mut self,
+        temperatures: &mut [f64],
+        reference: f64,
+        heat: &[f64],
+        fixed: &[(usize, f64)],
+        time_step: f64,
+    ) -> Result<(), DeformableError> {
+        let before = temperatures.to_vec();
+        self.conduct_heat(temperatures, heat, fixed, time_step)?;
+        if let Err(error) = self.set_temperatures(temperatures, reference) {
+            temperatures.copy_from_slice(&before);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Avance les températures `temperatures` (K) d'un pas `time_step` (s) par
     /// Euler implicite : `(C/h + K_T) T' = (C/h) T + q`, où `heat` est la
     /// puissance injectée en chaque sommet (W). Les sommets de `fixed` sont

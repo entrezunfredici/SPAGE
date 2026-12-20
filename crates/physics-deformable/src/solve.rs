@@ -58,6 +58,10 @@ pub struct Solid {
     pub(crate) face_smoothing: f64,
 }
 
+/// Pas de Newton (relatif à la taille) sous lequel un pas qui ne diminue plus est
+/// du bruit d'arrondi, pas de la non-convergence.
+const NOISE_STEP: f64 = 1e-9;
+
 /// Préconditionneur de Jacobi du gradient conjugué.
 const PRECONDITION: bool = true;
 
@@ -502,6 +506,7 @@ impl Solid {
         let mut residual = vec![DVec3::ZERO; n];
         let mut last_force = vec![DVec3::ZERO; n];
         let mut converged = false;
+        let mut last_size = f64::INFINITY;
         for _ in 0..STEP_NEWTON_LIMIT {
             let rotations = element::forces(
                 &self.elements,
@@ -584,10 +589,18 @@ impl Solid {
             for (p, d) in x.iter_mut().zip(&step) {
                 *p += *d;
             }
-            if size <= self.tolerance.0 * extent {
+            // Plancher d'arrondi : un système raide ne laisse pas descendre le pas sous
+            // `~1e-13 × étendue`. Deux pas qui ne diminuent plus (rapport `≥ 1/2`) tous
+            // deux sous `NOISE_STEP × étendue` tournent autour de la solution.
+            if size <= self.tolerance.0 * extent
+                || (size <= NOISE_STEP * extent
+                    && last_size <= NOISE_STEP * extent
+                    && size >= 0.5 * last_size)
+            {
                 converged = true;
                 break;
             }
+            last_size = size;
         }
         if !converged {
             return Err(DeformableError::NotConverged("pas de temps"));

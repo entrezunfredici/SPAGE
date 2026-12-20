@@ -257,6 +257,63 @@ fn a_small_sphere_does_not_pass_between_the_sampling_points() {
     assert!(lowest_top < 0.2 - 1e-5, "face intacte : z = {lowest_top}");
 }
 
+/// Plus bas des sommets du dessus d'un bloc `0,4 × 0,4 × 0,2` (mailles de 20 cm) après
+/// 100 pas sous une boule de rayon `radius` enfoncée de `depth` au milieu d'une face.
+fn lowest_top_under_a_small_sphere(radius: f64, depth: f64) -> f64 {
+    let (solid, mut state) = block(DVec3::new(0.4, 0.4, 0.2), (2, 2, 2), 1e6, 0.0);
+    let sphere = Obstacle::Sphere {
+        center: DVec3::new(0.1, 0.1, 0.2 + radius - depth),
+        radius,
+    };
+    let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+        .filter(|&i| state.positions[i].z < 1e-9)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let zero = vec![DVec3::ZERO; state.positions.len()];
+    for _ in 0..100 {
+        solid
+            .step_with_contacts(
+                &mut state,
+                &zero,
+                &fixed,
+                1e-3,
+                Scheme::BackwardEuler,
+                &[sphere],
+                0.0,
+            )
+            .unwrap();
+    }
+    state
+        .positions
+        .iter()
+        .filter(|p| p.z > 0.1)
+        .map(|p| p.z)
+        .fold(f64::MAX, f64::min)
+}
+
+/// Avant le raffinement en arbre, une boule de rayon inférieur à environ `arête / 40`
+/// passait entre les points d'échantillonnage (creux nul sous une boule de 2 mm sur une
+/// maille de 20 cm). La force de pénalité d'une calotte enfoncée de `δ = r / 2`,
+/// `κ π r δ²`, fixe le creux du bloc : le rapport creux / force doit rester le même de
+/// 6 mm à 1 mm de rayon (mesuré : `3,4e-6 m/N` à 10 % près, était `0` sous 3 mm).
+#[test]
+fn a_sphere_a_hundred_times_smaller_than_the_mesh_still_presses_the_solid() {
+    let ratio = |radius: f64| {
+        let low = lowest_top_under_a_small_sphere(radius, radius / 2.0);
+        let force = 5e7 * std::f64::consts::PI * radius * (radius / 2.0).powi(2);
+        (0.2 - low) / force
+    };
+    let reference = ratio(0.006);
+    assert!(reference > 1e-6, "{reference}");
+    for radius in [0.004, 0.002, 0.001] {
+        let r = ratio(radius);
+        assert!(
+            (r / reference - 1.0).abs() <= 0.1,
+            "rayon {radius} : {r:e} contre {reference:e}"
+        );
+    }
+}
+
 /// Force (N) que la boule rigide de rayon 0,1 m, enfoncée de `depth`, exerce sur un
 /// bloc `side × side × thickness` posé (bas bloqué), sans gravité ni frottement ;
 /// `divisions` mailles sur le côté.

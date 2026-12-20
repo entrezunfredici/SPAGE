@@ -1,7 +1,7 @@
 //! Cas « Solides déformables, chaleur » de `.agents/validation/reference-cases.md`.
 
 use glam::DVec3;
-use physics_deformable::{Curve, Material, Solid, TetMesh, Thermal};
+use physics_deformable::{Curve, Material, Scheme, Solid, TetMesh, Thermal};
 
 const LENGTH: f64 = 1.0;
 const T_REF: f64 = 300.0;
@@ -411,4 +411,88 @@ fn constant_curves_give_the_same_result_as_constants() {
         .map(|(x, y)| (x - y).abs())
         .fold(0.0, f64::max);
     assert!(worst <= 1e-9, "{worst} K");
+}
+
+/// Barre entre deux parois à 300 K (encastrée) et 400 K (libre), chauffée par
+/// `heat_step` seul : jamais d'appel direct à `set_temperatures`. Entre deux pas
+/// thermiques, des pas mécaniques d'Euler implicite à grand pas relaxent la barre
+/// vers son équilibre. À l'état stationnaire `T` est linéaire, donc
+/// l'allongement libre vaut `α ∫ (T − T_ref) dx = α · 50 K · L`.
+#[test]
+fn heat_steps_update_the_expansion_seen_by_the_dynamics() {
+    let mut solid = bar(8);
+    let rest = solid.mesh().rest().to_vec();
+    let n = rest.len();
+    let walls: Vec<(usize, f64)> = rest
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            if p.x == 0.0 {
+                Some((i, 300.0))
+            } else if p.x == LENGTH {
+                Some((i, 400.0))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut clamp: Vec<(usize, [bool; 3])> = Vec::new();
+    for (i, p) in rest.iter().enumerate() {
+        if p.x == 0.0 {
+            let mask = match (p.y == 0.0, p.z == 0.0) {
+                (true, true) => [true, true, true],
+                (false, true) => [true, false, true],
+                (true, false) => [true, true, false],
+                (false, false) => [true, false, false],
+            };
+            clamp.push((i, mask));
+        }
+    }
+    let mut state = solid.rest_state();
+    let loads = vec![DVec3::ZERO; n];
+    let mut t = vec![T_REF; n];
+    for _ in 0..30 {
+        solid
+            .heat_step(&mut t, T_REF, &vec![0.0; n], &walls, 10.0 * tau())
+            .unwrap();
+        for _ in 0..3 {
+            solid
+                .step(&mut state, &loads, &clamp, 10.0, Scheme::BackwardEuler)
+                .unwrap();
+        }
+    }
+    for _ in 0..40 {
+        solid
+            .step(&mut state, &loads, &clamp, 100.0, Scheme::BackwardEuler)
+            .unwrap();
+    }
+    let tip: Vec<f64> = rest
+        .iter()
+        .zip(&state.positions)
+        .filter(|(p, _)| p.x == LENGTH)
+        .map(|(p, q)| q.x - p.x)
+        .collect();
+    let mean = tip.iter().sum::<f64>() / tip.len() as f64;
+    let expected = 1.2e-5 * 50.0 * LENGTH;
+    assert!(
+        (mean - expected).abs() <= 2e-3 * expected,
+        "allongement {mean} m contre {expected} m"
+    );
+}
+
+#[test]
+fn a_failed_heat_step_leaves_the_temperatures_and_the_solid_unchanged() {
+    let mut solid = bar(4);
+    let n = solid.mesh().rest().len();
+    let mut t = vec![T_REF; n];
+    let mut heat = vec![0.0; n];
+    heat[0] = 1e3;
+    let before = t.clone();
+    // Référence à 1e6 K : `ε = α (T − T_ref) < −1`, facteur d'étirement négatif. La
+    // conduction a pourtant réussi avant : elle doit être annulée.
+    assert!(solid.heat_step(&mut t, 1e6, &heat, &[], 1.0).is_err());
+    assert_eq!(t, before);
+    // Le solide n'a pas bougé : au repos sans charge, aucune énergie.
+    let rest = solid.rest_state();
+    assert!(solid.energy(&rest.positions).unwrap() <= 1e-9);
 }

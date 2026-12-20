@@ -1,6 +1,6 @@
 # ADR 0023 — Le GPU pour la physique
 
-- **Statut** — proposée, à valider par l'auteur
+- **Statut** — acceptée, révisable (validée par l'auteur le 20 décembre 2026)
 - **Date** — 19 décembre 2026
 
 ## Contexte
@@ -48,7 +48,7 @@ Matériel de développement : Ryzen 7 5800H, carte graphique **intégrée** « A
 - **C. GPU pour le déformable (forces par élément et gradient conjugué)** — candidat le plus naturel, reporté. Calcul régulier par élément, déjà assemblé « par sommet » de façon déterministe (ADR 0021). À reconsidérer quand des blocs de plus de 10⁵ tétraèdres seront nécessaires.
 - **D. Pas de GPU pour la physique pour l'instant ; conditions de reprise écrites** — proposé.
 
-## Décision proposée
+## Décision
 
 Option D.
 

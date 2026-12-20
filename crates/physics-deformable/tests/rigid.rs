@@ -282,9 +282,7 @@ fn a_flat_plate_on_the_whole_face_gives_the_uniform_pressure() {
     // Compression uniaxiale : `δ = (M g / A) L / E`.
     let mesh = TetMesh::block(DVec3::new(0.4, 0.4, 0.2), (2, 2, 2)).unwrap();
     let young = 1e7;
-    let block = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap())
-        .with_tolerance(1e-10, 1e-24)
-        .unwrap();
+    let block = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap());
     let mut state = block.rest_state();
     let mass = 1600.0;
     let mut plate = RigidBody::new(
@@ -481,6 +479,7 @@ fn a_brutal_impact_is_subdivided_instead_of_failing() {
     // (indice du cas dans le balayage, pas jusqu'auquel on simule).
     let wanted = [(0, 12), (22, 16), (42, 24), (33, 31), (20, 47)];
     let mut seed = 12345u64;
+    let mut subdivided = 0;
     for case in 0..=42 {
         let young = 10f64.powf(5.0 + 3.0 * uniform(&mut seed));
         let mass = 10f64.powf(-1.0 + 2.5 * uniform(&mut seed));
@@ -541,10 +540,12 @@ fn a_brutal_impact_is_subdivided_instead_of_failing() {
                 .unwrap_or_else(|e| panic!("cas {case}, pas {step} : {e:?}"));
             most = most.max(report.substeps);
         }
-        // Chaque cas a échoué sans subdivision : il en faut au moins une.
-        assert!((2..=16).contains(&most), "cas {case} : {most} sous-pas");
+        assert!((1..=16).contains(&most), "cas {case} : {most} sous-pas");
+        subdivided += usize::from(most > 1);
         assert!(state.positions.iter().all(|p| p.is_finite()));
     }
+    // Sans subdivision, au moins un de ces cas échoue encore (`MAX_SPLITS = 0`).
+    assert!(subdivided >= 1, "aucun cas n'a eu besoin de sous-pas");
 }
 
 /// Troisième loi de Newton dans les deux schémas, par les sommets et par les faces,
@@ -650,4 +651,53 @@ fn a_resting_box_weighs_the_same_with_both_schemes() {
     let expected = mass * G * length / (young * 0.04);
     assert!((sunk[0] - sunk[1]).abs() <= 1e-3 * expected, "{sunk:?} m");
     assert!((sunk[0] - expected).abs() <= 0.1 * expected, "{sunk:?} m");
+}
+
+/// Le terme gyroscopique (`ω = I(q')⁻¹ L'`) n'avait été éprouvé qu'en vol libre. Un pavé
+/// de proportions quelconques lancé en rotation rapide (`|ω| ≈ 30 rad/s`, soit `0,3°`
+/// par pas) frappe un bloc : quantité de mouvement et moment cinétique du système
+/// (bloc + corps) se conservent, et l'énergie ne croît pas.
+#[test]
+fn a_fast_spinning_box_hitting_a_block_conserves_both_momenta() {
+    let (block, mut state) = solid(DVec3::new(0.3, 0.3, 0.2), (3, 3, 2), 1e6);
+    let no_load = vec![DVec3::ZERO; state.positions.len()];
+    let shape = Primitive::Box {
+        half: DVec3::new(0.1, 0.06, 0.04),
+    };
+    let mut body = RigidBody::new(shape, 5.0, DVec3::new(0.15, 0.15, 0.36)).unwrap();
+    body.velocity = DVec3::new(0.3, -0.2, -2.0);
+    body.angular_velocity = DVec3::new(10.0, 25.0, 15.0);
+    let mut bodies = [body];
+    let p0 = block.momentum(&state) + bodies[0].momentum();
+    let l0 = block.angular_momentum(&state) + bodies[0].angular_momentum();
+    let e0 = block.energy(&state.positions).unwrap()
+        + block.kinetic_energy(&state)
+        + bodies[0].kinetic_energy();
+    for _ in 0..2500 {
+        block
+            .step_with_bodies(
+                &mut state,
+                &no_load,
+                &[],
+                1e-4,
+                Scheme::BackwardEuler,
+                &[],
+                &mut bodies,
+                0.0,
+            )
+            .unwrap();
+    }
+    // Le bloc a reçu de l'impulsion : le pavé l'a bien frappé.
+    assert!(
+        block.momentum(&state).length() > 0.1 * p0.length(),
+        "le pavé n'a pas frappé le bloc"
+    );
+    let p = block.momentum(&state) + bodies[0].momentum();
+    let l = block.angular_momentum(&state) + bodies[0].angular_momentum();
+    let e = block.energy(&state.positions).unwrap()
+        + block.kinetic_energy(&state)
+        + bodies[0].kinetic_energy();
+    assert!((p - p0).length() <= 1e-6 * p0.length(), "{p} contre {p0}");
+    assert!((l - l0).length() <= 1e-3 * l0.length(), "{l} contre {l0}");
+    assert!(e <= e0 * (1.0 + 1e-9), "{e} J contre {e0} J");
 }

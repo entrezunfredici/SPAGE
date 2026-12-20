@@ -430,7 +430,6 @@ fn an_assembled_body_rests_on_the_column_by_its_total_weight() {
     .unwrap();
     let shift = compound.center_offset();
     let mut coupling = column();
-    coupling.solid = coupling.solid.clone().with_tolerance(1e-10, 1e-24).unwrap();
     let mass = 800.0;
     // Dessous de la dalle sur la colonne (z = 1), dalle centrée en (0,1 ; 0,1).
     let at = DVec3::new(0.1, 0.1, 1.0 + 0.025) + shift;

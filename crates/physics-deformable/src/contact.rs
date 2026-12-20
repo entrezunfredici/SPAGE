@@ -351,7 +351,9 @@ const ANDERSON_DEPTH: usize = 8;
 const ANDERSON_BETA: f64 = 0.5;
 
 /// Itération suivante d'un point fixe `x ← x + r(x)` par accélération d'Anderson
-/// (Anderson 1965 ; Walker & Ni 2011) : `x⁺ = x + β r − Σ γⱼ (Δxⱼ + β Δrⱼ)`, `γ`
+/// (D. G. Anderson, *J. ACM* 12(4), 1965, pp. 547–560, DOI 10.1145/321296.321305 ;
+/// H. F. Walker et P. Ni, *SIAM J. Numer. Anal.* 49(4), 2011, pp. 1715–1735,
+/// DOI 10.1137/10078356X : références bibliographiques vérifiées) : `x⁺ = x + β r − Σ γⱼ (Δxⱼ + β Δrⱼ)`, `γ`
 /// minimisant `‖r − Σ γⱼ Δrⱼ‖` (équations normales, régularisées). `history`
 /// garde les `(x, r)` passés.
 fn anderson(history: &mut Vec<(Vec<f64>, Vec<f64>)>, x: &[f64], r: &[f64]) -> Vec<f64> {
@@ -454,48 +456,50 @@ const GAUSS: [[f64; 3]; 3] = [
     [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0],
 ];
 
-/// Subdivisions maximales d'une face près d'un petit objet : `2^MAX_REFINEMENT`
-/// par côté.
-const MAX_REFINEMENT: u32 = 4;
+/// Profondeur maximale de la subdivision d'une face près d'un petit objet : le côté
+/// d'un sous-triangle descend à `côté de la face / 2^MAX_REFINEMENT`.
+const MAX_REFINEMENT: u32 = 9;
 
-/// Niveau de raffinement d'une face de sommets `corners` : un objet plus petit que
-/// l'écart des points de Gauss passerait entre eux. Une face proche d'un obstacle
-/// (à moins de son plus grand côté) est découpée jusqu'à ce que l'écart des points
-/// soit de l'ordre de la taille de l'empreinte de l'obstacle ([`Obstacle::contact_scale`]).
-fn refinement(corners: [DVec3; 3], surfaces: &[Obstacle]) -> u32 {
-    let edge = (corners[1] - corners[0])
-        .length()
-        .max((corners[2] - corners[1]).length())
-        .max((corners[0] - corners[2]).length());
-    let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
-    let mut level = 0;
-    for s in surfaces {
-        let size = s.contact_scale();
-        if size.is_finite() && size > 0.0 && s.signed_distance(centroid).0 < edge {
-            let wanted = (edge / size).log2().ceil().max(0.0) as u32;
-            level = level.max(wanted.min(MAX_REFINEMENT));
+/// Sous-triangles d'une face de sommets `corners`, rendus avec leur profondeur (la
+/// surface d'un sous-triangle est celle de la face divisée par `4^profondeur`).
+/// Subdivision en quadtree : un triangle est coupé en quatre (milieux des côtés) tant
+/// que sa plus grande arête dépasse la taille de l'empreinte d'un obstacle proche
+/// ([`Obstacle::contact_scale`]), « proche » voulant dire à moins d'une arête de son
+/// centre. Seul le voisinage de l'obstacle est raffiné : un objet bien plus petit que
+/// les mailles ne passe plus entre les points de Gauss, pour un coût en `O(profondeur)`
+/// triangles par face et pas en `4^profondeur`.
+fn refine_face(corners: [DVec3; 3], surfaces: &[Obstacle]) -> Vec<([[f64; 3]; 3], u32)> {
+    let bary = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut leaves = Vec::new();
+    let mut stack = vec![(bary, 0u32)];
+    while let Some((triangle, depth)) = stack.pop() {
+        let point = |b: [f64; 3]| corners[0] * b[0] + corners[1] * b[1] + corners[2] * b[2];
+        let p = triangle.map(point);
+        let edge = (p[1] - p[0])
+            .length()
+            .max((p[2] - p[1]).length())
+            .max((p[0] - p[2]).length());
+        let centre = (p[0] + p[1] + p[2]) / 3.0;
+        let split = depth < MAX_REFINEMENT
+            && surfaces.iter().any(|s| {
+                let size = s.contact_scale();
+                size.is_finite() && size > 0.0 && edge > size && s.signed_distance(centre).0 < edge
+            });
+        if !split {
+            leaves.push((triangle, depth));
+            continue;
         }
+        let mid = |i: usize, j: usize| -> [f64; 3] {
+            std::array::from_fn(|k| 0.5 * (triangle[i][k] + triangle[j][k]))
+        };
+        let (ab, bc, ca) = (mid(0, 1), mid(1, 2), mid(2, 0));
+        // Empilé à l'envers pour garder un ordre de sortie fixe (a, b, c, milieu).
+        stack.push(([ab, bc, ca], depth + 1));
+        stack.push(([ca, bc, triangle[2]], depth + 1));
+        stack.push(([ab, triangle[1], bc], depth + 1));
+        stack.push(([triangle[0], ab, ca], depth + 1));
     }
-    level
-}
-
-/// Sous-triangles d'une face coupée en `n × n` : sommets en barycentriques de la
-/// face entière.
-fn sub_triangles(n: usize) -> Vec<[[f64; 3]; 3]> {
-    let point = |i: usize, j: usize| {
-        let (a, b) = (i as f64 / n as f64, j as f64 / n as f64);
-        [1.0 - a - b, a, b]
-    };
-    let mut triangles = Vec::with_capacity(n * n);
-    for i in 0..n {
-        for j in 0..n - i {
-            triangles.push([point(i, j), point(i + 1, j), point(i, j + 1)]);
-            if i + j + 1 < n {
-                triangles.push([point(i + 1, j), point(i + 1, j + 1), point(i, j + 1)]);
-            }
-        }
-    }
-    triangles
+    leaves
 }
 
 impl Solid {
@@ -511,10 +515,9 @@ impl Solid {
         for face in self.samples.as_chunks::<3>().0 {
             let nodes = face[0].nodes;
             let corners = nodes.map(|node| x[node]);
-            let level = refinement(corners, surfaces);
-            let divisions = 1usize << level;
-            let area = face.iter().map(|s| s.area).sum::<f64>() / (divisions * divisions) as f64;
-            for triangle in sub_triangles(divisions) {
+            let face_area = face.iter().map(|s| s.area).sum::<f64>();
+            for (triangle, depth) in refine_face(corners, surfaces) {
+                let area = face_area / 4f64.powi(depth as i32);
                 for gauss in GAUSS {
                     // Poids barycentriques du point, dans la face entière.
                     let weights: [f64; 3] = std::array::from_fn(|k| {
@@ -1194,23 +1197,32 @@ mod tests {
     }
 
     #[test]
-    fn the_sub_triangles_tile_the_face() {
-        for n in 1..=8 {
-            let triangles = sub_triangles(n);
-            assert_eq!(triangles.len(), n * n);
-            let mut area = 0.0;
-            for t in &triangles {
-                for corner in t {
-                    assert!((corner.iter().sum::<f64>() - 1.0).abs() < 1e-14);
-                }
-                // Aire dans le plan (b, c) : demi-déterminant, face entière = 1/2.
-                let (b, c) = (
-                    [t[1][1] - t[0][1], t[1][2] - t[0][2]],
-                    [t[2][1] - t[0][1], t[2][2] - t[0][2]],
-                );
-                area += 0.5 * (b[0] * c[1] - b[1] * c[0]).abs();
+    fn the_refined_triangles_tile_the_face_and_stay_near_the_obstacle() {
+        let corners = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.2, 0.0, 0.0),
+            DVec3::new(0.0, 0.2, 0.0),
+        ];
+        // Aucun obstacle fin : la face reste entière.
+        let plane = Obstacle::plane(DVec3::Z, DVec3::new(0.0, 0.0, -1.0)).unwrap();
+        assert_eq!(refine_face(corners, &[plane]).len(), 1);
+        // Petite boule posée près du coin : la face est recouverte exactement (somme
+        // des `4^-profondeur` égale à 1) et l'essentiel des sous-triangles est près d'elle.
+        let ball = Obstacle::Sphere {
+            center: DVec3::new(0.03, 0.03, 0.001),
+            radius: 0.001,
+        };
+        let leaves = refine_face(corners, &[ball]);
+        let covered: f64 = leaves.iter().map(|(_, d)| 4f64.powi(-(*d as i32))).sum();
+        assert!((covered - 1.0).abs() < 1e-12, "{covered}");
+        let deepest = leaves.iter().map(|(_, d)| *d).max().unwrap();
+        assert!(deepest >= 7, "profondeur {deepest}");
+        // `O(profondeur)` triangles, pas `4^profondeur`.
+        assert!(leaves.len() < 600, "{} sous-triangles", leaves.len());
+        for (t, _) in &leaves {
+            for corner in t {
+                assert!((corner.iter().sum::<f64>() - 1.0).abs() < 1e-14);
             }
-            assert!((area - 0.5).abs() < 1e-12, "n = {n} : {area}");
         }
     }
 

@@ -594,3 +594,61 @@ fn a_failing_simulation_step_undoes_the_solid_step() {
     };
     assert_eq!(run(true), run(false));
 }
+
+/// Hauteur du corps du bas à chaque pas pour la pile de deux boîtes : `carry` compte le
+/// poids porté automatiquement (retard d'un pas), sinon l'appelant donne le poids total
+/// d'emblée (exact, sans retard).
+fn lower_box_heights(carry: bool, steps: usize, drop: f64) -> Vec<f64> {
+    let mut coupling = column();
+    coupling.carry_weight(carry);
+    let (mass, upper) = (1000.0, 1000.0);
+    let (mut simulation, low) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    let half = DVec3::new(0.15, 0.15, 0.1);
+    simulation.set_collider(low, box_collider(half)).unwrap();
+    let particle = Particle::new(
+        Position(DVec3::new(0.1, 0.1, 1.3 + drop)),
+        Velocity(DVec3::ZERO),
+        Mass(upper),
+    )
+    .unwrap();
+    let high = simulation.add_body(particle, gravity(G)).unwrap();
+    simulation.set_collider(high, box_collider(half)).unwrap();
+    let load = if carry { mass } else { mass + upper };
+    coupling.attach(low, DVec3::new(0.0, 0.0, -load * G));
+    (0..steps)
+        .map(|_| {
+            coupling.advance(&mut simulation).unwrap();
+            simulation.body(low).unwrap().position().0.z
+        })
+        .collect()
+}
+
+/// Retard du poids porté, mesuré. Pile de deux boîtes au contact dès le départ : avec
+/// `carry_weight`, le premier pas n'a encore aucune mesure d'appui (le corps du haut
+/// n'est pas compté), ce qui lance une oscillation de la colonne ; la référence sans
+/// retard reçoit le poids total d'emblée. Mesuré à `h = 5 ms` : l'écart culmine à
+/// `2,8e-4 m` (38 % du creux maximal de `7,2e-4 m`) au pas 8, oscille avec la période
+/// de la colonne (16 pas), puis disparaît : `5,6e-8 m` après 400 pas. Le régime établi est
+/// donc exact ; seul le transitoire du départ est faussé (un corps qui se pose plus tard
+/// n'est compté qu'avec un pas de retard). Corriger le premier pas demande de connaître
+/// les appuis avant d'avancer la simulation, ce que le cœur ne donne pas.
+#[test]
+fn the_carried_weight_lag_is_a_start_up_transient_and_the_steady_state_is_exact() {
+    let carried = lower_box_heights(true, 400, 0.0);
+    let exact = lower_box_heights(false, 400, 0.0);
+    let sag = 1.1 - exact.iter().copied().fold(f64::MAX, f64::min);
+    let worst = carried
+        .iter()
+        .zip(&exact)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(
+        worst <= 0.5 * sag,
+        "écart {worst:e} m pour un creux de {sag:e} m"
+    );
+    assert!(
+        (carried[399] - exact[399]).abs() <= 1e-6,
+        "{:e}",
+        (carried[399] - exact[399]).abs()
+    );
+}

@@ -496,3 +496,132 @@ fn a_failed_heat_step_leaves_the_temperatures_and_the_solid_unchanged() {
     let rest = solid.rest_state();
     assert!(solid.energy(&rest.positions).unwrap() <= 1e-9);
 }
+
+/// État immobile aux positions données.
+fn still(positions: Vec<DVec3>) -> physics_deformable::State {
+    let n = positions.len();
+    physics_deformable::State {
+        positions,
+        velocities: vec![DVec3::ZERO; n],
+    }
+}
+
+/// Positions du bloc déformé par `F` (homogène).
+fn deformed(solid: &Solid, f: physics_deformable::DMat3) -> Vec<DVec3> {
+    solid.mesh().rest().iter().map(|p| f * *p).collect()
+}
+
+/// Effet Kelvin : une traction uniaxiale adiabatique refroidit de
+/// `ΔT = −α T σ / (ρ c)` (Lee et Chen 1991, éq. du modèle thermoélastique),
+/// soit une chaleur `Q = −α T σ V`.
+#[test]
+fn a_uniaxial_tension_cools_as_kelvin_predicts() {
+    let solid = Solid::new(
+        TetMesh::block(DVec3::new(0.4, 0.1, 0.1), (4, 1, 1)).unwrap(),
+        steel(),
+    );
+    let n = solid.mesh().rest().len();
+    let t = vec![T_REF; n];
+    let strain = 1e-4;
+    // Contrainte uniaxiale exacte de l'élasticité linéaire : `σ = E ε`, faces
+    // latérales libres (`ε_⊥ = −ν ε`).
+    let f = physics_deformable::DMat3::from_diagonal(DVec3::new(
+        1.0 + strain,
+        1.0 - 0.3 * strain,
+        1.0 - 0.3 * strain,
+    ));
+    let rest = still(solid.mesh().rest().to_vec());
+    let pulled = still(deformed(&solid, f));
+    let h = 0.01;
+    let q = solid
+        .mechanical_heat(&rest, &pulled, &t, T_REF, h, Scheme::BackwardEuler)
+        .unwrap();
+    let heat: f64 = q.iter().sum::<f64>() * h;
+    let expected = -1.2e-5 * T_REF * (210e9 * strain) * solid.volume();
+    assert!(
+        (heat - expected).abs() <= 2e-3 * expected.abs(),
+        "{heat} J contre {expected} J"
+    );
+    // Retour à l'état de départ : la chaleur reprise est rendue.
+    let back = solid
+        .mechanical_heat(&pulled, &rest, &t, T_REF, h, Scheme::BackwardEuler)
+        .unwrap();
+    let returned: f64 = back.iter().sum::<f64>() * h;
+    assert!((heat + returned).abs() <= 1e-9 * heat.abs(), "{returned}");
+    // Une compression uniforme chauffe : `Q = T (3 K α) |tr ε| V`.
+    let squeeze = physics_deformable::DMat3::from_diagonal(DVec3::splat(1.0 - strain));
+    let q = solid
+        .mechanical_heat(
+            &rest,
+            &still(deformed(&solid, squeeze)),
+            &t,
+            T_REF,
+            h,
+            Scheme::BackwardEuler,
+        )
+        .unwrap();
+    let heat: f64 = q.iter().sum::<f64>() * h;
+    let bulk = 210e9 / (3.0 * (1.0 - 2.0 * 0.3));
+    let expected = T_REF * 3.0 * bulk * 1.2e-5 * 3.0 * strain * solid.volume();
+    assert!(
+        (heat - expected).abs() <= 2e-3 * expected,
+        "{heat} J contre {expected} J"
+    );
+    // Sans mouvement, rien.
+    let none = solid
+        .mechanical_heat(&pulled, &pulled, &t, T_REF, h, Scheme::BackwardEuler)
+        .unwrap();
+    assert!(none.iter().all(|v| *v == 0.0));
+}
+
+/// L'amortissement transforme l'énergie mécanique en chaleur : dans une barre
+/// isolée, sans dilatation (`α = 0`), mécanique + chaleur se conservent.
+#[test]
+fn damping_turns_mechanical_energy_into_heat() {
+    let material = Material::new(210e9, 0.3, 7800.0)
+        .unwrap()
+        .with_thermal(Thermal::new(50.0, 500.0, 0.0).unwrap());
+    let mesh = TetMesh::block(DVec3::new(1.0, 0.1, 0.1), (10, 1, 1)).unwrap();
+    let mut solid = Solid::new(mesh, material).with_damping(60.0, 2e-6).unwrap();
+    let n = solid.mesh().rest().len();
+    let mut t = vec![T_REF; n];
+    solid.set_temperatures(&t, T_REF).unwrap();
+    // Vibration longitudinale : vitesses en sinus le long de la barre.
+    let mut state = solid.rest_state();
+    for (v, p) in state.velocities.iter_mut().zip(solid.mesh().rest()) {
+        *v = DVec3::new(2.0 * (std::f64::consts::PI * p.x).sin(), 0.0, 0.0);
+    }
+    let mechanical = |solid: &Solid, s: &physics_deformable::State| {
+        solid.kinetic_energy(s) + solid.energy(&s.positions).unwrap()
+    };
+    let start = mechanical(&solid, &state) + solid.thermal_energy(&t, T_REF).unwrap();
+    let first = mechanical(&solid, &state);
+    let h = 2e-5;
+    for _ in 0..400 {
+        let before = state.clone();
+        solid
+            .step(
+                &mut state,
+                &vec![DVec3::ZERO; n],
+                &[],
+                h,
+                Scheme::Trapezoidal,
+            )
+            .unwrap();
+        let heat = solid
+            .mechanical_heat(&before, &state, &t, T_REF, h, Scheme::Trapezoidal)
+            .unwrap();
+        solid.heat_step(&mut t, T_REF, &heat, &[], h).unwrap();
+    }
+    let lost = first - mechanical(&solid, &state);
+    let end = mechanical(&solid, &state) + solid.thermal_energy(&t, T_REF).unwrap();
+    assert!(
+        lost >= 0.3 * first,
+        "amortissement trop faible : {lost} sur {first}"
+    );
+    assert!(
+        (end - start).abs() <= 1e-6 * lost,
+        "écart {} J pour {lost} J dissipés",
+        end - start
+    );
+}

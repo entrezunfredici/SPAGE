@@ -5,9 +5,10 @@
 //! gradients des fonctions de forme, Euler implicite (inconditionnellement
 //! stable). Dilatation : `F = F_e (s I)`, `s = 1 + ε(T̄)` par élément (`T̄` :
 //! température moyenne de ses quatre sommets, `ε = α ΔT` ou `∫ α dθ`). Couplage
-//! **dans un sens** : la température dilate le solide (et fait varier son module
-//! de Young, `E(T̄)`) ; la chaleur de déformation (effet thermoélastique) est
-//! négligée.
+//! **dans les deux sens** : la température dilate le solide (et fait varier son
+//! module de Young, `E(T̄)`) ; la déformation produit de la chaleur
+//! ([`Solid::mechanical_heat`] : effet thermoélastique et dissipation de
+//! l'amortissement).
 //!
 //! **Propriétés variables** (`Curve`) : la conduction devient non linéaire. Forme
 //! enthalpie, `m_i [h(T'_i) − h(T_i)] / Δt + (K(T') T')_i = q_i` avec
@@ -17,7 +18,8 @@
 
 use glam::DVec3;
 
-use crate::solve::Solid;
+use crate::element;
+use crate::solve::{Scheme, Solid, State};
 use crate::{DeformableError, Thermal};
 
 impl Solid {
@@ -124,6 +126,108 @@ impl Solid {
             }
         });
         self.incidence.gather(&self.compute, &parts, out);
+    }
+
+    /// Chaleur produite par la mécanique pendant un pas `time_step` de `before` à
+    /// `after` (fait par `scheme`), en W par sommet : à ajouter à la puissance
+    /// donnée au pas thermique suivant ([`Self::heat_step`]).
+    ///
+    /// - **Effet thermoélastique** : `T ∂²ψ/∂T∂F : Ḟ` par volume au repos, avec
+    ///   `ψ = f(T) s(T)³ Ψ(F/s)` l'énergie qu'utilise la mécanique, soit
+    ///   `T̄ W (f' g + f s' ∂g/∂s) : ΔF` sur le pas (`g = s² P(F/s)`, `F` au milieu
+    ///   du pas, `T̄` au début). En petites déformations : `−T (3 K α) tr ε̇` ; une
+    ///   compression chauffe, une traction refroidit (effet Kelvin).
+    /// - **Dissipation** : le travail de l'amortissement de Rayleigh `C = α M + β K`
+    ///   sur le pas, `wᵀ C w / h` avec `w = h v₁` (Euler implicite) ou
+    ///   `h (v₀ + v₁)/2` (trapèzes), `K` à la rotation du milieu du pas.
+    ///
+    /// La dissipation numérique d'Euler implicite n'est pas comptée : ce n'est pas
+    /// de la chaleur. La température est celle du début du pas (découpage
+    /// isotherme, conditionnellement stable : Armero et Simo 1992), ce qui suppose
+    /// un couplage faible, comme dans les métaux.
+    pub fn mechanical_heat(
+        &self,
+        before: &State,
+        after: &State,
+        temperatures: &[f64],
+        reference: f64,
+        time_step: f64,
+        scheme: Scheme,
+    ) -> Result<Vec<f64>, DeformableError> {
+        let thermal = self.thermal_properties()?;
+        self.check_temperatures(temperatures)?;
+        self.check(&before.positions)?;
+        self.check(&after.positions)?;
+        let n = self.mesh.rest.len();
+        if before.velocities.len() != n
+            || after.velocities.len() != n
+            || !before
+                .velocities
+                .iter()
+                .chain(&after.velocities)
+                .all(|v| v.is_finite())
+        {
+            return Err(DeformableError::InvalidInput(
+                "vitesses : une par sommet, valeurs finies",
+            ));
+        }
+        if !(time_step.is_finite() && time_step > 0.0) {
+            return Err(DeformableError::InvalidInput(
+                "le pas de temps doit être fini et strictement positif",
+            ));
+        }
+        if !(reference.is_finite() && reference > 0.0) {
+            return Err(DeformableError::InvalidInput(
+                "température de référence finie et strictement positive (K)",
+            ));
+        }
+        let h = time_step;
+        let w: Vec<DVec3> = match scheme {
+            Scheme::BackwardEuler => after.velocities.iter().map(|v| *v * h).collect(),
+            Scheme::Trapezoidal => before
+                .velocities
+                .iter()
+                .zip(&after.velocities)
+                .map(|(a, b)| (*a + *b) * (0.5 * h))
+                .collect(),
+        };
+        let (alpha, beta) = self.damping;
+        let (mu, lambda) = (self.material.mu(), self.material.lambda());
+        let material = &self.material;
+        let parts = self.compute.map(self.elements.len(), |i| {
+            let e = &self.elements[i];
+            let mean = e.nodes.iter().map(|&k| temperatures[k]).sum::<f64>() / 4.0;
+            let f0 = element::gradient(e, &before.positions);
+            let f1 = element::gradient(e, &after.positions);
+            let (g, dg, r) = element::stress_and_stretch_rate(e, (f0 + f1) * 0.5, mu, lambda)
+                .ok_or(DeformableError::InvertedElement(i))?;
+            // Dérivées en température par différence centrée : exactes pour `α`
+            // constant, pente moyenne de part et d'autre d'un coude de courbe.
+            let delta = 1e-3;
+            let stretch_rate = (thermal.thermal_strain(mean + delta, reference)
+                - thermal.thermal_strain(mean - delta, reference))
+                / (2.0 * delta);
+            let modulus_rate = (material.young_factor_at(mean + delta)
+                - material.young_factor_at(mean - delta))
+                / (2.0 * delta);
+            let rate = g * modulus_rate + dg * (e.modulus * stretch_rate);
+            let mut energy = mean * e.volume * element::contract(rate, f1 - f0);
+            if beta != 0.0 {
+                let [a, b, c, d] = e.nodes;
+                energy +=
+                    beta * element::quadratic(e, &r, mu, lambda, [w[a], w[b], w[c], w[d]]) / h;
+            }
+            Ok([energy / (4.0 * h); 4])
+        });
+        let parts: Vec<[f64; 4]> = parts.into_iter().collect::<Result<_, DeformableError>>()?;
+        let mut heat = vec![0.0; n];
+        self.incidence.gather(&self.compute, &parts, &mut heat);
+        if alpha != 0.0 {
+            for ((q, m), wi) in heat.iter_mut().zip(&self.masses).zip(&w) {
+                *q += alpha * m * wi.length_squared() / (h * h);
+            }
+        }
+        Ok(heat)
     }
 
     /// Pas thermique **avec rappel de la dilatation** : conduit la chaleur

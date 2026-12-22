@@ -6,8 +6,10 @@
 //! que de les corriger une à une, on compare le résultat au vol libre : pour
 //! chaque groupe de corps liés par un contact,
 //!
-//! `ΔE = Δ(énergie cinétique) - Σ F · (position - position libre) ≤ 0`
+//! `ΔE = Δ(énergie cinétique) - Σ F · (position - position libre) - W_act ≤ 0`
 //!
+//! où `W_act` est le travail des actionneurs (moteurs de charnière) pendant le
+//! pas : il est donné après le vol libre, mais n'est pas créé par le contact.
 //! L'excès éventuel est retiré des vitesses.
 
 use glam::DVec3;
@@ -25,6 +27,56 @@ pub(crate) struct Motion {
     pub(crate) position: DVec3,
     pub(crate) velocity: DVec3,
     pub(crate) rotation: f64,
+    /// Travail des actionneurs sur ce corps pendant le pas (J).
+    pub(crate) actuator: f64,
+}
+
+/// Bilan d'énergie mécanique d'un pas, ou cumulé, par cause (J).
+///
+/// `total` est la variation de l'énergie mécanique des corps éveillés pendant le
+/// pas (cinétique, masses ajoutées comprises, et potentielle des modèles qui en
+/// définissent une). Chaque cause est mesurée par rapport au vol libre exact sous
+/// les forces du pas, qui ne change pas cette énergie pour des forces constantes
+/// dérivant d'un potentiel. `residual` est ce qui reste : erreur d'intégration et
+/// de rotation, travail des forces sans énergie potentielle (traînée, poussée sans
+/// potentiel), corps sans forme de contact.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EnergyBalance {
+    /// Variation de l'énergie mécanique.
+    pub total: f64,
+    /// Effet des contacts : appuis, chocs et frottement (négatif s'ils dissipent).
+    pub contacts: f64,
+    /// Travail des moteurs de charnière.
+    pub actuators: f64,
+    /// Butées, rotules et séparation des recouvrements.
+    pub constraints: f64,
+    /// Énergie retirée par le bilan des rebonds (énergie que les contacts auraient
+    /// créée).
+    pub correction: f64,
+    /// Vitesses résiduelles annulées à l'endormissement.
+    pub sleep: f64,
+    /// Le reste (voir plus haut).
+    pub residual: f64,
+}
+
+impl std::ops::AddAssign for EnergyBalance {
+    fn add_assign(&mut self, other: Self) {
+        self.total += other.total;
+        self.contacts += other.contacts;
+        self.actuators += other.actuators;
+        self.constraints += other.constraints;
+        self.correction += other.correction;
+        self.sleep += other.sleep;
+        self.residual += other.residual;
+    }
+}
+
+/// Écart d'un corps au vol libre : `Δ(énergie cinétique) − F · (x − x_libre)`
+/// pour la position, la vitesse et l'énergie de rotation données.
+pub(crate) fn excess(body: &Motion, position: DVec3, velocity: DVec3, rotation: f64) -> f64 {
+    let kinetic =
+        0.5 * body.mass * (velocity.length_squared() - body.free_velocity.length_squared());
+    kinetic + (rotation - body.free_rotation) - body.force.dot(position - body.free_position)
 }
 
 /// Racine de la classe d'un élément (union-find).
@@ -77,7 +129,7 @@ pub(crate) fn dissipate(bodies: &mut [Motion], links: &[(usize, usize)]) -> Vec<
                     * body.mass
                     * (body.velocity.length_squared() - body.free_velocity.length_squared());
                 let work = body.force.dot(body.position - body.free_position);
-                kinetic + (body.rotation - body.free_rotation) - work
+                kinetic + (body.rotation - body.free_rotation) - work - body.actuator
             })
             .sum();
         if excess <= 0.0 {
@@ -126,6 +178,7 @@ mod tests {
             position: DVec3::ZERO,
             velocity: DVec3::X * velocity,
             rotation: 0.0,
+            actuator: 0.0,
         }
     }
 

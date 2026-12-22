@@ -25,6 +25,7 @@ mod sleep;
 mod solver;
 mod world;
 
+pub use balance::EnergyBalance;
 pub use compute::Compute;
 
 /// Accélération de la pesanteur terrestre en m/s², arrondie à `9,81` : valeur
@@ -46,5 +47,5 @@ pub use shape::{
     Capsule, Compound, ConvexHull, Cuboid, Cylinder, Oriented, Part, Plane, Primitive, Shape,
     Sphere,
 };
-pub use simulation::{Simulation, Snapshot};
+pub use simulation::{Checkpoint, Simulation, Snapshot};
 pub use world::BodyId;

@@ -28,7 +28,7 @@
 //! un pas de retard sur ce poids double la compression (mesuré).
 
 use engine_core::quantities::Position;
-use engine_core::{BodyId, DQuat, DVec3, Integrator, Simulation, SimulationError, Snapshot};
+use engine_core::{BodyId, Checkpoint, DQuat, DVec3, Integrator, Simulation, SimulationError};
 use physics_deformable::{DeformableError, Obstacle, Piece, RigidBody, Scheme, Solid, State};
 
 /// Erreur d'un pas couplé.
@@ -42,6 +42,14 @@ pub enum CouplingError {
     Body(&'static str),
     /// La simulation n'utilise pas `Integrator::SemiImplicitEuler`.
     Integrator,
+    /// Le pas du couplage n'est pas celui de la simulation (s) : les impulsions
+    /// échangées supposent un seul pas commun.
+    TimeStep {
+        /// Pas donné à [`Coupling::new`].
+        coupling: f64,
+        /// Pas de la simulation.
+        simulation: f64,
+    },
 }
 
 impl From<DeformableError> for CouplingError {
@@ -87,13 +95,14 @@ pub struct Coupling {
     substeps: usize,
     time_step: f64,
     bodies: Vec<Coupled>,
-    /// État du solide et des corps avant le dernier couplage : voir [`Self::undo`].
-    before: Option<(State, Snapshot)>,
+    /// État du solide et de la simulation avant le dernier couplage : voir
+    /// [`Self::undo`].
+    before: Option<(State, Checkpoint)>,
 }
 
 impl Coupling {
     /// Solide au repos de `state`, sans charge, avançant au pas `time_step` (s) :
-    /// celui de la simulation.
+    /// celui de la simulation, exactement (sinon `couple` refuse le pas).
     pub fn new(solid: Solid, state: State, time_step: f64) -> Self {
         let loads = vec![DVec3::ZERO; state.positions.len()];
         Self {
@@ -172,15 +181,20 @@ impl Coupling {
         Ok(())
     }
 
-    /// Annule le dernier [`Self::couple`] : solide et corps inscrits reprennent, au
-    /// bit près, leur état d'avant. Pour un appelant qui avance lui-même la
-    /// simulation, quand ce pas échoue. Retourne `false` s'il n'y a rien à annuler.
+    /// Annule le dernier [`Self::couple`] : le solide et toute la simulation (corps,
+    /// sommeil, mémoire des contacts) reprennent, au bit près, leur état d'avant.
+    /// Pour un appelant qui avance lui-même la simulation, quand ce pas échoue.
+    /// Retourne `false`, sans rien changer, s'il n'y a rien à annuler ou si la
+    /// configuration de la simulation a changé depuis
+    /// ([`Simulation::restore_checkpoint`]).
     pub fn undo(&mut self, simulation: &mut Simulation) -> bool {
-        let Some((state, bodies)) = self.before.take() else {
+        let Some((state, checkpoint)) = self.before.take() else {
             return false;
         };
+        if simulation.restore_checkpoint(&checkpoint).is_err() {
+            return false;
+        }
         self.state = state;
-        simulation.restore(&bodies);
         true
     }
 
@@ -194,6 +208,13 @@ impl Coupling {
         self.before = None;
         if simulation.integrator() != Integrator::SemiImplicitEuler {
             return Err(CouplingError::Integrator);
+        }
+        // Égalité exacte : les deux pas sont des constantes données par l'appelant.
+        if simulation.time_step().0 != self.time_step {
+            return Err(CouplingError::TimeStep {
+                coupling: self.time_step,
+                simulation: simulation.time_step().0,
+            });
         }
         let mut rigid = Vec::with_capacity(self.bodies.len());
         let ids: Vec<BodyId> = self.bodies.iter().map(|coupled| coupled.id).collect();
@@ -283,11 +304,10 @@ impl Coupling {
         )?;
         self.substeps = report.substeps;
         // Tout est calculé : on applique, puis la simulation avance.
-        let ids = self.bodies.iter().map(|coupled| coupled.id);
-        let bodies = simulation.snapshot(ids);
+        let checkpoint = simulation.checkpoint();
         let given = self.give(simulation, &loads, &before, &rigid);
         let previous = std::mem::replace(&mut self.state, state);
-        self.before = Some((previous, bodies));
+        self.before = Some((previous, checkpoint));
         if given.is_err() {
             self.undo(simulation);
         }

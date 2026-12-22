@@ -17,6 +17,8 @@ const STEP: f64 = 1.0 / 120.0;
 const FRICTION: f64 = 0.5;
 /// Effort du cran « interactif » du bac à sable.
 const INTERACTIVE: usize = 150;
+/// Graine par défaut des scénarios tirés au hasard (`tas-*`).
+pub const SEED: u64 = 7;
 
 /// Nom, description et nombre de pas mesurés de chaque scénario.
 pub const SCENARIOS: [(&str, &str, usize); 13] = [
@@ -63,6 +65,13 @@ pub struct Outcome {
     pub energy: Option<f64>,
     /// Plus grand recouvrement final entre deux corps (m).
     pub overlap: Option<f64>,
+    /// Plus grand recouvrement entre deux corps à la fin d'un pas, sur tout le
+    /// scénario (m).
+    pub worst_overlap: Option<f64>,
+    /// Plus grande hausse de l'énergie mécanique des corps rigides en un pas (J).
+    /// Sans source d'énergie, elle juge la passivité des contacts pas à pas ; avec
+    /// un solide déformable, ce qu'il rend aux corps y entre aussi.
+    pub worst_gain: Option<f64>,
     /// Plus grand écart horizontal d'un corps à sa position de départ (m).
     pub drift: Option<f64>,
 }
@@ -80,6 +89,10 @@ pub struct Rigid {
     simulation: Simulation,
     start: Vec<(BodyId, DVec3)>,
     energy: f64,
+    /// Énergie à la fin du dernier pas observé.
+    last: f64,
+    worst_overlap: f64,
+    worst_gain: f64,
 }
 
 /// Solide déformable seul.
@@ -146,10 +159,23 @@ impl Rigid {
             simulation,
             start: Vec::new(),
             energy: 0.0,
+            last: 0.0,
+            worst_overlap: 0.0,
+            worst_gain: f64::NEG_INFINITY,
         };
         rigid.start = rigid.places();
         rigid.energy = rigid.energy();
+        rigid.last = rigid.energy;
+        rigid.worst_overlap = rigid.overlap();
         rigid
+    }
+
+    /// Après chaque pas, hors chronométrage : recouvrement et hausse d'énergie.
+    fn observe(&mut self) {
+        self.worst_overlap = self.worst_overlap.max(self.overlap());
+        let energy = self.energy();
+        self.worst_gain = self.worst_gain.max(energy - self.last);
+        self.last = energy;
     }
 
     fn places(&self) -> Vec<(BodyId, DVec3)> {
@@ -199,9 +225,17 @@ impl Rigid {
                 Some((shape, at, turn, reach))
             })
             .collect();
+        // Balayage le long de x : seules les paires assez proches sur cet axe sont
+        // examinées (même résultat que toutes les paires, sans leur coût).
+        let mut placed = placed;
+        placed.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        let widest = placed.iter().map(|p| p.3).fold(0.0, f64::max);
         let mut worst = 0.0_f64;
         for (i, (a, p, q, r)) in placed.iter().enumerate() {
             for (b, s, t, u) in &placed[i + 1..] {
+                if s.x - p.x > r + widest {
+                    break;
+                }
                 if (*p - *s).length() <= r + u
                     && let Some((gap, _)) = shape_gap((a.as_ref(), *p, *q), (b.as_ref(), *s, *t))
                 {
@@ -240,20 +274,29 @@ impl Rigid {
             unconverged: self.simulation.contact_report().unconverged_steps,
             energy: Some(self.energy() - self.energy),
             overlap: Some(self.overlap()),
+            worst_overlap: Some(self.worst_overlap),
+            worst_gain: Some(self.worst_gain).filter(|gain| gain.is_finite()),
             drift: Some(drift),
         }
     }
 }
 
 impl Scene {
-    /// Construit le scénario `name` ; `None` si ce nom n'existe pas.
+    /// Construit le scénario `name` avec la graine par défaut ; `None` si ce nom
+    /// n'existe pas.
+    #[cfg(test)]
     pub fn build(name: &str, compute: &Compute) -> Option<Self> {
+        Self::build_seeded(name, compute, SEED)
+    }
+
+    /// Comme [`Self::build`], avec la graine des scénarios tirés au hasard.
+    pub fn build_seeded(name: &str, compute: &Compute, seed: u64) -> Option<Self> {
         Some(match name {
             "tours-1x10" => towers(compute, 1, 10),
             "tours-5x10" => towers(compute, 5, 10),
             "tours-10x10" => towers(compute, 10, 10),
-            "tas-60" => heap(compute, 60),
-            "tas-125" => heap(compute, 125),
+            "tas-60" => heap(compute, 60, seed),
+            "tas-125" => heap(compute, 125, seed),
             "cubes-1000" => Self::Rigid(Rigid::new(apart(compute, 1000))),
             "toupie-200" => spinner(compute, 1000, 200.0),
             "sommeil-1000" => {
@@ -297,6 +340,14 @@ impl Scene {
         }
     }
 
+    /// À appeler après chaque pas, hors chronométrage.
+    pub fn observe(&mut self) {
+        match self {
+            Self::Rigid(rigid) | Self::Wall(rigid, _) | Self::Soft(rigid, _) => rigid.observe(),
+            Self::Elastic(_) => {}
+        }
+    }
+
     /// État final.
     pub fn outcome(&self) -> Outcome {
         match self {
@@ -311,6 +362,8 @@ impl Scene {
                 unconverged: 0,
                 energy: None,
                 overlap: None,
+                worst_overlap: None,
+                worst_gain: None,
                 drift: None,
             },
         }
@@ -356,7 +409,7 @@ fn towers(compute: &Compute, count: usize, height: usize) -> Scene {
 }
 
 /// Cubes lâchés de travers entre quatre murs.
-fn heap(compute: &Compute, count: usize) -> Scene {
+fn heap(compute: &Compute, count: usize, seed: u64) -> Scene {
     const SIDE: usize = 5;
     // Plus que la diagonale d'un cube (`0,2 √3 ≈ 0,346 m`) : quelle que soit leur
     // inclinaison, les cubes ne se recouvrent pas au départ. (À `0,25 m`, ils se
@@ -371,7 +424,7 @@ fn heap(compute: &Compute, count: usize) -> Scene {
             .unwrap();
     }
     let collider = cube(0.1);
-    let mut seed = 7;
+    let mut seed = seed;
     for index in 0..count {
         let (column, row) = (index % SIDE, (index / SIDE) % SIDE);
         let at = DVec3::new(
@@ -547,6 +600,29 @@ mod tests {
             };
             // Les piles se touchent : l'arrondi, pas plus (jeu du moteur : `1e-9`).
             assert!(rigid.overlap() <= 1e-9, "{name} : {}", rigid.overlap());
+        }
+    }
+
+    /// Tas versé sur plusieurs graines reproductibles : à aucun pas les contacts ne
+    /// créent d'énergie au-delà de l'arrondi, ni ne laissent un recouvrement au-delà
+    /// du jeu toléré en mode interactif (`1e-6 m` mesuré). Mesuré le
+    /// 22 décembre 2026 sur les graines 1 à 8 : hausse au plus `4,3e-5 J` en un pas
+    /// (énergie potentielle de départ ≈ `1e3 J`), recouvrement au plus `1,0e-6 m`.
+    /// Les pas non convergés ne sont pas jugés (mode interactif, 0 à 5 par graine).
+    #[test]
+    #[ignore = "long : 8 tas de 120 pas, à lancer en --release"]
+    fn heaps_on_several_seeds_create_no_energy_and_keep_apart() {
+        for seed in 1..=8 {
+            let mut scene = Scene::build_seeded("tas-60", &Compute::new(), seed).unwrap();
+            for _ in 0..120 {
+                scene.advance().unwrap();
+                scene.observe();
+            }
+            let outcome = scene.outcome();
+            let gain = outcome.worst_gain.unwrap();
+            let overlap = outcome.worst_overlap.unwrap();
+            assert!(gain <= 1e-3, "graine {seed} : {gain} J gagnés en un pas");
+            assert!(overlap <= 2e-6, "graine {seed} : recouvrement {overlap} m");
         }
     }
 

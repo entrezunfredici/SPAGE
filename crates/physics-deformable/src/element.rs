@@ -283,6 +283,40 @@ fn stiffness_apply_serial(
     }
 }
 
+/// Couplage thermomécanique : à `F` donné, `g = s² P(F/s)` (dérivée de l'énergie
+/// par volume au repos, sans le facteur de module) et `∂g/∂s`. La rotation de
+/// `F/s` est celle de `F` (`s > 0`), donc
+/// `g = 2 μ (s F − s² R) + λ (s tr(Rᵀ F) − 3 s²) R` et
+/// `∂g/∂s = 2 μ (F − 2 s R) + λ (tr(Rᵀ F) − 6 s) R`.
+pub(crate) fn stress_and_stretch_rate(
+    e: &Element,
+    f: DMat3,
+    mu: f64,
+    lambda: f64,
+) -> Option<(DMat3, DMat3, DMat3)> {
+    let s = e.stretch;
+    let r = rotation(f)?;
+    let t = trace(r.transpose() * f);
+    let g = (f * s - r * (s * s)) * (2.0 * mu) + r * (lambda * (s * t - 3.0 * s * s));
+    let dg = (f - r * (2.0 * s)) * (2.0 * mu) + r * (lambda * (t - 6.0 * s));
+    Some((g, dg, r))
+}
+
+/// `wᵀ K_e w` d'un élément, `K_e` à la rotation `r` (module compris).
+pub(crate) fn quadratic(e: &Element, r: &DMat3, mu: f64, lambda: f64, w: [DVec3; 4]) -> f64 {
+    let k_w = response(e, r, mu * e.modulus, lambda * e.modulus, w);
+    k_w.iter().zip(&w).map(|(a, b)| a.dot(*b)).sum()
+}
+
+/// Produit doublement contracté `A : B`.
+pub(crate) fn contract(a: DMat3, b: DMat3) -> f64 {
+    a.to_cols_array()
+        .iter()
+        .zip(b.to_cols_array())
+        .map(|(x, y)| x * y)
+        .sum()
+}
+
 /// Réponse `K_e δ` d'un élément aux déplacements `delta` de ses quatre sommets.
 fn response(e: &Element, r: &DMat3, mu: f64, lambda: f64, delta: [DVec3; 4]) -> [DVec3; 4] {
     let d_ds = DMat3::from_cols(

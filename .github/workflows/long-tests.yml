@@ -1,0 +1,21 @@
+name: Tests longs
+
+# Tests marqués `#[ignore]` (mesures, cas lourds) : trop longs pour chaque envoi,
+# exécutés chaque semaine et à la demande.
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ignored:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      # La version et les composants viennent de rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: cargo test --workspace --release --locked -- --ignored

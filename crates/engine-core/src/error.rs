@@ -21,6 +21,8 @@ pub enum SimulationError {
     OutOfValidity(u64, BodyId, &'static str),
     /// Association impossible de modèles, de forme ou de corps.
     IncompatibleModel(&'static str),
+    /// Point de sauvegarde antérieur à un changement de configuration.
+    StaleCheckpoint,
 }
 
 impl fmt::Display for SimulationError {
@@ -49,6 +51,12 @@ impl fmt::Display for SimulationError {
                 )
             }
             Self::IncompatibleModel(reason) => write!(f, "association impossible : {reason}"),
+            Self::StaleCheckpoint => {
+                write!(
+                    f,
+                    "point de sauvegarde antérieur à un changement de configuration"
+                )
+            }
         }
     }
 }

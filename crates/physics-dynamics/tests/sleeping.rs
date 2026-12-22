@@ -186,3 +186,213 @@ fn a_body_balanced_on_an_edge_does_not_fall_asleep() {
         assert!(!simulation.is_asleep(ids[1]));
     }
 }
+
+/// État observable complet, au bit près : corps, rotations, sommeil, compteur,
+/// impulsions et rapport des contacts.
+fn fingerprint(simulation: &Simulation, ids: &[BodyId]) -> Vec<u64> {
+    let mut bits = vec![simulation.step(), simulation.sleeping_bodies() as u64];
+    for &id in ids {
+        let body = simulation.body(id).unwrap();
+        let spin = simulation.rotation(id).unwrap();
+        let vectors = [body.position().0, body.velocity().0, spin.angular_velocity];
+        bits.extend(vectors.iter().flat_map(|v| v.to_array().map(f64::to_bits)));
+        bits.extend(spin.orientation.to_array().map(f64::to_bits));
+        bits.push(u64::from(simulation.is_asleep(id)));
+    }
+    for contact in simulation.contact_impulses() {
+        bits.extend(contact.impulse.to_array().map(f64::to_bits));
+    }
+    bits.push(simulation.contact_report().unconverged_steps);
+    bits
+}
+
+/// Sauvegarder, réveiller la pile endormie et avancer, restaurer, puis rejouer :
+/// même état au bit près que sans l'écart, sommeil et mémoire des contacts compris.
+#[test]
+fn a_checkpoint_restores_sleep_and_contact_memory_bit_for_bit() {
+    let (mut reference, ids) = world(true, &stack());
+    run(&mut reference, 240);
+    assert_eq!(reference.sleeping_bodies(), 3, "la pile ne dort pas");
+    let (mut simulation, _) = world(true, &stack());
+    run(&mut simulation, 240);
+    let checkpoint = simulation.checkpoint();
+    // Écart : une poussée réveille la pile, qui avance de quelques pas.
+    simulation.apply_impulse(ids[2], DVec3::X * 5.0).unwrap();
+    run(&mut simulation, 10);
+    assert_eq!(simulation.sleeping_bodies(), 0);
+    simulation.restore_checkpoint(&checkpoint).unwrap();
+    assert_eq!(
+        fingerprint(&simulation, &ids),
+        fingerprint(&reference, &ids)
+    );
+    run(&mut reference, 120);
+    run(&mut simulation, 120);
+    assert_eq!(
+        fingerprint(&simulation, &ids),
+        fingerprint(&reference, &ids)
+    );
+    // Après un changement de configuration, la sauvegarde est refusée sans effet.
+    let before = fingerprint(&simulation, &ids);
+    add(
+        &mut simulation,
+        DVec3::new(5.0, 0.0, SIDE / 2.0),
+        DVec3::ZERO,
+    );
+    assert!(simulation.restore_checkpoint(&checkpoint).is_err());
+    assert_eq!(fingerprint(&simulation, &ids), before);
+}
+
+/// Un instantané léger ne garde que le mouvement : la pile réveillée le reste
+/// (limite documentée de `restore`, raison d'être du point de sauvegarde).
+#[test]
+fn a_snapshot_keeps_motion_only() {
+    let (mut simulation, ids) = world(true, &stack());
+    run(&mut simulation, 240);
+    let snapshot = simulation.snapshot(ids.iter().copied());
+    simulation.apply_impulse(ids[2], DVec3::X * 5.0).unwrap();
+    run(&mut simulation, 10);
+    simulation.restore(&snapshot);
+    assert_eq!(simulation.sleeping_bodies(), 0);
+}
+
+/// Un pas qui échoue après avoir réveillé une pile la rendort telle quelle :
+/// sommeil et mémoire des contacts compris, la suite est celle d'un calcul où le
+/// pas raté n'a pas eu lieu.
+#[test]
+fn a_failing_step_puts_back_to_sleep_what_it_woke() {
+    let (mut reference, ids) = world(true, &stack());
+    run(&mut reference, 240);
+    let (mut simulation, _) = world(true, &stack());
+    run(&mut simulation, 240);
+    assert_eq!(simulation.sleeping_bodies(), 3);
+    let before = fingerprint(&simulation, &ids);
+    // Corps si rapide que son choc sur la pile donne des valeurs non finies.
+    let wild = add(
+        &mut simulation,
+        DVec3::new(0.0, 0.0, 3.0 * SIDE + 1.0),
+        DVec3::new(0.0, 0.0, -1e200),
+    );
+    assert!(simulation.advance().is_err(), "le pas aurait dû échouer");
+    assert_eq!(fingerprint(&simulation, &ids), before);
+    simulation.remove_body(wild);
+    run(&mut reference, 120);
+    run(&mut simulation, 120);
+    assert_eq!(
+        fingerprint(&simulation, &ids),
+        fingerprint(&reference, &ids)
+    );
+}
+
+/// Cube qui ne peut pas dormir : il porte son propre modèle de force (nul).
+fn add_restless(simulation: &mut Simulation, position: DVec3) -> BodyId {
+    let none = UniformGravity::new(Acceleration(DVec3::ZERO)).unwrap();
+    let id = simulation
+        .add_body(particle(position, DVec3::ZERO), vec![Box::new(none)])
+        .unwrap();
+    simulation.set_collider(id, cube()).unwrap();
+    id
+}
+
+/// Cubes empilés à ces étages, celui de l'étage `restless` ne pouvant pas
+/// dormir. Retourne les cubes du bas vers le haut.
+fn pile(mode: Option<bool>, levels: u32, restless: u32) -> (Simulation, Vec<BodyId>) {
+    let at = |level: u32| DVec3::new(0.0, 0.0, SIDE * (0.5 + f64::from(level)));
+    let calm: Vec<DVec3> = (0..levels).filter(|&l| l != restless).map(at).collect();
+    let (mut simulation, calm_ids) = world(false, &calm);
+    let other = add_restless(&mut simulation, at(restless));
+    match mode {
+        Some(true) => simulation.use_partial_sleeping(),
+        Some(false) => simulation.use_sleeping(),
+        None => {}
+    }
+    let mut ids = calm_ids;
+    ids.insert(restless as usize, other);
+    (simulation, ids)
+}
+
+#[test]
+fn partial_sleep_freezes_the_pile_under_a_body_that_cannot_sleep() {
+    let (mut whole, _) = pile(Some(false), 4, 3);
+    let (mut partial, ids) = pile(Some(true), 4, 3);
+    let (mut awake, others) = pile(None, 4, 3);
+    run(&mut whole, 240);
+    run(&mut partial, 240);
+    run(&mut awake, 240);
+    // Sans sommeil partiel, le cube du haut garde tout le tas éveillé.
+    assert_eq!(whole.sleeping_bodies(), 0);
+    assert_eq!(partial.sleeping_bodies(), 3);
+    assert!(!partial.is_asleep(ids[3]));
+    let before: Vec<DVec3> = ids.iter().map(|&id| position(&partial, id)).collect();
+    run(&mut partial, 600);
+    run(&mut awake, 600);
+    assert_eq!(partial.sleeping_bodies(), 3, "réveillé sans raison");
+    for (k, (&id, &was)) in ids.iter().zip(&before).enumerate() {
+        if k < 3 {
+            assert_eq!(position(&partial, id), was);
+        }
+        let reference = position(&awake, others[k]);
+        assert!((position(&partial, id) - reference).length() <= 2e-3, "{k}");
+    }
+    // Le sol porte toujours les quatre cubes, le cube éveillé compris.
+    let weight = 40.0 * G * H;
+    let on_floor: f64 = partial
+        .contact_impulses()
+        .iter()
+        .filter(|contact| !ids.contains(&contact.body))
+        .map(|contact| -contact.impulse.z)
+        .sum();
+    assert!((on_floor - weight).abs() <= 0.02 * weight, "{on_floor}");
+    // Le cube éveillé reste porté par celui du dessous, endormi.
+    let net = support(&partial, ids[3]);
+    assert!((net - 10.0 * G * H).abs() <= 0.02 * weight, "{net}");
+}
+
+#[test]
+fn a_heavier_load_wakes_the_frozen_part() {
+    let (mut simulation, ids) = pile(Some(true), 4, 3);
+    run(&mut simulation, 240);
+    assert_eq!(simulation.sleeping_bodies(), 3);
+    // Un cube posé doucement, 2 cm au-dessus de celui qui ne dort pas.
+    add(
+        &mut simulation,
+        DVec3::new(0.0, 0.0, SIDE * 4.5 + 0.02),
+        DVec3::ZERO,
+    );
+    let mut woke = false;
+    for _ in 0..60 {
+        simulation.advance().unwrap();
+        woke |= !simulation.is_asleep(ids[0]);
+    }
+    assert!(woke, "la charge a doublé sans réveil");
+}
+
+#[test]
+fn removing_the_body_on_top_wakes_the_frozen_part() {
+    let (mut simulation, ids) = pile(Some(true), 4, 3);
+    run(&mut simulation, 240);
+    assert_eq!(simulation.sleeping_bodies(), 3);
+    assert!(simulation.remove_body(ids[3]));
+    assert_eq!(simulation.sleeping_bodies(), 0);
+}
+
+#[test]
+fn nothing_freezes_above_a_support_that_cannot_sleep() {
+    let (mut simulation, _) = pile(Some(true), 3, 0);
+    // Pas même un pas : sans appui endormi, le cube éveillé ne porterait plus
+    // rien (le contrôle de charge rattraperait l'erreur au pas suivant).
+    for _ in 0..360 {
+        simulation.advance().unwrap();
+        assert_eq!(simulation.sleeping_bodies(), 0);
+    }
+}
+
+#[test]
+fn without_a_restless_body_partial_sleep_changes_nothing() {
+    let (mut whole, ids) = world(true, &stack());
+    let (mut partial, _) = world(false, &stack());
+    partial.use_partial_sleeping();
+    run(&mut whole, 400);
+    run(&mut partial, 400);
+    assert_eq!(partial.sleeping_bodies(), 3);
+    assert_eq!(fingerprint(&whole, &ids), fingerprint(&partial, &ids));
+}

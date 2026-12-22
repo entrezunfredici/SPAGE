@@ -251,6 +251,10 @@ Voir la [fiche](../knowledge/physics/mechanics/sleeping.md). Dans `crates/physic
 - **Appui retiré** — réveil et chute.
 - **Impulsion** — réveil ; glissement `v² / (2 μ g)` à `3 cm`, puis nouveau sommeil.
 - **Centre au ras d'une arête** — ne dort pas.
+- **Sommeil partiel, pile de quatre sous un cube qui ne peut pas dormir** — les trois du bas dorment, le sommet reste éveillé ; positions à `2e-3 m` du calcul complet ; le sol reçoit les quatre poids à `2 %`. Sans sommeil partiel, rien ne dort.
+- **Sommeil partiel, charge doublée** (cube posé sur le sommet) — réveil ; **sommet retiré** — réveil.
+- **Sommeil partiel sur un appui qui ne peut pas dormir** — rien ne dort, à aucun pas.
+- **Sommeil partiel sans corps agité** — mêmes bits que le sommeil ordinaire.
 
 ## Énergie d'une fissure
 
@@ -291,6 +295,8 @@ Dans `crates/physics-deformable/tests/thermal.rs`. Acier : `E = 210 GPa`, `ν = 
 - **Dilatation libre** — barre chauffée de `100 K` : `x = (1 + α ΔT) X` à `1e-12 m`, énergie élastique nulle.
 - **Dilatation contrariée** — barre tenue aux deux bouts, chauffée de `10 K` : force sur l'appui `E α ΔT A` à `1,2e-4` en relatif (test `≤ 5e-4`).
 - Refus : matériau sans propriétés thermiques, pas nul, tailles incohérentes, sommet inconnu, température négative, dilatation donnant un facteur `≤ 0`.
+- **Effet Kelvin** — traction uniaxiale adiabatique : chaleur `−α T σ V` à `2e-3` près ; compression uniforme : `T (3Kα) |tr ε| V` ; un aller-retour rend sa chaleur (`1e-9`).
+- **Dissipation** — barre isolée amortie, sans dilatation : énergie mécanique et thermique conservée à `1e-6` près de l'énergie dissipée (mesuré : `2e-10`).
 
 ### Contacts avec obstacles fixes (M1, étape 4)
 

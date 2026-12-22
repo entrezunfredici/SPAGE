@@ -404,3 +404,38 @@ fn a_hinge_motor_accelerates_at_the_torque_over_the_inertia_then_holds_its_speed
     );
     assert!(simulation.set_hinge_motor(id, f64::NAN, 1.0).is_err());
 }
+
+/// Le travail d'un moteur n'est pas créé par un contact : le bilan d'énergie des
+/// rebonds ne doit pas le retirer. Boule tournant autour d'un axe vertical passant
+/// par son centre ; une boule élastique (`e = 1`) rebondit dessus **sans
+/// frottement** : aucun couple n'est transmis, la vitesse suit `ω = (τ / I) t`
+/// comme sans elle.
+#[test]
+fn a_bounce_does_not_dissipate_the_work_of_a_hinge_motor() {
+    let center = DVec3::new(0.0, 0.0, 1.0);
+    let mut simulation =
+        Simulation::new(particle(center, DVec3::ZERO), Vec::new(), Time(1e-3)).unwrap();
+    simulation.add_field(gravity()).unwrap();
+    let id = simulation.bodies().next().unwrap();
+    let elastic = || Collider::new(Arc::new(Sphere::new(RADIUS).unwrap()), 1.0).unwrap();
+    simulation.set_collider(id, elastic()).unwrap();
+    simulation.hinge_to_world(id, center, DVec3::Z).unwrap();
+    let start = center + DVec3::Z * (2.0 * RADIUS + 0.01);
+    let top = simulation
+        .add_body(particle(start, DVec3::ZERO), Vec::new())
+        .unwrap();
+    simulation.set_collider(top, elastic()).unwrap();
+    let inertia = 0.4 * MASS * RADIUS * RADIUS;
+    // Vitesse visée hors d'atteinte pendant l'essai : le moteur donne tout son couple.
+    let (torque, target) = (1e3, 1e9);
+    simulation.set_hinge_motor(id, target, torque).unwrap();
+    for _ in 0..1_000 {
+        simulation.advance().unwrap();
+    }
+    let spin = simulation.rotation(id).unwrap().angular_velocity.z;
+    let expected = torque / inertia * 1.0;
+    assert!(
+        (spin - expected).abs() <= 1e-6 * expected,
+        "{spin} contre {expected} rad/s"
+    );
+}

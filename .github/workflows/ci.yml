@@ -15,7 +15,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # La version et les composants viennent de rust-toolchain.toml.
       - run: rustup toolchain install
       - run: cargo fmt --all -- --check

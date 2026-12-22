@@ -230,6 +230,28 @@ impl Obstacle {
         }
     }
 
+    /// Boule qui contient l'obstacle (centre, rayon) ; `None` pour un plan, qui
+    /// n'est pas borné.
+    fn bounding_sphere(&self) -> Option<(DVec3, f64)> {
+        match *self {
+            Self::Plane { .. } => None,
+            Self::Sphere { center, radius } => Some((center, radius)),
+            Self::Capsule {
+                center,
+                half_length,
+                radius,
+                ..
+            } => Some((center, half_length + radius)),
+            Self::Cylinder {
+                center,
+                half_height,
+                radius,
+                ..
+            } => Some((center, half_height.hypot(radius))),
+            Self::Box { center, half, .. } => Some((center, half.length())),
+        }
+    }
+
     /// Distance signée de `p` à la surface (négative à l'intérieur) et normale
     /// sortante au point le plus proche (ou, à l'intérieur, de la face la plus
     /// proche).
@@ -468,25 +490,83 @@ const MAX_REFINEMENT: u32 = 9;
 /// centre. Seul le voisinage de l'obstacle est raffiné : un objet bien plus petit que
 /// les mailles ne passe plus entre les points de Gauss, pour un coût en `O(profondeur)`
 /// triangles par face et pas en `4^profondeur`.
+#[cfg(test)]
 fn refine_face(corners: [DVec3; 3], surfaces: &[Obstacle]) -> Vec<([[f64; 3]; 3], u32)> {
+    refine_face_near(corners, surfaces, (0..surfaces.len()).collect())
+        .into_iter()
+        .map(|leaf| (leaf.triangle, leaf.depth))
+        .collect()
+}
+
+/// Plus grande arête d'un triangle.
+fn longest_edge(p: [DVec3; 3]) -> f64 {
+    (p[1] - p[0])
+        .length()
+        .max((p[2] - p[1]).length())
+        .max((p[0] - p[2]).length())
+}
+
+/// Parmi les obstacles `candidates`, ceux qui peuvent être à moins de `edge` d'un
+/// point du triangle `p` (boule englobante contre boîte du triangle). Les autres en
+/// sont plus loin : ils ne peuvent ni le faire subdiviser, ni être le plus proche
+/// d'un de ses points à moins de `edge`. Un plan est toujours gardé.
+fn near_triangle(
+    surfaces: &[Obstacle],
+    candidates: &[usize],
+    p: [DVec3; 3],
+    edge: f64,
+) -> Vec<usize> {
+    let (low, high) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+    // Marge relative : un arrondi ne doit pas écarter un obstacle à la limite.
+    let reach = edge * (1.0 + 1e-9) + 1e-12;
+    candidates
+        .iter()
+        .copied()
+        .filter(|&k| {
+            surfaces[k]
+                .bounding_sphere()
+                .is_none_or(|(center, radius)| {
+                    (center.clamp(low, high) - center).length() <= radius + reach
+                })
+        })
+        .collect()
+}
+
+/// Sous-triangle retenu par [`refine_face_near`].
+struct Leaf {
+    triangle: [[f64; 3]; 3],
+    depth: u32,
+    /// Obstacles à moins de `edge` du sous-triangle (indices dans `surfaces`).
+    near: Vec<usize>,
+    edge: f64,
+}
+
+/// Comme [`refine_face`] (mêmes feuilles, même ordre), en ne gardant à chaque
+/// niveau que les obstacles proches du sous-triangle : le coût ne croît plus avec
+/// le nombre d'obstacles éloignés.
+fn refine_face_near(corners: [DVec3; 3], surfaces: &[Obstacle], near: Vec<usize>) -> Vec<Leaf> {
     let bary = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let mut leaves = Vec::new();
-    let mut stack = vec![(bary, 0u32)];
-    while let Some((triangle, depth)) = stack.pop() {
+    let mut stack = vec![(bary, 0u32, near)];
+    while let Some((triangle, depth, candidates)) = stack.pop() {
         let point = |b: [f64; 3]| corners[0] * b[0] + corners[1] * b[1] + corners[2] * b[2];
         let p = triangle.map(point);
-        let edge = (p[1] - p[0])
-            .length()
-            .max((p[2] - p[1]).length())
-            .max((p[0] - p[2]).length());
+        let edge = longest_edge(p);
+        let near = near_triangle(surfaces, &candidates, p, edge);
         let centre = (p[0] + p[1] + p[2]) / 3.0;
         let split = depth < MAX_REFINEMENT
-            && surfaces.iter().any(|s| {
+            && near.iter().any(|&k| {
+                let s = &surfaces[k];
                 let size = s.contact_scale();
                 size.is_finite() && size > 0.0 && edge > size && s.signed_distance(centre).0 < edge
             });
         if !split {
-            leaves.push((triangle, depth));
+            leaves.push(Leaf {
+                triangle,
+                depth,
+                near,
+                edge,
+            });
             continue;
         }
         let mid = |i: usize, j: usize| -> [f64; 3] {
@@ -494,10 +574,10 @@ fn refine_face(corners: [DVec3; 3], surfaces: &[Obstacle]) -> Vec<([[f64; 3]; 3]
         };
         let (ab, bc, ca) = (mid(0, 1), mid(1, 2), mid(2, 0));
         // Empilé à l'envers pour garder un ordre de sortie fixe (a, b, c, milieu).
-        stack.push(([ab, bc, ca], depth + 1));
-        stack.push(([ca, bc, triangle[2]], depth + 1));
-        stack.push(([ab, triangle[1], bc], depth + 1));
-        stack.push(([triangle[0], ab, ca], depth + 1));
+        stack.push(([ab, bc, ca], depth + 1, near.clone()));
+        stack.push(([ca, bc, triangle[2]], depth + 1, near.clone()));
+        stack.push(([ab, triangle[1], bc], depth + 1, near.clone()));
+        stack.push(([triangle[0], ab, ca], depth + 1, near));
     }
     leaves
 }
@@ -516,7 +596,20 @@ impl Solid {
             let nodes = face[0].nodes;
             let corners = nodes.map(|node| x[node]);
             let face_area = face.iter().map(|s| s.area).sum::<f64>();
-            for (triangle, depth) in refine_face(corners, surfaces) {
+            // Obstacles à moins d'une arête de la face, puis de chaque sous-triangle :
+            // mêmes résultats qu'en parcourant tous les obstacles à chaque point, sans
+            // ce coût (quadratique en nombre d'obstacles, mesuré).
+            let edge = longest_edge(corners);
+            let all: Vec<usize> = (0..surfaces.len()).collect();
+            let near = near_triangle(surfaces, &all, corners, edge);
+            let closest = |indices: &[usize], point: DVec3| {
+                indices
+                    .iter()
+                    .map(|&k| (k, surfaces[k].signed_distance(point)))
+                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+            };
+            for leaf in refine_face_near(corners, surfaces, near.clone()) {
+                let (triangle, depth) = (leaf.triangle, leaf.depth);
                 let area = face_area / 4f64.powi(depth as i32);
                 for gauss in GAUSS {
                     // Poids barycentriques du point, dans la face entière.
@@ -537,21 +630,24 @@ impl Solid {
                         .zip(&weights)
                         .map(|(node, w)| x[*node] * *w)
                         .sum();
-                    gaps.push(
-                        surfaces
-                            .iter()
-                            .enumerate()
-                            .map(|(k, s)| (k, s.signed_distance(point)))
-                            .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
-                            .map(|(surface, (distance, normal))| Gap {
-                                sample,
-                                surface,
-                                normal,
-                                offset: distance - normal.dot(point),
-                                group: caps[surface].0,
-                                cap: caps[surface].1,
-                            }),
-                    );
+                    // Le plus proche des voisins du sous-triangle s'il est à moins
+                    // d'une de ses arêtes (aucun autre ne peut l'être), sinon de
+                    // ceux de la face, sinon de tous les obstacles.
+                    let best = match closest(&leaf.near, point) {
+                        Some(best) if best.1.0 < leaf.edge => Some(best),
+                        _ => match closest(&near, point) {
+                            Some(best) if best.1.0 < edge => Some(best),
+                            _ => closest(&all, point),
+                        },
+                    };
+                    gaps.push(best.map(|(surface, (distance, normal))| Gap {
+                        sample,
+                        surface,
+                        normal,
+                        offset: distance - normal.dot(point),
+                        group: caps[surface].0,
+                        cap: caps[surface].1,
+                    }));
                 }
             }
         }
@@ -1175,6 +1271,167 @@ impl Solid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `face_gaps` avant le filtre des obstacles proches : chaque point de chaque
+    /// sous-triangle parcourt tous les obstacles. Référence du test d'égalité.
+    fn face_gaps_all(
+        solid: &Solid,
+        x: &[DVec3],
+        surfaces: &[Obstacle],
+        caps: &[(usize, f64)],
+    ) -> Vec<Option<Gap>> {
+        let mut gaps = Vec::new();
+        for face in solid.samples.as_chunks::<3>().0 {
+            let nodes = face[0].nodes;
+            let corners = nodes.map(|node| x[node]);
+            let face_area = face.iter().map(|s| s.area).sum::<f64>();
+            let bary = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let mut leaves = Vec::new();
+            let mut stack = vec![(bary, 0u32)];
+            while let Some((triangle, depth)) = stack.pop() {
+                let point = |b: [f64; 3]| corners[0] * b[0] + corners[1] * b[1] + corners[2] * b[2];
+                let p = triangle.map(point);
+                let edge = longest_edge(p);
+                let centre = (p[0] + p[1] + p[2]) / 3.0;
+                let split = depth < MAX_REFINEMENT
+                    && surfaces.iter().any(|s| {
+                        let size = s.contact_scale();
+                        size.is_finite()
+                            && size > 0.0
+                            && edge > size
+                            && s.signed_distance(centre).0 < edge
+                    });
+                if !split {
+                    leaves.push((triangle, depth));
+                    continue;
+                }
+                let mid = |i: usize, j: usize| -> [f64; 3] {
+                    std::array::from_fn(|k| 0.5 * (triangle[i][k] + triangle[j][k]))
+                };
+                let (ab, bc, ca) = (mid(0, 1), mid(1, 2), mid(2, 0));
+                stack.push(([ab, bc, ca], depth + 1));
+                stack.push(([ca, bc, triangle[2]], depth + 1));
+                stack.push(([ab, triangle[1], bc], depth + 1));
+                stack.push(([triangle[0], ab, ca], depth + 1));
+            }
+            for (triangle, depth) in leaves {
+                let area = face_area / 4f64.powi(depth as i32);
+                for gauss in GAUSS {
+                    let weights: [f64; 3] = std::array::from_fn(|k| {
+                        triangle
+                            .iter()
+                            .zip(gauss)
+                            .map(|(corner, g)| corner[k] * g)
+                            .sum()
+                    });
+                    let point: DVec3 = nodes
+                        .iter()
+                        .zip(&weights)
+                        .map(|(node, w)| x[*node] * *w)
+                        .sum();
+                    let sample = Sample {
+                        nodes,
+                        weights,
+                        area: area / 3.0,
+                    };
+                    gaps.push(
+                        surfaces
+                            .iter()
+                            .enumerate()
+                            .map(|(k, s)| (k, s.signed_distance(point)))
+                            .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                            .map(|(surface, (distance, normal))| Gap {
+                                sample,
+                                surface,
+                                normal,
+                                offset: distance - normal.dot(point),
+                                group: caps[surface].0,
+                                cap: caps[surface].1,
+                            }),
+                    );
+                }
+            }
+        }
+        gaps
+    }
+
+    /// Bits d'un écart, pour une égalité exacte.
+    fn gap_bits(gap: &Option<Gap>) -> Option<Vec<u64>> {
+        gap.map(|g| {
+            let mut bits: Vec<u64> = g.sample.weights.map(f64::to_bits).to_vec();
+            bits.extend(g.sample.nodes.map(|n| n as u64));
+            bits.extend([g.sample.area, g.offset, g.cap].map(f64::to_bits));
+            bits.extend(g.normal.to_array().map(f64::to_bits));
+            bits.extend([g.surface as u64, g.group as u64]);
+            bits
+        })
+    }
+
+    /// Le filtre des obstacles proches ne change rien : mêmes points, mêmes
+    /// surfaces les plus proches, au bit près, qu'en parcourant tous les obstacles
+    /// (300 obstacles de toutes formes, près de la face du dessus ou loin).
+    #[test]
+    fn filtering_nearby_obstacles_gives_the_same_face_gaps() {
+        let mesh = TetMesh::block(DVec3::new(1.0, 1.0, 0.3), (6, 6, 2)).unwrap();
+        let solid = Solid::new(mesh, crate::Material::new(1e6, 0.3, 300.0).unwrap());
+        let x = solid.rest_state().positions;
+        let mut seed = 11_u64;
+        let mut uniform = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut surfaces = vec![Obstacle::plane(DVec3::ZERO, DVec3::Z).unwrap()];
+        for k in 0..300 {
+            let center = DVec3::new(
+                uniform() * 1.4 - 0.2,
+                uniform() * 1.4 - 0.2,
+                0.3 + (uniform() - 0.3) * if k % 10 == 0 { 2.0 } else { 0.1 },
+            );
+            let size = 0.005 + 0.05 * uniform();
+            let orientation = DQuat::from_euler(
+                glam::EulerRot::XYZ,
+                uniform() * 3.0,
+                uniform() * 3.0,
+                uniform() * 3.0,
+            );
+            surfaces.push(match k % 4 {
+                0 => Obstacle::Sphere {
+                    center,
+                    radius: size,
+                },
+                1 => Obstacle::Capsule {
+                    center,
+                    half_length: 2.0 * size,
+                    radius: size,
+                    orientation,
+                },
+                2 => Obstacle::Cylinder {
+                    center,
+                    half_height: size,
+                    radius: 1.5 * size,
+                    orientation,
+                },
+                _ => Obstacle::Box {
+                    center,
+                    half: DVec3::new(size, 2.0 * size, 0.5 * size),
+                    orientation,
+                },
+            });
+        }
+        let caps: Vec<(usize, f64)> = (0..surfaces.len()).map(|k| (k, 1.0)).collect();
+        let fast = solid.face_gaps(&x, &surfaces, &caps);
+        let slow = face_gaps_all(&solid, &x, &surfaces, &caps);
+        assert!(
+            slow.len() > 3 * solid.samples.len(),
+            "presque aucun raffinement"
+        );
+        assert_eq!(fast.len(), slow.len());
+        for (a, b) in fast.iter().zip(&slow) {
+            assert_eq!(gap_bits(a), gap_bits(b));
+        }
+    }
 
     #[test]
     fn anderson_converges_a_fixed_point_with_very_different_gains() {

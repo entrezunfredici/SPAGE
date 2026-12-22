@@ -12,12 +12,12 @@ const PIN_ROUNDS: usize = 6;
 use crate::memo::Gaps;
 use crate::quantities::{Acceleration, Energy, Force, Mass, Position, Time, Velocity};
 use crate::rotation::{Spin, world_inverse};
-use crate::sleep::{Awake, Mover, Placed, Sleeping};
+use crate::sleep::{Awake, Mover, Placed, Sleeping, Woken};
 use crate::solver::Solid;
 use crate::world::World;
 use crate::{
-    BodyId, BodyState, Collider, ContactReport, ForceModel, Integrator, Medium, Particle,
-    ReferenceFrame, Rotation, Shape, SimulationError,
+    BodyId, BodyState, Collider, ContactReport, EnergyBalance, ForceModel, Integrator, Medium,
+    Particle, ReferenceFrame, Rotation, Shape, SimulationError,
 };
 
 type Models = Vec<Box<dyn ForceModel>>;
@@ -57,6 +57,14 @@ pub struct Simulation {
     /// Rotules entre corps, ou entre un corps et le monde.
     pins: Vec<Pinned>,
     hinges: Vec<Hinge>,
+    /// Change à chaque modification de ce qu'un [`Checkpoint`] ne garde pas
+    /// (corps, formes, lois, articulations, repère, sommeil).
+    revision: u64,
+    /// Bilan d'énergie demandé ([`Simulation::track_energy`]).
+    track_energy: bool,
+    /// Bilan d'énergie du dernier pas, et cumulé depuis le départ.
+    energy_step: EnergyBalance,
+    energy_total: EnergyBalance,
 }
 
 /// Ce à quoi une rotule attache un corps.
@@ -92,6 +100,22 @@ struct Hinge {
 /// ([`Simulation::snapshot`]).
 #[derive(Debug, Clone)]
 pub struct Snapshot(Vec<(BodyId, Particle, Option<Spin>)>);
+
+/// État dynamique complet d'une simulation ([`Simulation::checkpoint`]) : tous
+/// les corps mobiles, le compteur de pas, la mémoire des contacts, les corps
+/// endormis, les impulsions et le rapport des contacts. Restaurer puis avancer
+/// redonne, au bit près, ce qu'aurait donné le pas depuis l'instant sauvegardé.
+#[derive(Debug, Clone)]
+pub struct Checkpoint {
+    revision: u64,
+    step: u64,
+    bodies: Vec<(BodyId, Particle, Option<Spin>)>,
+    cache: Cache,
+    report: ContactReport,
+    impulses: Vec<ContactImpulse>,
+    sleep: Option<Sleeping>,
+    energy: (EnergyBalance, EnergyBalance),
+}
 
 /// Corps endormi pris comme obstacle fixe pendant un pas.
 type Obstacle = (BodyId, DVec3, DQuat, Collider);
@@ -170,6 +194,10 @@ impl Simulation {
             sleep: None,
             pins: Vec::new(),
             hinges: Vec::new(),
+            revision: 0,
+            track_energy: false,
+            energy_step: EnergyBalance::default(),
+            energy_total: EnergyBalance::default(),
         })
     }
 
@@ -199,6 +227,7 @@ impl Simulation {
     /// Les modèles à masse ajoutée ou à milieu déclaré sont alors refusés au
     /// pas suivant : leur forme dans un tel repère n'est pas établie.
     pub fn set_reference_frame(&mut self, frame: ReferenceFrame) {
+        self.reconfigure();
         self.frame = frame;
         self.wake_all();
     }
@@ -209,12 +238,26 @@ impl Simulation {
     /// champs constants dans le temps. Les corps portant leurs propres modèles
     /// et les repères non inertiels n'endorment rien.
     pub fn use_sleeping(&mut self) {
+        self.reconfigure();
         self.sleep.get_or_insert_with(Sleeping::default);
+    }
+
+    /// Comme [`Simulation::use_sleeping`], et une partie d'un tas peut dormir
+    /// seule : les corps immobiles, en équilibre, dont tous les appuis dorment ou
+    /// sont fixes. Ce qui reste éveillé les touche sans les réveiller ; ils se
+    /// réveillent quand la charge des corps éveillés sur eux change de plus de
+    /// 5 % de leur poids, ou par un choc.
+    pub fn use_partial_sleeping(&mut self) {
+        self.use_sleeping();
+        if let Some(sleep) = &mut self.sleep {
+            sleep.partial = true;
+        }
     }
 
     /// Annule [`Simulation::use_sleeping`] : les corps endormis se réveillent et
     /// plus aucun ne s'endort.
     pub fn stop_sleeping(&mut self) {
+        self.reconfigure();
         self.wake_all();
         self.sleep = None;
     }
@@ -238,6 +281,7 @@ impl Simulation {
     /// Voir la [fiche](../../../.agents/knowledge/physics/mechanics/joints.md).
     pub fn pin_to_world(&mut self, body: BodyId, point: DVec3) -> Result<(), SimulationError> {
         let local = self.local_point(body, point)?;
+        self.reconfigure();
         self.pins.push(Pinned {
             body,
             local,
@@ -261,6 +305,7 @@ impl Simulation {
             ));
         }
         let (local_a, local_b) = (self.local_point(a, point)?, self.local_point(b, point)?);
+        self.reconfigure();
         self.pins.push(Pinned {
             body: a,
             local: local_a,
@@ -319,6 +364,7 @@ impl Simulation {
             ));
         }
         self.hinge_mut(body)?.limits = Some((lower, upper));
+        self.reconfigure();
         self.wake(body);
         Ok(())
     }
@@ -337,6 +383,7 @@ impl Simulation {
             ));
         }
         self.hinge_mut(body)?.motor = Some((speed, max_torque));
+        self.reconfigure();
         self.wake(body);
         Ok(())
     }
@@ -462,6 +509,56 @@ impl Simulation {
         }
     }
 
+    /// Sauvegarde l'état dynamique complet, pour revenir en arrière avec
+    /// [`Simulation::restore_checkpoint`]. Copie tous les corps mobiles : plus
+    /// coûteux qu'un [`Snapshot`] de quelques corps.
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            revision: self.revision,
+            step: self.step,
+            bodies: self
+                .world
+                .dynamic_ids()
+                .into_iter()
+                .filter_map(|id| Some((id, self.world.particle(id)?, self.world.spin(id))))
+                .collect(),
+            cache: self.cache.clone(),
+            report: self.report,
+            impulses: self.impulses.clone(),
+            sleep: self.sleep.clone(),
+            energy: (self.energy_step, self.energy_total),
+        }
+    }
+
+    /// Revient exactement à l'état du point de sauvegarde : corps, compteur de pas,
+    /// sommeil, mémoire et rapport des contacts. Seuls des pas et des changements
+    /// d'état (impulsion, position, rotation) peuvent l'avoir suivi : après un
+    /// changement de configuration (corps ajouté ou retiré, forme, loi,
+    /// articulation, repère, sommeil activé ou arrêté), il est refusé et rien ne
+    /// change. L'effort des contacts et le calcul parallèle ne sont pas restaurés.
+    pub fn restore_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<(), SimulationError> {
+        if checkpoint.revision != self.revision {
+            return Err(SimulationError::StaleCheckpoint);
+        }
+        for &(id, particle, spin) in &checkpoint.bodies {
+            self.world.set_particle(id, particle);
+            self.world.set_spin(id, spin);
+        }
+        self.step = checkpoint.step;
+        self.cache = checkpoint.cache.clone();
+        self.report = checkpoint.report;
+        self.impulses = checkpoint.impulses.clone();
+        self.sleep = checkpoint.sleep.clone();
+        (self.energy_step, self.energy_total) = checkpoint.energy;
+        Ok(())
+    }
+
+    /// Note un changement de configuration : les points de sauvegarde antérieurs
+    /// ne sont plus restaurables.
+    fn reconfigure(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn wake(&mut self, id: BodyId) {
         if let Some(sleep) = &mut self.sleep {
             sleep.wake(id, &mut self.cache);
@@ -502,6 +599,7 @@ impl Simulation {
         forces: Vec<Box<dyn ForceModel>>,
     ) -> Result<BodyId, SimulationError> {
         check_models(self.fields.iter().chain(&forces), None)?;
+        self.reconfigure();
         let id = self.world.spawn(particle);
         self.loads.push(forces);
         Ok(id)
@@ -516,6 +614,7 @@ impl Simulation {
         if !position.0.is_finite() {
             return Err(SimulationError::NonFiniteInput("position"));
         }
+        self.reconfigure();
         let id = self.world.spawn_static(position, collider);
         self.loads.push(Vec::new());
         Ok(id)
@@ -606,6 +705,7 @@ impl Simulation {
             }
         });
         let spin = spin.filter(|s| s.inverse_inertia.is_finite());
+        self.reconfigure();
         self.wake(id);
         self.world.set_shape(id, shape, contact);
         self.world.set_spin(id, spin);
@@ -622,6 +722,7 @@ impl Simulation {
                 shape.as_deref(),
             )?;
         }
+        self.reconfigure();
         self.fields.push(field);
         self.wake_all();
         Ok(())
@@ -635,6 +736,7 @@ impl Simulation {
         }
         let removed = self.world.despawn(id);
         if removed {
+            self.reconfigure();
             self.loads[id.index()].clear();
             self.hinges.retain(|hinge| hinge.body != id);
             self.pins.retain(|pin| {
@@ -646,8 +748,9 @@ impl Simulation {
 
     /// Avance tous les corps d'un pas, puis résout les contacts.
     ///
-    /// Le pas est tout ou rien : si un seul corps échoue, aucun n'est modifié et
-    /// le compteur ne change pas.
+    /// Le pas est tout ou rien : si un seul corps échoue, aucun n'est modifié, le
+    /// compteur ne change pas, et ce que le pas avait réveillé se rendort avec sa
+    /// mémoire des contacts.
     pub fn advance(&mut self) -> Result<(), SimulationError> {
         let step = self
             .step
@@ -691,6 +794,24 @@ impl Simulation {
         if self.sleep.is_some() {
             gaps.next_step(self.step_colliders());
         }
+        // Ce que le vrai pas réveillerait avance aussi, sauf les corps tenus ; leur
+        // départ à chaud est celui que le réveil rendrait.
+        let mut woken = Vec::new();
+        let mut warm = None;
+        if let Some(sleep) = &self.sleep
+            && sleep.count() > 0
+        {
+            woken = sleep.reached(&movers(&self.world, &next), &mut gaps);
+            if !woken.is_empty() {
+                for id in sleep.members(&woken) {
+                    if !held.contains(&id) {
+                        next.push(self.next_state(id, step)?);
+                    }
+                }
+                next.sort_by_key(|body| body.id);
+                warm = Some(sleep.warm_cache(&woken, &self.cache));
+            }
+        }
         let mut obstacles: Vec<Obstacle> = held
             .iter()
             .filter_map(|&id| {
@@ -705,7 +826,14 @@ impl Simulation {
         if let Some(sleep) = &self.sleep
             && sleep.count() > 0
         {
-            obstacles.extend(sleep.obstacles(&movers(&self.world, &next)));
+            // Un corps tenu y est déjà, même s'il dort ; un réveillé avance.
+            let awake = sleep.members(&woken);
+            let sleepers = sleep.obstacles(&movers(&self.world, &next));
+            obstacles.extend(
+                sleepers
+                    .into_iter()
+                    .filter(|(id, ..)| !held.contains(id) && !awake.contains(id)),
+            );
         }
         let mut report = self.report;
         let mut log = Log::default();
@@ -716,17 +844,18 @@ impl Simulation {
             &mut gaps,
             &mut report,
             &mut log,
+            warm.as_ref().unwrap_or(&self.cache),
         )?;
         let mut impulses = log.impulses;
         if let Some(sleep) = &self.sleep {
-            impulses.extend(sleep.impulses_copy());
+            impulses.extend(sleep.impulses_copy(&woken));
         }
         Ok(impulses)
     }
 
     fn advance_with(&mut self, step: u64, gaps: &mut Gaps) -> Result<(), SimulationError> {
         // Calculer tous les nouveaux états avant d'en écrire un seul.
-        let mut next = self
+        let next = self
             .world
             .dynamic_ids()
             .into_iter()
@@ -737,31 +866,32 @@ impl Simulation {
         if self.sleep.is_some() {
             gaps.next_step(self.step_colliders());
         }
-        // Réveiller ce qui va être atteint, avant de résoudre.
-        let mut obstacles = Vec::new();
-        let mut woken = Vec::new();
+        // Réveiller ce qui va être atteint, avant de résoudre ; le rendormir si
+        // le pas échoue.
+        let mut woken = Woken::default();
         if let Some(sleep) = &mut self.sleep
             && sleep.count() > 0
         {
             let movers = movers(&self.world, &next);
             woken = sleep.disturb(&movers, &mut self.cache, gaps);
         }
-        if !woken.is_empty() {
-            for id in woken {
-                next.push(self.next_state(id, step)?);
+        let (next, cache, report, log) = match self.resolve_step(next, &woken, step, gaps) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if let Some(sleep) = &mut self.sleep {
+                    sleep.undo(woken, &mut self.cache);
+                }
+                return Err(error);
             }
-            next.sort_by_key(|body| body.id);
-        }
-        if let Some(sleep) = &self.sleep
-            && sleep.count() > 0
-        {
-            obstacles = sleep.obstacles(&movers(&self.world, &next));
-        }
-
-        let mut report = self.report;
-        let mut log = Log::default();
-        let cache =
-            self.resolve_contacts(&mut next, &obstacles, step, gaps, &mut report, &mut log)?;
+        };
+        // Énergie des corps éveillés avant le pas : les dormeurs ne changent pas.
+        let track = self.track_energy;
+        let before: f64 = if track {
+            next.iter().map(|body| self.energy_of(body.id).0).sum()
+        } else {
+            0.0
+        };
+        let mut energy = log.energy;
         for body in &next {
             self.world.set_particle(body.id, body.particle);
             if body.spin.is_some() {
@@ -777,10 +907,59 @@ impl Simulation {
             .sleep
             .as_mut()
             .map_or_else(Vec::new, |sleep| sleep.impulses().to_vec());
-        self.settle(&next, &impulses, gaps)?;
+        energy.sleep = self.settle(&next, &impulses, gaps)?;
         impulses.extend(kept);
         self.impulses = impulses;
+        if track {
+            let after: f64 = next.iter().map(|body| self.energy_of(body.id).0).sum();
+            energy.total = after - before;
+            energy.residual = energy.total
+                - (energy.contacts
+                    + energy.actuators
+                    + energy.constraints
+                    + energy.correction
+                    + energy.sleep);
+            self.energy_step = energy;
+            self.energy_total += energy;
+        }
         Ok(())
+    }
+
+    /// Résout un pas sans rien écrire : états proposés `next`, plus les corps
+    /// réveillés `woken`, contre les dormeurs proches.
+    fn resolve_step(
+        &self,
+        mut next: Vec<Next>,
+        woken: &Woken,
+        step: u64,
+        gaps: &mut Gaps,
+    ) -> Result<(Vec<Next>, Cache, ContactReport, Log), SimulationError> {
+        let mut any = false;
+        for id in woken.ids() {
+            next.push(self.next_state(id, step)?);
+            any = true;
+        }
+        if any {
+            next.sort_by_key(|body| body.id);
+        }
+        let mut obstacles = Vec::new();
+        if let Some(sleep) = &self.sleep
+            && sleep.count() > 0
+        {
+            obstacles = sleep.obstacles(&movers(&self.world, &next));
+        }
+        let mut report = self.report;
+        let mut log = Log::default();
+        let cache = self.resolve_contacts(
+            &mut next,
+            &obstacles,
+            step,
+            gaps,
+            &mut report,
+            &mut log,
+            &self.cache,
+        )?;
+        Ok((next, cache, report, log))
     }
 
     /// Formes des corps éveillés et fixes, retenues par la mémoire des écarts.
@@ -799,9 +978,9 @@ impl Simulation {
         next: &[Next],
         impulses: &[ContactImpulse],
         gaps: &mut Gaps,
-    ) -> Result<(), SimulationError> {
+    ) -> Result<f64, SimulationError> {
         if self.sleep.is_none() {
-            return Ok(());
+            return Ok(0.0);
         }
         let may_sleep = self.frame.is_inertial();
         let awake: Vec<Awake> = next
@@ -835,9 +1014,16 @@ impl Simulation {
             .collect();
         let h = self.time_step.0;
         let Some(sleep) = &mut self.sleep else {
-            return Ok(());
+            return Ok(0.0);
         };
+        let mut change = 0.0;
+        let track = self.track_energy;
+        // Réveillés immobiles : rien d'autre à changer.
+        sleep.check_loads(impulses, &mut self.cache);
         for id in sleep.settle(&awake, &fixed, impulses, h, &mut self.cache, gaps) {
+            if track {
+                change -= self.energy_of(id).0;
+            }
             let particle = self.state(id);
             let still = Particle::new(particle.position(), Velocity(DVec3::ZERO), particle.mass())?;
             self.world.set_particle(id, still);
@@ -845,11 +1031,15 @@ impl Simulation {
                 spin.momentum = DVec3::ZERO;
                 self.world.set_spin(id, Some(spin));
             }
+            if track {
+                change += self.energy_of(id).0;
+            }
         }
-        Ok(())
+        Ok(change)
     }
 
     /// Applique les contacts aux états proposés, puis fait tourner les corps.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_contacts(
         &self,
         next: &mut [Next],
@@ -858,6 +1048,7 @@ impl Simulation {
         gaps: &mut Gaps,
         report: &mut ContactReport,
         log: &mut Log,
+        warm: &Cache,
     ) -> Result<Cache, SimulationError> {
         let h = self.time_step.0;
         let mut solids = Vec::new();
@@ -931,6 +1122,7 @@ impl Simulation {
                 position: solid.end,
                 velocity: solid.velocity,
                 rotation: 0.0,
+                actuator: 0.0,
             })
             .collect();
         let mut cache = Cache::default();
@@ -977,8 +1169,32 @@ impl Simulation {
             }
         }
 
+        // Écart total au vol libre des corps de la résolution, après chaque étape :
+        // le bilan d'énergie par cause.
+        let track = self.track_energy;
+        let stage = |motions: &[Motion], solids: &[Solid], next: &[Next]| -> f64 {
+            if !track {
+                return 0.0;
+            }
+            motions
+                .iter()
+                .zip(solids)
+                .zip(&owners)
+                .map(|((motion, solid), &index)| {
+                    let rotation = rotation_energy(next[index].spin);
+                    balance::excess(motion, solid.end, solid.velocity, rotation)
+                })
+                .sum()
+        };
+        // L'état proposé par l'intégrateur s'écarte déjà du vol libre exact quand
+        // les forces dépendent de la vitesse ou de la position : cet écart n'est pas
+        // dû aux contacts.
+        let proposed = stage(&motions, &solids, next);
         // Moment cinétique avant les contacts, pour ne reporter que leur effet.
         let before: Vec<DVec3> = solids.iter().map(|s| s.angular).collect();
+        // Travail des moteurs de charnière, par corps : il n'est pas créé par les
+        // contacts et le bilan ne doit pas le retirer.
+        let mut work = vec![0.0; owners.len()];
         // Direction des forces extérieures du pas, pour la séparation.
         let pulls: Vec<DVec3> = solids
             .iter()
@@ -989,7 +1205,7 @@ impl Simulation {
                 &mut solids,
                 h,
                 self.effort.iterations,
-                &self.cache,
+                warm,
                 gaps,
                 report,
                 log,
@@ -1002,6 +1218,7 @@ impl Simulation {
                 spin.momentum += solid.inverse_inertia.inverse() * (solid.angular - *angular);
             }
         }
+        let after_contacts = stage(&motions, &solids, next);
 
         // Un corps dont un choc a changé la rotation pendant le pas garde
         // l'orientation suivie par le balayage, morceau par morceau : la tourner
@@ -1019,13 +1236,14 @@ impl Simulation {
             }
         }
 
+        let after_turn = stage(&motions, &solids, next);
         if !solids.is_empty() {
             for (solid, &index) in solids.iter_mut().zip(&owners) {
                 if let Some(spin) = next[index].spin {
                     solid.orientation = spin.orientation;
                 }
             }
-            self.drive_hinges(&mut solids, next, &owners);
+            work = self.drive_hinges(&mut solids, next, &owners);
             // Rotules et contacts se défont l'une l'autre : on les alterne, en
             // finissant par les rotules (qui sont exactes).
             self.close_pins(&mut solids, next, &owners);
@@ -1042,12 +1260,18 @@ impl Simulation {
         }
 
         // Un contact est passif : retirer l'énergie qu'il aurait créée.
-        for ((motion, solid), &index) in motions.iter_mut().zip(&solids).zip(&owners) {
+        for (((motion, solid), &index), &work) in
+            motions.iter_mut().zip(&solids).zip(&owners).zip(&work)
+        {
+            motion.actuator = work;
             motion.position = solid.end;
             motion.velocity = solid.velocity;
             motion.rotation = rotation_energy(next[index].spin);
         }
+        let after_constraints = stage(&motions, &solids, next);
+        let actuators: f64 = work.iter().sum();
         let spins = balance::dissipate(&mut motions, &log.links);
+        let mut after_correction = 0.0;
 
         for ((solid, index), (motion, factor)) in solids
             .into_iter()
@@ -1063,6 +1287,14 @@ impl Simulation {
             {
                 return Err(SimulationError::NonFiniteStep(step, body.id));
             }
+            if track {
+                after_correction += balance::excess(
+                    &motion,
+                    solid.end,
+                    motion.velocity,
+                    rotation_energy(body.spin),
+                );
+            }
             body.particle = Particle::new(
                 Position(solid.end),
                 Velocity(motion.velocity),
@@ -1070,6 +1302,13 @@ impl Simulation {
             )
             .map_err(|_| SimulationError::NonFiniteStep(step, body.id))?;
         }
+        log.energy = EnergyBalance {
+            contacts: after_contacts - proposed,
+            actuators,
+            constraints: after_constraints - after_turn - actuators,
+            correction: after_correction - after_constraints,
+            ..EnergyBalance::default()
+        };
         Ok(cache)
     }
 
@@ -1077,9 +1316,11 @@ impl Simulation {
     /// orientations d'abord, puis vitesses. Les contacts ont déjà agi ; une
     /// rotule qui s'oppose à un contact n'est pas résolue avec lui (voir la fiche).
     /// Moteur puis butées des charnières : changements de la rotation **autour
-    /// du pivot**, donc compatibles avec les rotules qui suivent.
-    fn drive_hinges(&self, solids: &mut [Solid], next: &mut [Next], owners: &[usize]) {
+    /// du pivot**, donc compatibles avec les rotules qui suivent. Retourne, par
+    /// rang dans `owners`, l'énergie cinétique que les moteurs ont donnée (J).
+    fn drive_hinges(&self, solids: &mut [Solid], next: &mut [Next], owners: &[usize]) -> Vec<f64> {
         let h = self.time_step.0;
+        let mut work = vec![0.0; owners.len()];
         for hinge in &self.hinges {
             if hinge.limits.is_none() && hinge.motor.is_none() {
                 continue;
@@ -1109,10 +1350,17 @@ impl Simulation {
                 spin.momentum += inertia * (axis * change);
                 solid.velocity += (axis * change).cross(arm);
             };
+            // Énergie cinétique du corps, translation et rotation.
+            let energy = |solid: &Solid, spin: &Spin| {
+                let angular = world_inverse(spin.orientation, spin.inverse_inertia) * spin.momentum;
+                0.5 * (mass * solid.velocity.length_squared() + angular.dot(spin.momentum))
+            };
             if let Some((target, torque)) = hinge.motor {
                 let most = torque * h / about;
                 let change = (target - rate(spin)).clamp(-most, most);
+                let before = energy(solid, spin);
                 kick(solid, spin, change, arm);
+                work[rank] += energy(solid, spin) - before;
             }
             if let Some((lower, upper)) = hinge.limits {
                 let twist = spin.orientation * hinge.zero.inverse();
@@ -1139,6 +1387,7 @@ impl Simulation {
                 }
             }
         }
+        work
     }
 
     fn close_pins(&self, solids: &mut [Solid], next: &mut [Next], owners: &[usize]) {
@@ -1372,6 +1621,30 @@ impl Simulation {
     /// Indice de l'état courant.
     pub fn step(&self) -> u64 {
         self.step
+    }
+
+    /// Tient le bilan d'énergie par cause à chaque pas ([`EnergyBalance`]), à partir
+    /// du pas suivant. Désactivé par défaut : c'est un diagnostic, qui évalue deux
+    /// fois l'énergie de chaque corps éveillé par pas. Ne change pas le calcul.
+    pub fn track_energy(&mut self) {
+        self.track_energy = true;
+    }
+
+    /// Bilan d'énergie du dernier pas, par cause ([`EnergyBalance`]) ; nul tant que
+    /// [`Self::track_energy`] n'est pas demandé.
+    pub fn step_energy_balance(&self) -> EnergyBalance {
+        self.energy_step
+    }
+
+    /// Bilan d'énergie cumulé depuis [`Self::track_energy`], par cause. Les changements faits
+    /// entre deux pas (impulsion, déplacement, corps ajouté) n'y entrent pas.
+    pub fn energy_balance(&self) -> EnergyBalance {
+        self.energy_total
+    }
+
+    /// Pas de temps fixe `h`.
+    pub fn time_step(&self) -> Time {
+        self.time_step
     }
 
     /// Temps simulé `n × h`, sans accumulation d'additions.

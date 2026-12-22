@@ -282,6 +282,29 @@ fn a_cylinder_rests_on_the_column_and_a_wrong_integrator_is_refused() {
     );
 }
 
+/// Le couplage et la simulation partagent un seul pas : un pas différent est refusé
+/// avant tout calcul, solide et corps inchangés.
+#[test]
+fn a_coupling_step_different_from_the_simulation_step_is_refused() {
+    let mut coupling = column_at(2.0 * H);
+    let (mut simulation, id) = simulation(10.0, DVec3::new(0.1, 0.1, 1.2), DVec3::ZERO, G);
+    simulation
+        .set_collider(id, box_collider(DVec3::splat(0.1)))
+        .unwrap();
+    coupling.attach(id, DVec3::new(0.0, 0.0, -10.0 * G));
+    let (solid, body) = (coupling.state.clone(), simulation.body(id));
+    assert_eq!(
+        coupling.advance(&mut simulation),
+        Err(CouplingError::TimeStep {
+            coupling: 2.0 * H,
+            simulation: H
+        })
+    );
+    assert_eq!(coupling.state, solid);
+    assert_eq!(simulation.body(id), body);
+    assert_eq!(simulation.step(), 0);
+}
+
 #[test]
 fn a_structures_piece_rests_on_a_deformable_column() {
     use physics_structures::{Fixing, Material as Stuff, Placed, Structures};

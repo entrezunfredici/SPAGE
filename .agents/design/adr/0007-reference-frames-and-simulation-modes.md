@@ -65,3 +65,7 @@ Décisions de l'auteur :
 **À faire.** La **déformation**, prochain chantier, pour les deux modes (décision de l'auteur). Puis pas de temps réglable, précision qui s'adapte au retard de calcul, fissures plus fidèles. Le niveau moléculaire n'est pas envisageable à l'échelle d'une construction (de l'ordre de 10²⁸ molécules par mètre cube de béton).
 
 **Écart admis** entre les deux modes : toujours à fixer.
+
+## Mise en œuvre des modes (22 décembre 2026)
+
+Précisée par l'[ADR 0024](0024-simulmax-and-optimix-as-settings.md) : un seul moteur, dont les valeurs par défaut sont SimulMax ; Optimix compose des approximations déclarées une à une, chacune avec un écart mesuré.

@@ -1,6 +1,6 @@
 # ADR 0024 — SimulMax et Optimix : un seul moteur, des approximations déclarées
 
-- **Statut** — proposée, à valider par l'auteur
+- **Statut** — acceptée (validée par l'auteur le 22 décembre 2026)
 - **Date** — 22 décembre 2026
 
 ## Contexte

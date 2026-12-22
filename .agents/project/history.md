@@ -41,5 +41,6 @@
 - V0.5 terminée en local : frottement, structures, piles de 20 cubes, rotules et charnières, mur frappé ([ADR 0020](../design/adr/0020-joints-and-solver.md)). L'essai à la main de la casse par l'auteur reste à faire.
 - Enseignement : la stagnation d'une haute pile venait du **cisaillement tangentiel** en bloc, pas de la normale ; seule la mesure du glissement par contact l'a montré (un pas plus petit n'aidait pas).
 - Décision : déformation par éléments finis en tétraèdres, en SimulMax (réalisme maximal) ; Optimix (temps réel) pourra recevoir des modèles plus légers ([ADR 0013](../design/adr/0013-transformable-matter.md)).
+- Décision (22 décembre 2026) : SimulMax et Optimix sont un seul moteur ; les valeurs par défaut sont SimulMax, chaque approximation est une option désactivée par défaut, dont l'écart est mesuré par un test ([ADR 0024](../design/adr/0024-simulmax-and-optimix-as-settings.md)).
 
 Ajouter ici les jalons et enseignements qui restent utiles à la compréhension du projet. Git conserve le détail des changements.

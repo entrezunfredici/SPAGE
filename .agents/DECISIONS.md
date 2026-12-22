@@ -8,7 +8,7 @@
 | [ADR 0004 — Bibliothèque vectorielle `glam`](design/adr/0004-math-library.md) | Acceptée |
 | [ADR 0005 — Rendu et lumière](design/adr/0005-rendering-and-light.md) | Proposition à décider avant le jalon de rendu |
 | [ADR 0006 — Moteur central, grandeurs typées, traits et composition](design/adr/0006-central-engine.md) | Acceptée |
-| [ADR 0007 — Référentiels et modes SimulMax et Optimix](design/adr/0007-reference-frames-and-simulation-modes.md) | Principe accepté ; référentiel unique implémenté, modes à concevoir |
+| [ADR 0007 — Référentiels et modes SimulMax et Optimix](design/adr/0007-reference-frames-and-simulation-modes.md) | Principe accepté ; référentiel unique implémenté ; modes précisés par l'ADR 0024 |
 | [ADR 0008 — Monde inventé et procédural](design/adr/0008-procedural-world.md) | Orientation acceptée, contraintes proposées |
 | [ADR 0009 — Loi de traînée et domaines de validité](design/adr/0009-drag-and-validity.md) | Acceptée |
 | [ADR 0010 — Un modèle peut ajouter de l'inertie](design/adr/0010-added-mass.md) | Acceptée |
@@ -24,6 +24,7 @@
 | [ADR 0020 — Articulations et résolution exacte des piles](design/adr/0020-joints-and-solver.md) | Acceptée |
 | [ADR 0021 — Calcul parallèle dans le cœur](design/adr/0021-compute-in-the-core.md) | Acceptée, révisable |
 | [ADR 0023 — Le GPU pour la physique](design/adr/0023-gpu-for-physics.md) | Acceptée, révisable |
+| [ADR 0024 — SimulMax et Optimix : un seul moteur, des approximations déclarées](design/adr/0024-simulmax-and-optimix-as-settings.md) | Acceptée |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

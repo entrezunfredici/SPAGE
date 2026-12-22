@@ -663,6 +663,67 @@ impl Simulation {
         done
     }
 
+    /// Impulsions de contact du **prochain** pas si les corps `held` restaient
+    /// exactement où ils sont, comme s'ils étaient fixes (soutenus par autre chose
+    /// que cette simulation, par exemple un solide déformable). Les autres corps
+    /// avancent normalement et s'appuient sur eux ou les uns sur les autres.
+    ///
+    /// Rien n'est modifié : ni les corps, ni le compteur de pas, ni la mémoire des
+    /// contacts, ni les corps endormis. La résolution est celle de [`Self::advance`]
+    /// (mêmes impulsions pour un décor fixe), sans réveiller les endormis. Donne ce
+    /// que `advance` mesurerait pour un corps tenu, avant que le tenant ne les ait
+    /// connues : de quoi compter le poids qu'il porte sans retard d'un pas.
+    pub fn preview_support(&self, held: &[BodyId]) -> Result<Vec<ContactImpulse>, SimulationError> {
+        let step = self
+            .step
+            .checked_add(1)
+            .ok_or(SimulationError::StepCountOverflow)?;
+        let mut next = self
+            .world
+            .dynamic_ids()
+            .into_iter()
+            .filter(|&id| !self.is_asleep(id) && !held.contains(&id))
+            .map(|id| self.next_state(id, step))
+            .collect::<Result<Vec<_>, SimulationError>>()?;
+        // Mémoire des écarts neuve : l'aperçu n'abîme pas celle du vrai pas.
+        let mut gaps = Gaps::default();
+        gaps.set_compute(self.gaps.compute().clone());
+        if self.sleep.is_some() {
+            gaps.next_step(self.step_colliders());
+        }
+        let mut obstacles: Vec<Obstacle> = held
+            .iter()
+            .filter_map(|&id| {
+                let position = self.world.particle(id)?.position().0;
+                let orientation = self
+                    .world
+                    .spin(id)
+                    .map_or(DQuat::IDENTITY, |spin| spin.orientation);
+                Some((id, position, orientation, self.world.collider(id)?))
+            })
+            .collect();
+        if let Some(sleep) = &self.sleep
+            && sleep.count() > 0
+        {
+            obstacles.extend(sleep.obstacles(&movers(&self.world, &next)));
+        }
+        let mut report = self.report;
+        let mut log = Log::default();
+        self.resolve_contacts(
+            &mut next,
+            &obstacles,
+            step,
+            &mut gaps,
+            &mut report,
+            &mut log,
+        )?;
+        let mut impulses = log.impulses;
+        if let Some(sleep) = &self.sleep {
+            impulses.extend(sleep.impulses_copy());
+        }
+        Ok(impulses)
+    }
+
     fn advance_with(&mut self, step: u64, gaps: &mut Gaps) -> Result<(), SimulationError> {
         // Calculer tous les nouveaux états avant d'en écrire un seul.
         let mut next = self

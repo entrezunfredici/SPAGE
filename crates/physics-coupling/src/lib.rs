@@ -81,6 +81,8 @@ pub struct Coupling {
     pub scheme: Scheme,
     /// Compter le poids porté : voir [`Self::carry_weight`].
     carry: bool,
+    /// Appuis calculés avant le pas plutôt que lus au pas précédent.
+    predict: bool,
     /// Sous-pas du dernier pas : voir [`Self::substeps`].
     substeps: usize,
     time_step: f64,
@@ -103,6 +105,7 @@ impl Coupling {
             friction: 0.0,
             scheme: Scheme::BackwardEuler,
             carry: false,
+            predict: false,
             substeps: 1,
             time_step,
             bodies: Vec::new(),
@@ -137,6 +140,19 @@ impl Coupling {
     /// rapporter ses appuis, auquel cas le poids porté n'est plus compté.
     pub fn carry_weight(&mut self, enabled: bool) {
         self.carry = enabled;
+    }
+
+    /// Rend [`Self::carry_weight`] **sans retard d'un pas** : les appuis des corps libres
+    /// qui reposent sur un corps inscrit sont calculés avant le pas
+    /// ([`Simulation::preview_support`]), en tenant les corps inscrits immobiles comme
+    /// le fait le solide, au lieu d'être lus au pas précédent. Le premier pas compte
+    /// donc déjà le poids porté. Coûte une résolution de contacts de plus par pas.
+    /// Active aussi `carry_weight`. Les appuis entre **deux corps inscrits** restent
+    /// ceux du pas précédent (ils sont tous deux tenus par le solide : l'aperçu ne
+    /// les voit pas).
+    pub fn carry_weight_predicted(&mut self, enabled: bool) {
+        self.carry |= enabled;
+        self.predict = enabled;
     }
 
     /// Oublie tous les corps inscrits : pour un appelant dont les corps changent
@@ -180,16 +196,37 @@ impl Coupling {
             return Err(CouplingError::Integrator);
         }
         let mut rigid = Vec::with_capacity(self.bodies.len());
+        let ids: Vec<BodyId> = self.bodies.iter().map(|coupled| coupled.id).collect();
+        let preview = if self.carry && self.predict {
+            simulation.preview_support(&ids)?
+        } else {
+            Vec::new()
+        };
         let mut loads = Vec::with_capacity(self.bodies.len());
         for coupled in &self.bodies {
             let mut load = coupled.load;
             if self.carry {
                 for contact in simulation.contact_impulses() {
+                    // Appui du pas précédent : toujours pour un autre corps inscrit ;
+                    // pour les autres corps, seulement sans aperçu.
+                    let other_coupled = ids.contains(&contact.other.0);
                     if contact.body == coupled.id
                         && !contact.impact
                         && simulation.body(contact.other.0).is_some()
+                        && (other_coupled || !self.predict)
                     {
                         load += contact.impulse / self.time_step;
+                    }
+                }
+                // Poids porté d'après l'aperçu du pas : l'impulsion que reçoit le corps
+                // libre `body` de `coupled` se retourne en charge sur ce dernier.
+                for contact in &preview {
+                    if contact.other.0 == coupled.id
+                        && !contact.impact
+                        && !ids.contains(&contact.body)
+                        && simulation.body(contact.body).is_some()
+                    {
+                        load -= contact.impulse / self.time_step;
                     }
                 }
             }

@@ -9,17 +9,21 @@ use engine_core::{
     Simulation, Sphere,
 };
 use physics_coupling::{Coupling, CouplingError};
-use physics_deformable::{Material, RigidBody, Solid, TetMesh};
+use physics_deformable::{Material, RigidBody, Scheme, Solid, TetMesh};
 use physics_dynamics::UniformGravity;
 
 const G: f64 = engine_core::EARTH_GRAVITY;
 const H: f64 = 5e-3;
 
 fn solid(size: DVec3, divisions: (usize, usize, usize), young: f64) -> Coupling {
+    solid_at(size, divisions, young, H)
+}
+
+fn solid_at(size: DVec3, divisions: (usize, usize, usize), young: f64, h: f64) -> Coupling {
     let mesh = TetMesh::block(size, divisions).unwrap();
     let solid = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap());
     let state = solid.rest_state();
-    Coupling::new(solid, state, H)
+    Coupling::new(solid, state, h)
 }
 
 fn gravity(g: f64) -> Vec<Box<dyn ForceModel>> {
@@ -28,8 +32,12 @@ fn gravity(g: f64) -> Vec<Box<dyn ForceModel>> {
 }
 
 fn simulation(mass: f64, at: DVec3, velocity: DVec3, g: f64) -> (Simulation, BodyId) {
+    simulation_at(mass, at, velocity, g, H)
+}
+
+fn simulation_at(mass: f64, at: DVec3, velocity: DVec3, g: f64, h: f64) -> (Simulation, BodyId) {
     let particle = Particle::new(Position(at), Velocity(velocity), Mass(mass)).unwrap();
-    let simulation = Simulation::new(particle, gravity(g), Time(H))
+    let simulation = Simulation::new(particle, gravity(g), Time(h))
         .unwrap()
         .with_integrator(Integrator::SemiImplicitEuler);
     let id = simulation.bodies().next().unwrap();
@@ -105,7 +113,11 @@ fn a_ball_of_the_simulation_hitting_a_free_block_conserves_momentum() {
 
 /// Colonne encastrée de `E = 1 GPa` et `Coupling` prêt, comme dans le premier cas.
 fn column() -> Coupling {
-    let mut coupling = solid(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6), 1e9);
+    column_at(H)
+}
+
+fn column_at(h: f64) -> Coupling {
+    let mut coupling = solid_at(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6), 1e9, h);
     coupling.loads = coupling
         .solid
         .masses()
@@ -598,11 +610,46 @@ fn a_failing_simulation_step_undoes_the_solid_step() {
 /// Hauteur du corps du bas à chaque pas pour la pile de deux boîtes : `carry` compte le
 /// poids porté automatiquement (retard d'un pas), sinon l'appelant donne le poids total
 /// d'emblée (exact, sans retard).
-fn lower_box_heights(carry: bool, steps: usize, drop: f64) -> Vec<f64> {
-    let mut coupling = column();
+fn lower_box_heights(carry: bool, predict: bool, steps: usize, drop: f64) -> Vec<f64> {
+    lower_box_heights_at(carry, predict, steps, drop, H)
+}
+
+fn lower_box_heights_at(carry: bool, predict: bool, steps: usize, drop: f64, h: f64) -> Vec<f64> {
+    lower_box_heights_tol(
+        carry,
+        predict,
+        steps,
+        drop,
+        h,
+        None,
+        Scheme::BackwardEuler,
+        0.0,
+    )
+}
+
+/// Comme `lower_box_heights_at`, avec des tolérances de Newton et de gradient conjugué
+/// données (`None` : celles par défaut).
+#[allow(clippy::too_many_arguments)]
+fn lower_box_heights_tol(
+    carry: bool,
+    predict: bool,
+    steps: usize,
+    drop: f64,
+    h: f64,
+    tolerance: Option<(f64, f64)>,
+    scheme: Scheme,
+    beta: f64,
+) -> Vec<f64> {
+    let mut coupling = column_at(h);
+    coupling.scheme = scheme;
+    coupling.solid = coupling.solid.with_damping(0.0, beta).unwrap();
+    if let Some((newton, cg)) = tolerance {
+        coupling.solid = coupling.solid.with_tolerance(newton, cg).unwrap();
+    }
     coupling.carry_weight(carry);
+    coupling.carry_weight_predicted(predict);
     let (mass, upper) = (1000.0, 1000.0);
-    let (mut simulation, low) = simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G);
+    let (mut simulation, low) = simulation_at(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::ZERO, G, h);
     let half = DVec3::new(0.15, 0.15, 0.1);
     simulation.set_collider(low, box_collider(half)).unwrap();
     let particle = Particle::new(
@@ -613,7 +660,7 @@ fn lower_box_heights(carry: bool, steps: usize, drop: f64) -> Vec<f64> {
     .unwrap();
     let high = simulation.add_body(particle, gravity(G)).unwrap();
     simulation.set_collider(high, box_collider(half)).unwrap();
-    let load = if carry { mass } else { mass + upper };
+    let load = if carry || predict { mass } else { mass + upper };
     coupling.attach(low, DVec3::new(0.0, 0.0, -load * G));
     (0..steps)
         .map(|_| {
@@ -634,8 +681,8 @@ fn lower_box_heights(carry: bool, steps: usize, drop: f64) -> Vec<f64> {
 /// les appuis avant d'avancer la simulation, ce que le cœur ne donne pas.
 #[test]
 fn the_carried_weight_lag_is_a_start_up_transient_and_the_steady_state_is_exact() {
-    let carried = lower_box_heights(true, 400, 0.0);
-    let exact = lower_box_heights(false, 400, 0.0);
+    let carried = lower_box_heights(true, false, 400, 0.0);
+    let exact = lower_box_heights(false, false, 400, 0.0);
     let sag = 1.1 - exact.iter().copied().fold(f64::MAX, f64::min);
     let worst = carried
         .iter()
@@ -651,4 +698,278 @@ fn the_carried_weight_lag_is_a_start_up_transient_and_the_steady_state_is_exact(
         "{:e}",
         (carried[399] - exact[399]).abs()
     );
+}
+
+/// Avec `carry_weight_predicted`, le poids du corps du haut est connu dès le premier pas
+/// (`Simulation::preview_support`). Mesuré à `h = 5 ms` : le premier pas coïncide avec la
+/// référence à `1e-14 m` près (le mode en retard s'en écarte de `6e-5 m`), le maximum de
+/// l'écart passe de `2,8e-4 m` à `1,8e-4 m` et son énergie baisse nettement. L'écart ne
+/// disparaît pas : la référence donne une charge constante, alors que le mode prédit
+/// transmet aussi l'inertie réelle du corps du haut, ce qui est un autre transitoire,
+/// plus court et plus faible, et non une erreur.
+#[test]
+fn the_predicted_carried_weight_has_no_start_up_lag() {
+    let lagged = lower_box_heights(true, false, 400, 0.0);
+    let predicted = lower_box_heights(true, true, 400, 0.0);
+    let exact = lower_box_heights(false, false, 400, 0.0);
+    let gap = |a: &[f64]| a.iter().zip(&exact).map(|(a, b)| a - b).collect::<Vec<_>>();
+    let energy = |g: &[f64]| g.iter().map(|d| d * d).sum::<f64>();
+    let (lag, pred) = (gap(&lagged), gap(&predicted));
+    eprintln!(
+        "énergie de l'écart : retard {:e}, prédit {:e}",
+        energy(&lag),
+        energy(&pred)
+    );
+    assert!(pred[0].abs() <= 1e-12, "premier pas : {:e}", pred[0]);
+    assert!(
+        lag[0].abs() >= 1e-5,
+        "le mode en retard doit s'écarter au premier pas"
+    );
+    assert!(energy(&pred) <= 0.5 * energy(&lag));
+    assert!(pred[399].abs() <= 1e-6);
+}
+
+/// Mesure (65 s, ignorée) : erreur de chaque mode à `h = 5 ms` contre la même pile à
+/// `h/10` en mode prédit. Résultats : énergie de l'erreur 1,2e-6 (retard), 1,8e-6 (prédit),
+/// 1,9e-6 (charge constante) ; maximum 3,1e-4, 4,2e-4 et 4,5e-4 m. À `h/10`, les modes
+/// diffèrent de 4e-5 m seulement. L'erreur à `5 ms` vient donc surtout du pas de temps,
+/// pas du mode de poids porté, et le mode prédit n'est pas plus proche de la référence.
+#[test]
+#[ignore = "sonde"]
+fn probe_fine_reference() {
+    let n = 400;
+    let fine = lower_box_heights_at(true, true, n * 10, 0.0, H / 10.0);
+    let err = |a: &[f64]| {
+        (0..n)
+            .map(|i| (a[i] - fine[i * 10 + 9]).powi(2))
+            .sum::<f64>()
+    };
+    let mx = |a: &[f64]| {
+        (0..n)
+            .map(|i| (a[i] - fine[i * 10 + 9]).abs())
+            .fold(0.0, f64::max)
+    };
+    for (name, c, p) in [
+        ("retard", true, false),
+        ("prédit", true, true),
+        ("constant", false, false),
+    ] {
+        let a = lower_box_heights(c, p, n, 0.0);
+        eprintln!("RÉF {name} E={:e} max={:e}", err(&a), mx(&a));
+    }
+    let fine_lag = lower_box_heights_at(true, false, n * 10, 0.0, H / 10.0);
+    let fine_exact = lower_box_heights_at(false, false, n * 10, 0.0, H / 10.0);
+    let d = |a: &[f64]| {
+        (0..n)
+            .map(|i| (a[i * 10 + 9] - fine[i * 10 + 9]).abs())
+            .fold(0.0, f64::max)
+    };
+    eprintln!(
+        "fin: retard-vs-prédit {:e}, constant-vs-prédit {:e}",
+        d(&fine_lag),
+        d(&fine_exact)
+    );
+}
+
+/// Mesure (ignorée) : ordre de convergence en `h` de la hauteur du corps du bas, pile de
+/// deux boîtes, mode en retard, à `t = 0,2 s`, contre `h = 0,125 ms`.
+#[test]
+#[ignore = "sonde"]
+fn probe_step_order() {
+    let t_end = 0.2;
+    let at = |h: f64| {
+        let n = (t_end / h).round() as usize;
+        *lower_box_heights_at(true, false, n, 0.0, h).last().unwrap()
+    };
+    let reference = at(H / 40.0);
+    let mut previous = f64::NAN;
+    for k in [1.0, 2.0, 4.0, 8.0] {
+        let e = (at(H / k) - reference).abs();
+        eprintln!(
+            "ORDRE h = {:e} : erreur {e:e}, rapport {:.2}",
+            H / k,
+            previous / e
+        );
+        previous = e;
+    }
+}
+
+/// Mesure (ignorée) : ordre en `h` d'une grandeur intégrée en temps, la hauteur moyenne
+/// du corps du bas sur `[0, 0,2 s]` (moyenne des échantillons de chaque pas), mode en retard
+/// et mode prédit, contre `h = 0,125 ms`.
+#[test]
+#[ignore = "sonde"]
+fn probe_integrated_order() {
+    let t_end = 0.2;
+    for predict in [false, true] {
+        let mean = |h: f64| {
+            let n = (t_end / h).round() as usize;
+            let v = lower_box_heights_at(true, predict, n, 0.0, h);
+            v.iter().sum::<f64>() / n as f64
+        };
+        let reference = mean(H / 40.0);
+        let mut previous = f64::NAN;
+        for k in [1.0, 2.0, 4.0, 8.0] {
+            let e = (mean(H / k) - reference).abs();
+            eprintln!(
+                "INTEGRE predit={predict} h = {:e} : erreur {e:e}, rapport {:.2}",
+                H / k,
+                previous / e
+            );
+            previous = e;
+        }
+    }
+}
+
+/// Mesure (ignorée) : la référence à `h/40` est-elle convergée ? Hauteur moyenne sur
+/// `[0, 0,2 s]`, mode en retard, tolérances serrées (`1e-12`, `1e-28`) ou par défaut,
+/// pour `h = H/k`.
+#[test]
+#[ignore = "sonde"]
+fn probe_reference_convergence() {
+    let t_end = 0.2;
+    let mean = |k: f64, tol: Option<(f64, f64)>| {
+        let h = H / k;
+        let n = (t_end / h).round() as usize;
+        let v = lower_box_heights_tol(true, false, n, 0.0, h, tol, Scheme::BackwardEuler, 0.0);
+        v.iter().sum::<f64>() / n as f64
+    };
+    let tight = Some((1e-12, 1e-28));
+    for k in [10.0, 20.0, 40.0, 80.0] {
+        eprintln!(
+            "REF k={k} défaut {:.9e} serré {:.9e}",
+            mean(k, None),
+            mean(k, tight)
+        );
+    }
+}
+
+/// Mesure (ignorée) : d'où vient la dérive de la hauteur moyenne quand `h` baisse ?
+/// Un seul corps (le second est écarté de 10 m), pile en charge constante, pile en retard,
+/// pile prédite.
+#[test]
+#[ignore = "sonde"]
+fn probe_drift_sources() {
+    let t_end = 0.2;
+    let cases: [(&str, bool, bool, f64); 4] = [
+        ("seul", true, false, 10.0),
+        ("constant", false, false, 0.0),
+        ("retard", true, false, 0.0),
+        ("prédit", true, true, 0.0),
+    ];
+    for (name, carry, predict, drop) in cases {
+        let mut previous = f64::NAN;
+        for k in [10.0, 20.0, 40.0, 80.0] {
+            let h = H / k;
+            let n = (t_end / h).round() as usize;
+            let v = lower_box_heights_at(carry, predict, n, drop, h);
+            let mean = v.iter().sum::<f64>() / n as f64;
+            eprintln!(
+                "DERIVE {name} k={k} moyenne {mean:.9e} écart {:+.2e}",
+                mean - previous
+            );
+            previous = mean;
+        }
+    }
+}
+
+/// Mesure (ignorée) : la dérive de la moyenne dépend-elle du schéma du solide ? Un seul
+/// corps, `BackwardEuler` (celui du couplage par défaut, d'ordre 1 et dissipatif) contre
+/// `Trapezoidal` (ordre 2, conservatif), écarts successifs pour `h = H/10 … H/80`.
+#[test]
+#[ignore = "sonde"]
+fn probe_drift_scheme() {
+    let t_end = 0.2;
+    for (name, scheme) in [
+        ("euler", Scheme::BackwardEuler),
+        ("trapèzes", Scheme::Trapezoidal),
+    ] {
+        let mut previous = f64::NAN;
+        for k in [10.0, 20.0, 40.0, 80.0] {
+            let h = H / k;
+            let n = (t_end / h).round() as usize;
+            let v = lower_box_heights_tol(true, false, n, 10.0, h, None, scheme, 0.0);
+            let mean = v.iter().sum::<f64>() / n as f64;
+            eprintln!(
+                "SCHEMA {name} k={k} moyenne {mean:.9e} écart {:+.2e}",
+                mean - previous
+            );
+            previous = mean;
+        }
+    }
+}
+
+/// Mesure (ignorée) : avec un solide amorti (`β` en s), la hauteur moyenne converge-t-elle
+/// quand `h` baisse ? Sans amortissement la colonne oscille sans s'éteindre et la moyenne
+/// sur une fenêtre fixe dépend de la phase. Un corps seul, puis la pile en retard.
+#[test]
+#[ignore = "sonde"]
+fn probe_damped_convergence() {
+    let t_end = 0.4;
+    for (name, carry, drop) in [
+        ("seul", true, 10.0),
+        ("pile retard", true, 0.0),
+        ("pile constant", false, 0.0),
+    ] {
+        let mut previous = f64::NAN;
+        let mut last = f64::NAN;
+        for k in [5.0, 10.0, 20.0, 40.0, 80.0] {
+            let h = H / k;
+            let n = (t_end / h).round() as usize;
+            let v =
+                lower_box_heights_tol(carry, false, n, drop, h, None, Scheme::BackwardEuler, 4e-3);
+            let mean = v.iter().sum::<f64>() / n as f64;
+            eprintln!(
+                "AMORTI {name} k={k} moyenne {mean:.9e} écart {:+.2e} final {:.9e} (écart {:+.2e})",
+                mean - previous,
+                v[n - 1],
+                v[n - 1] - last
+            );
+            previous = mean;
+            last = v[n - 1];
+        }
+    }
+}
+
+/// Mesure (ignorée) : ordre en `h` du transitoire, par le premier creux (hauteur minimale
+/// sur `[0, 0,1 s]`, solide amorti `β = 4e-3 s`). Écart à `h = H/80` pour `h = H/k`.
+#[test]
+#[ignore = "sonde"]
+fn probe_peak_order() {
+    let t_end = 0.1;
+    let cases = [
+        ("seul", true, false, 10.0),
+        ("pile retard", true, false, 0.0),
+        ("pile constant", false, false, 0.0),
+        ("pile prédit", true, true, 0.0),
+    ];
+    for (name, carry, predict, drop) in cases {
+        let low = |k: f64| {
+            let h = H / k;
+            let n = (t_end / h).round() as usize;
+            lower_box_heights_tol(
+                carry,
+                predict,
+                n,
+                drop,
+                h,
+                None,
+                Scheme::BackwardEuler,
+                4e-3,
+            )
+            .into_iter()
+            .fold(f64::MAX, f64::min)
+        };
+        let reference = low(160.0);
+        let mut previous = f64::NAN;
+        for k in [5.0, 10.0, 20.0, 40.0] {
+            let e = (low(k) - reference).abs();
+            eprintln!(
+                "PIC {name} k={k} creux {:.9e} erreur {e:.3e} rapport {:.2}",
+                low(k),
+                previous / e
+            );
+            previous = e;
+        }
+    }
 }

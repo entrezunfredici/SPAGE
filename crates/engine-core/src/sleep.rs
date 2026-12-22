@@ -238,6 +238,15 @@ impl Sleeping {
         })
     }
 
+    /// Comme [`Self::impulses`], sans mémoriser le résultat : pour un aperçu qui ne
+    /// doit rien modifier.
+    pub(crate) fn impulses_copy(&self) -> Vec<ContactImpulse> {
+        self.groups
+            .values()
+            .flat_map(|group| group.impulses.iter().copied())
+            .collect()
+    }
+
     fn wake_group(&mut self, number: u64, cache: &mut Cache) -> Vec<Placed> {
         let Some(group) = self.groups.remove(&number) else {
             return Vec::new();

@@ -12,6 +12,9 @@ use physics_deformable::{Material as Rubber, Obstacle, Scheme, Solid, State, Tet
 use physics_dynamics::UniformGravity;
 use physics_structures::{Fixing, Material, Placed, Structures};
 
+#[cfg(test)]
+mod load;
+
 /// Pas de temps des scènes rigides (s).
 const STEP: f64 = 1.0 / 120.0;
 const FRICTION: f64 = 0.5;
@@ -623,6 +626,52 @@ mod tests {
             let overlap = outcome.worst_overlap.unwrap();
             assert!(gain <= 1e-3, "graine {seed} : {gain} J gagnés en un pas");
             assert!(overlap <= 2e-6, "graine {seed} : recouvrement {overlap} m");
+        }
+    }
+
+    /// Séparation économe (`use_economical_separation`, mode éco d'Optimix)
+    /// comparée au calcul sans elle. Mesuré le 23 décembre 2026 :
+    /// - piles et tours : positions identiques au bit près (la séparation y
+    ///   converge avant de stagner) ;
+    /// - tas de 125 cubes, graines 1 à 8 : aucune énergie créée, recouvrement au
+    ///   plus `1,0e-6 m` comme sans l'option, hauteur moyenne du tas à `5,1 mm`
+    ///   près. Chaque cube peut finir ailleurs (jusqu'à `34 cm`) : le tas est
+    ///   chaotique, une tolérance changée de `0,01 %` en déplace déjà un de `15 cm`.
+    #[test]
+    #[ignore = "long : 16 tas de 120 pas, à lancer en --release"]
+    fn economical_separation_keeps_heaps_apart_and_at_the_same_height() {
+        let run = |name: &str, seed: u64, economical: bool| {
+            let mut scene = Scene::build_seeded(name, &Compute::new(), seed).unwrap();
+            if economical && let Scene::Rigid(rigid) = &mut scene {
+                rigid.simulation.use_economical_separation();
+            }
+            for _ in 0..120 {
+                scene.advance().unwrap();
+                scene.observe();
+            }
+            let Scene::Rigid(rigid) = &scene else {
+                unreachable!("{name} est un scénario de corps rigides")
+            };
+            (rigid.places(), scene.outcome())
+        };
+        let height = |places: &[(BodyId, DVec3)]| {
+            places.iter().map(|(_, at)| at.z).sum::<f64>() / places.len() as f64
+        };
+        let (exact, _) = run("tours-5x10", 1, false);
+        let (economical, _) = run("tours-5x10", 1, true);
+        assert_eq!(exact, economical);
+        for seed in 1..=8 {
+            let (exact, _) = run("tas-125", seed, false);
+            let (economical, outcome) = run("tas-125", seed, true);
+            let gain = outcome.worst_gain.unwrap();
+            let overlap = outcome.worst_overlap.unwrap();
+            assert!(gain <= 1e-3, "graine {seed} : {gain} J gagnés en un pas");
+            assert!(overlap <= 2e-6, "graine {seed} : recouvrement {overlap} m");
+            let drop = height(&economical) - height(&exact);
+            assert!(
+                drop.abs() <= 1e-2,
+                "graine {seed} : hauteur moyenne {drop} m"
+            );
         }
     }
 

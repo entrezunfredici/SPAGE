@@ -5,6 +5,7 @@
 
 mod contact;
 mod curve;
+mod direct;
 mod element;
 mod error;
 mod material;

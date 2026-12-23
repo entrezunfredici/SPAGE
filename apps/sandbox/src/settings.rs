@@ -121,6 +121,15 @@ pub struct Settings {
     pub help: bool,
     /// Pièces colorées selon leurs efforts.
     pub stress: bool,
+    /// Mode éco, choisi par le joueur ; il ne s'applique qu'au jeu.
+    pub eco: bool,
+}
+
+impl Settings {
+    /// Le mode éco agit : au jeu seulement, le laboratoire reste exact.
+    pub fn eco_active(&self) -> bool {
+        self.eco && self.play == Play::Game
+    }
 }
 
 impl Default for Settings {
@@ -130,6 +139,7 @@ impl Default for Settings {
             precision: Precision::default(),
             help: true,
             stress: false,
+            eco: false,
         }
     }
 }
@@ -152,5 +162,15 @@ mod tests {
         assert_eq!(Precision::default().step(-9).level(), 1);
         assert!(!Play::Lab.precision().effort().sleeping);
         assert!(Play::Game.precision().effort().sleeping);
+    }
+
+    #[test]
+    fn eco_is_off_by_default_and_never_in_the_lab() {
+        let mut settings = Settings::default();
+        assert!(!settings.eco_active());
+        settings.eco = true;
+        assert!(settings.eco_active());
+        settings.play = Play::Lab;
+        assert!(!settings.eco_active());
     }
 }

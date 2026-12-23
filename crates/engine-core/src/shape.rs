@@ -491,11 +491,19 @@ impl ConvexHull {
 }
 
 impl Shape for ConvexHull {
+    /// Un produit scalaire par sommet. Même choix que
+    /// `max_by(total_cmp)` : à égalité, le dernier sommet l'emporte.
     fn support(&self, direction: DVec3) -> Option<DVec3> {
-        self.points
-            .iter()
-            .copied()
-            .max_by(|a, b| a.dot(direction).total_cmp(&b.dot(direction)))
+        let mut points = self.points.iter();
+        let first = *points.next()?;
+        let mut best = (first, first.dot(direction));
+        for &point in points {
+            let value = point.dot(direction);
+            if value.total_cmp(&best.1).is_ge() {
+                best = (point, value);
+            }
+        }
+        Some(best.0)
     }
 
     fn mass_properties(&self) -> Option<MassProperties> {
@@ -753,5 +761,41 @@ mod tests {
     fn a_shape_without_dimensions_has_no_signed_distance() {
         let plane = Plane::new(DVec3::Z).unwrap();
         assert!(plane.signed_distance(DVec3::ZERO).is_none());
+    }
+
+    /// Le support d'une enveloppe rend le même sommet que `max_by(total_cmp)`,
+    /// égalités comprises (le dernier l'emporte) : les résultats ne changent pas.
+    #[test]
+    fn hull_support_picks_the_same_vertex_as_max_by() {
+        // Cube (faces et arêtes donnent des égalités) et points quelconques.
+        let mut points: Vec<DVec3> = (0..8)
+            .map(|i| DVec3::new(f64::from(i & 1), f64::from((i >> 1) & 1), f64::from(i >> 2)))
+            .collect();
+        points.extend((0..20).map(|i| {
+            let t = f64::from(i) * 0.7;
+            DVec3::new(t.sin(), (1.3 * t).cos(), (0.4 * t).sin()) * 0.9
+        }));
+        let hull = ConvexHull::new(points).unwrap();
+        let reference = |d: DVec3| {
+            hull.points
+                .iter()
+                .copied()
+                .max_by(|a, b| a.dot(d).total_cmp(&b.dot(d)))
+        };
+        let mut directions = vec![
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+            -DVec3::Z,
+            DVec3::ONE,
+            DVec3::new(1.0, 1.0, 0.0),
+        ];
+        directions.extend((0..200).map(|i| {
+            let t = f64::from(i) * 0.37;
+            DVec3::new(t.cos(), (2.1 * t).sin(), (0.9 * t).cos())
+        }));
+        for d in directions {
+            assert_eq!(hull.support(d), reference(d), "{d}");
+        }
     }
 }

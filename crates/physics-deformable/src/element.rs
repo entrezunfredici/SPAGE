@@ -429,6 +429,21 @@ impl Pattern {
         blocks
     }
 
+    /// Nombre de sommets.
+    pub(crate) fn nodes(&self) -> usize {
+        self.rows.len() - 1
+    }
+
+    /// Places des blocs de la ligne `node` (dans les blocs assemblés).
+    pub(crate) fn row(&self, node: usize) -> std::ops::Range<usize> {
+        self.rows[node]..self.rows[node + 1]
+    }
+
+    /// Voisins de `node` (lui compris), en ordre croissant : colonnes de sa ligne.
+    pub(crate) fn neighbours(&self, node: usize) -> &[usize] {
+        &self.columns[self.row(node)]
+    }
+
     /// `out = K x` pour des blocs rendus par [`Self::assemble`].
     pub(crate) fn apply(
         &self,

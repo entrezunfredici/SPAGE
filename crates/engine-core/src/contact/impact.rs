@@ -66,20 +66,9 @@ pub(super) fn collide(
         .iter()
         .map(|c| c.relative(solids).length())
         .fold(0.0, f64::max);
-    iterate(
-        gaps.compute(),
-        solids,
-        &mut constraints,
-        1e-13 * fastest,
-        ITERATIONS,
-    );
-    rebound(
-        gaps.compute(),
-        solids,
-        &mut constraints,
-        1e-13 * fastest,
-        ITERATIONS,
-    );
+    let tolerance = Tolerance::Fixed(1e-13 * fastest);
+    iterate(gaps.compute(), solids, &mut constraints, tolerance, ITERATIONS);
+    rebound(gaps.compute(), solids, &mut constraints, tolerance, ITERATIONS);
     for body in [a, b] {
         let later = forced[body] * (1.0 - now);
         solids[body].velocity += later;

@@ -9,6 +9,148 @@ pub(super) const PARALLEL_PAIRS: usize = 512;
 /// Au-delà, un corps n'est plus suivi choc par choc.
 pub(super) const IMPACTS_PER_BODY: u32 = 32;
 
+/// À partir de ce nombre de pièces, les paires à prédire de nouveau après un
+/// choc sont cherchées dans une [`Grid`] plutôt que parmi toutes les pièces.
+const GRID_ITEMS: usize = 256;
+/// Une boîte qui couvrirait plus de cellules est rangée à part, et proposée à
+/// chaque recherche.
+const GRID_SPAN: i64 = 64;
+
+/// Boîte **prudente** d'une pièce pendant le balayage : celle de sa trajectoire
+/// depuis son dernier changement (`track.time`) jusqu'à la fin du pas. Tant que
+/// la trajectoire ne change pas, elle contient la boîte que [`predict`] teste à
+/// tout instant `now` ultérieur : le départ `at(now)` est sur le segment, la
+/// fin est la même et la marge de rotation ne dépend pas de `now`. Élargie d'un
+/// cheveu pour couvrir l'arrondi.
+fn reach_box(item: &Item<'_>, track: &Track, (radius, h): (f64, f64)) -> Bounds {
+    let end = track.position + track.motion * (1.0 - track.time);
+    let bounds = item
+        .bounds
+        .swept(track.position, end, track.spread(h, radius));
+    let hair = 1e-9 * (1.0 + bounds.min.abs().max(bounds.max.abs()).max_element());
+    bounds.swept(DVec3::ZERO, DVec3::ZERO, hair)
+}
+
+/// Grille uniforme des boîtes prudentes : les pièces qu'un corps qui vient de
+/// se choquer peut toucher d'ici la fin du pas. Elle ne fait que trier : chaque
+/// paire proposée passe encore par [`predict`], qui décide. Le résultat est donc
+/// celui du parcours de toutes les pièces, sans son coût en `N` par choc.
+struct Grid {
+    cell: f64,
+    cells: HashMap<[i64; 3], Vec<usize>>,
+    /// Pièces rangées à part : boîte trop grande, infinie (plan) ou invalide.
+    large: Vec<usize>,
+    /// Cellules occupées par chaque pièce ; `None` si elle est à part.
+    placed: Vec<Option<([i64; 3], [i64; 3])>>,
+    /// Dernière recherche qui a proposé chaque pièce : sans doublon.
+    seen: Vec<u32>,
+    search: u32,
+}
+
+impl Grid {
+    fn new(boxes: &[Bounds]) -> Self {
+        let sizes: Vec<f64> = boxes
+            .iter()
+            .map(|b| (b.max - b.min).max_element())
+            .filter(|size| size.is_finite())
+            .collect();
+        let mean = sizes.iter().sum::<f64>() / sizes.len().max(1) as f64;
+        let mut grid = Self {
+            cell: (2.0 * mean).max(1e-6),
+            cells: HashMap::new(),
+            large: Vec::new(),
+            placed: vec![None; boxes.len()],
+            seen: vec![0; boxes.len()],
+            search: 0,
+        };
+        for (item, bounds) in boxes.iter().enumerate() {
+            grid.insert(item, bounds);
+        }
+        grid
+    }
+
+    /// Cellules couvertes, ou `None` si la boîte est trop grande ou invalide.
+    fn span(&self, bounds: &Bounds) -> Option<([i64; 3], [i64; 3])> {
+        let corner = |p: DVec3| {
+            let q = (p / self.cell).floor();
+            q.is_finite()
+                .then_some([q.x, q.y, q.z])
+                .filter(|q| q.iter().all(|v| v.abs() < 1e15))
+                .map(|q| q.map(|v| v as i64))
+        };
+        let (low, high) = (corner(bounds.min)?, corner(bounds.max)?);
+        let count: i64 = (0..3).map(|k| high[k] - low[k] + 1).product();
+        (count <= GRID_SPAN).then_some((low, high))
+    }
+
+    fn each(span: ([i64; 3], [i64; 3]), mut visit: impl FnMut([i64; 3])) {
+        let (low, high) = span;
+        for x in low[0]..=high[0] {
+            for y in low[1]..=high[1] {
+                for z in low[2]..=high[2] {
+                    visit([x, y, z]);
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, item: usize, bounds: &Bounds) {
+        let span = self.span(bounds);
+        self.placed[item] = span;
+        match span {
+            Some(span) => {
+                let cells = &mut self.cells;
+                Self::each(span, |cell| cells.entry(cell).or_default().push(item));
+            }
+            None => self.large.push(item),
+        }
+    }
+
+    fn update(&mut self, item: usize, bounds: &Bounds) {
+        match self.placed[item] {
+            Some(span) => {
+                let cells = &mut self.cells;
+                Self::each(span, |cell| {
+                    if let Some(list) = cells.get_mut(&cell) {
+                        list.retain(|&other| other != item);
+                    }
+                });
+            }
+            None => self.large.retain(|&other| other != item),
+        }
+        self.insert(item, bounds);
+    }
+
+    /// Pièces dont la boîte prudente peut toucher `bounds`, chacune une fois.
+    fn near(&mut self, bounds: &Bounds) -> Vec<usize> {
+        self.search = self.search.wrapping_add(1);
+        if self.search == 0 {
+            self.seen.fill(0);
+            self.search = 1;
+        }
+        let span = self.span(bounds);
+        let mut found = Vec::new();
+        let (seen, search) = (&mut self.seen, self.search);
+        let mut take = |item: usize| {
+            if seen[item] != search {
+                seen[item] = search;
+                found.push(item);
+            }
+        };
+        self.large.iter().for_each(|&item| take(item));
+        match span {
+            Some(span) => Self::each(span, |cell| {
+                if let Some(list) = self.cells.get(&cell) {
+                    list.iter().for_each(|&item| take(item));
+                }
+            }),
+            // Boîte de recherche trop grande : toutes les pièces.
+            None => (0..self.placed.len()).for_each(take),
+        }
+        found
+    }
+}
+
 /// Trajectoire d'un corps pendant le balayage du pas, repéré de 0 à 1.
 pub(super) struct Track {
     pub(super) position: DVec3,
@@ -161,7 +303,6 @@ pub(super) fn predict(
     let (a, b) = (&tracks[p.body], &tracks[q.body]);
     let remaining = 1.0 - now;
     let (from_a, from_b) = (a.at(now), b.at(now));
-    let (turn_a, turn_b) = (a.turned(now, h), b.turned(now, h));
     let swept = |item: &Item<'_>, track: &Track, from: DVec3| {
         let turning = track.spread(h, radii[item.body]);
         item.bounds
@@ -187,6 +328,9 @@ pub(super) fn predict(
     if motion.length() + spins <= slack {
         return None;
     }
+    // Orientations à `now`, calculées seulement pour une paire qui peut se
+    // toucher : la plupart sont écartées par les boîtes ci-dessus.
+    let (turn_a, turn_b) = (a.turned(now, h), b.turned(now, h));
     let fraction = if spins <= 1e-9 * scale {
         geometry::impact(p.at(from_a, turn_a), q.at(from_b, turn_b), motion, slack)?
     } else {
@@ -246,7 +390,8 @@ pub(super) fn predict(
                 versions: (a.version, b.version),
             })
         };
-        let first = at(0.0);
+        // `at(0.0)`, déjà calculé : `now + 0 · remaining = now`.
+        let first = (p.at(from_a, turn_a), q.at(from_b, turn_b));
         let mut gap = geometry::gap(first.0, first.1)?;
         if gap.distance <= tolerance {
             return touch(0.0, gap, first);
@@ -365,6 +510,8 @@ pub(super) fn sweep(
         .flatten()
         .collect();
     let mut queue: BinaryHeap<Reverse<Event>> = first.into_iter().map(Reverse).collect();
+    // Construite au premier choc d'une grande scène ; pièces de chaque corps.
+    let mut grid: Option<(Grid, Vec<Vec<usize>>)> = None;
 
     let mut jam = Jam {
         arrested: vec![false; solids.len()],
@@ -459,26 +606,60 @@ pub(super) fn sweep(
         // Le déplacement suit toujours la vitesse. Si la rotation laisse les
         // centres se rapprocher, le contact qui reste est repris par `settle`.
 
-        for (other, item) in items.iter().enumerate() {
+        let mut renew = |index: usize, body: usize, other: usize| {
+            let item = &items[other];
+            let movable = solids[body].inverse_mass + solids[item.body].inverse_mass > 0.0;
+            let pair = (index.min(other), index.max(other));
+            if solids[body].inverse_mass > 0.0 && item.body != body && movable && pair != event.pair
+            {
+                queue.extend(
+                    predict(
+                        items,
+                        &tracks,
+                        (radii, time_step),
+                        (&resting, fast),
+                        pair,
+                        now,
+                    )
+                    .map(Reverse),
+                );
+            }
+        };
+        if items.len() < GRID_ITEMS {
+            for other in 0..items.len() {
+                for (index, body) in [(event.pair.0, a), (event.pair.1, b)] {
+                    renew(index, body, other);
+                }
+            }
+        } else {
+            let box_of = |k: usize| {
+                let body = items[k].body;
+                reach_box(&items[k], &tracks[body], (radii[body], time_step))
+            };
+            let (grid, parts) = grid.get_or_insert_with(|| {
+                let mut parts = vec![Vec::new(); solids.len()];
+                for (k, item) in items.iter().enumerate() {
+                    parts[item.body].push(k);
+                }
+                let boxes: Vec<Bounds> = (0..items.len()).map(box_of).collect();
+                (Grid::new(&boxes), parts)
+            });
+            // Seules les trajectoires de `a` et `b` ont changé.
+            for body in [a, b] {
+                if solids[body].inverse_mass > 0.0 {
+                    for &k in &parts[body] {
+                        grid.update(k, &box_of(k));
+                    }
+                }
+            }
+            // Un corps fixe ne fait rien prédire (voir `renew`) : la boîte d'un
+            // plan, infinie, ferait parcourir toute la grille pour rien.
             for (index, body) in [(event.pair.0, a), (event.pair.1, b)] {
-                let movable = solids[body].inverse_mass + solids[item.body].inverse_mass > 0.0;
-                let pair = (index.min(other), index.max(other));
-                if solids[body].inverse_mass > 0.0
-                    && item.body != body
-                    && movable
-                    && pair != event.pair
-                {
-                    queue.extend(
-                        predict(
-                            items,
-                            &tracks,
-                            (radii, time_step),
-                            (&resting, fast),
-                            pair,
-                            now,
-                        )
-                        .map(Reverse),
-                    );
+                if solids[body].inverse_mass == 0.0 {
+                    continue;
+                }
+                for other in grid.near(&box_of(index)) {
+                    renew(index, body, other);
                 }
             }
         }
@@ -526,4 +707,63 @@ pub(super) fn sweep(
         .collect();
     jam.oriented = tracks.iter().map(|track| track.orientation).collect();
     jam
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La grille propose, sans doublon, toute boîte qui en touche une autre,
+    /// y compris après des déplacements et avec des boîtes immenses (plan).
+    #[test]
+    fn the_grid_finds_every_overlapping_box() {
+        let mut seed = 12_345_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let random_box = |next: &mut dyn FnMut() -> f64| {
+            let at = DVec3::new(next(), next(), next()) * 20.0 - 10.0;
+            let half = DVec3::new(next(), next(), next()) * 0.4 + 0.01;
+            Bounds {
+                min: at - half,
+                max: at + half,
+            }
+        };
+        let mut boxes: Vec<Bounds> = (0..400).map(|_| random_box(&mut next)).collect();
+        boxes.push(Bounds {
+            min: DVec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            max: DVec3::new(f64::INFINITY, f64::INFINITY, 0.0),
+        });
+        // Une longue boîte, comme celle d'un projectile rapide.
+        boxes.push(Bounds {
+            min: DVec3::new(-9.0, 0.0, 0.0),
+            max: DVec3::new(9.0, 0.2, 0.2),
+        });
+        let mut grid = Grid::new(&boxes);
+        for round in 0..3 {
+            for k in 0..boxes.len() {
+                let mut found = grid.near(&boxes[k]);
+                let count = found.len();
+                found.sort_unstable();
+                found.dedup();
+                assert_eq!(found.len(), count, "doublon proposé");
+                for (other, bounds) in boxes.iter().enumerate() {
+                    if bounds.overlaps(&boxes[k]) {
+                        assert!(
+                            found.binary_search(&other).is_ok(),
+                            "tour {round} : {other} manque pour {k}"
+                        );
+                    }
+                }
+            }
+            // Des boîtes changent de place, comme après des chocs.
+            for k in (round..400).step_by(7) {
+                boxes[k] = random_box(&mut next);
+                grid.update(k, &boxes[k]);
+            }
+        }
+    }
 }

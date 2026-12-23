@@ -25,12 +25,65 @@ pub(crate) fn separate(
         })
         .collect();
     let pairs = candidates(&items, solids, &boxes);
-    // Nombre de déplacements de chaque corps, et celui qu'avaient les deux
-    // corps d'une paire quand elle a été trouvée sans recouvrement : tant
-    // qu'aucun n'a bougé, la tester de nouveau donnerait la même réponse.
+    // Groupes de paires reliées par un corps mobile : chacun est séparé seul,
+    // avec ses propres tours et son propre repli, comme s'il était seul dans la
+    // scène (avant le 24 décembre 2026, un groupe difficile faisait passer toute
+    // la scène au repli).
+    let movable = |body: usize| solids[body].inverse_mass > 0.0;
+    let mut parents: Vec<usize> = (0..solids.len()).collect();
+    fn root(parents: &mut [usize], mut body: usize) -> usize {
+        while parents[body] != body {
+            parents[body] = parents[parents[body]];
+            body = parents[body];
+        }
+        body
+    }
+    for &(first, second) in &pairs {
+        let (a, b) = (items[first].body, items[second].body);
+        if movable(a) && movable(b) {
+            let (ra, rb) = (root(&mut parents, a), root(&mut parents, b));
+            parents[ra] = rb;
+        }
+    }
+    let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut of_root: BTreeMap<usize, usize> = BTreeMap::new();
+    for &(first, second) in &pairs {
+        let (a, b) = (items[first].body, items[second].body);
+        let moving = if movable(a) { a } else { b };
+        let head = root(&mut parents, moving);
+        let number = *of_root.entry(head).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[number].push((first, second));
+    }
+    // Nombre de déplacements de chaque corps, partagé : les groupes n'ont aucun
+    // corps mobile en commun.
     let mut moves = vec![0_u32; solids.len()];
+    let mut clear = true;
+    for group in &groups {
+        clear &= separate_group(solids, pulls, &items, group, effort, gaps, &mut moves);
+    }
+    clear
+}
+
+/// [`separate`] sur un groupe de paires sans corps mobile commun avec les autres.
+fn separate_group(
+    solids: &mut [Solid],
+    pulls: &[DVec3],
+    items: &[Item<'_>],
+    pairs: &[(usize, usize)],
+    effort: Effort,
+    gaps: &mut Gaps,
+    moves: &mut [u32],
+) -> bool {
+    // Nombre de déplacements qu'avaient les deux corps d'une paire quand elle a
+    // été trouvée sans recouvrement : tant qu'aucun n'a bougé, la tester de
+    // nouveau donnerait la même réponse.
     let mut cleared: Vec<Option<(u32, u32)>> = vec![None; pairs.len()];
-    for _ in 0..effort.separations {
+    // Pire recouvrement relatif des derniers tours, pour la séparation économe.
+    let mut worsts = [f64::INFINITY; STALL_ROUNDS];
+    for round in 0..effort.separations {
         gaps.prepare(
             pairs
                 .iter()
@@ -48,6 +101,7 @@ pub(crate) fn separate(
                 }),
         );
         let mut clear = true;
+        let mut worst = 0.0_f64;
         for (&(first, second), seen) in pairs.iter().zip(&mut cleared) {
             let (p, q) = (items[first], items[second]);
             let (a, b) = (p.body, q.body);
@@ -69,8 +123,10 @@ pub(crate) fn separate(
             ) else {
                 continue;
             };
-            if gap.distance < -effort.slop * geometry::scale(p.size, q.size) {
+            let scale = geometry::scale(p.size, q.size);
+            if gap.distance < -effort.slop * scale {
                 clear = false;
+                worst = worst.max(-gap.distance / scale);
                 let inverse = solids[a].inverse_mass + solids[b].inverse_mass;
                 let correction = gap.normal * (-gap.distance / inverse);
                 let (to_a, to_b) = (
@@ -88,9 +144,22 @@ pub(crate) fn separate(
         if clear {
             return true;
         }
+        if effort.economical {
+            let slot = &mut worsts[round % STALL_ROUNDS];
+            let stalled = worst > STALL_RATIO * *slot;
+            *slot = worst;
+            if stalled {
+                break;
+            }
+        }
     }
-    shock_separate(solids, pulls, &items, &pairs, effort, gaps)
+    shock_separate(solids, pulls, items, pairs, effort, gaps)
 }
+
+/// Séparation économe : elle passe au repli quand le pire recouvrement n'a
+/// pas été divisé par au moins `1 / STALL_RATIO` en `STALL_ROUNDS` tours.
+const STALL_ROUNDS: usize = 4;
+const STALL_RATIO: f64 = 0.5;
 
 /// Passages au plus de [`shock_separate`]. Sur l'effondrement d'un mur de béton
 /// sur un cube de 1 kg (rapport de masses jusqu'à 700), il en a fallu au plus

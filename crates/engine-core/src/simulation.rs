@@ -589,7 +589,24 @@ impl Simulation {
             iterations: iterations.max(1),
             separations,
             slop: slop.max(0.0),
+            economical: self.effort.economical,
         };
+    }
+
+    /// Séparation **économe**, une approximation d'Optimix
+    /// ([ADR 0024](../../../.agents/design/adr/0024-simulmax-and-optimix-as-settings.md)) :
+    /// quand l'écartement des recouvrements ne réduit plus assez le pire
+    /// recouvrement, il passe tout de suite à son repli (propagation des chocs)
+    /// au lieu d'épuiser ses tours. Moins de calcul quand des débris
+    /// s'entassent ; les positions changent un peu, les recouvrements restent
+    /// dans la même tolérance. Désactivée par défaut.
+    pub fn use_economical_separation(&mut self) {
+        self.effort.economical = true;
+    }
+
+    /// Annule [`Simulation::use_economical_separation`].
+    pub fn stop_economical_separation(&mut self) {
+        self.effort.economical = false;
     }
 
     /// Ajoute un corps mobile entre deux pas, avec ses modèles propres.

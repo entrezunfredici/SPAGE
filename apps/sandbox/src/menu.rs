@@ -18,6 +18,7 @@ pub enum Choice {
     Precision,
     Help,
     Stress,
+    Eco,
     SaveScenario,
     SaveReplay,
     /// Voir les sauvegardes.
@@ -39,6 +40,8 @@ pub enum Outcome {
     Start(Play),
     /// La précision a changé : l'appliquer à la scène.
     Precision,
+    /// Le mode éco a changé : l'appliquer à la scène.
+    Eco,
     SaveScenario,
     SaveReplay,
     Browse,
@@ -95,6 +98,7 @@ impl Menu {
                 Choice::Precision,
                 Choice::Help,
                 Choice::Stress,
+                Choice::Eco,
                 Choice::SaveScenario,
                 Choice::SaveReplay,
                 Choice::Browse,
@@ -145,6 +149,10 @@ impl Menu {
                 settings.stress = !settings.stress;
                 Outcome::Stay
             }
+            Choice::Eco => {
+                settings.eco = !settings.eco;
+                Outcome::Eco
+            }
             _ => Outcome::Stay,
         }
     }
@@ -163,7 +171,9 @@ impl Menu {
                 settings.precision = Precision::new(1);
                 Outcome::Precision
             }
-            Choice::Precision | Choice::Help | Choice::Stress => self.adjust(1, settings),
+            Choice::Precision | Choice::Help | Choice::Stress | Choice::Eco => {
+                self.adjust(1, settings)
+            }
             Choice::Resume => Outcome::Resume,
             Choice::Home => Outcome::Home,
             Choice::Quit => Outcome::Quit,
@@ -196,6 +206,10 @@ impl Menu {
                 }
                 Choice::Help => format!("AIDE AFFICHEE: {}", yes(settings.help)),
                 Choice::Stress => format!("EFFORTS EN COULEUR: {}", yes(settings.stress)),
+                Choice::Eco if settings.play == Play::Lab => {
+                    "MODE ECO: NON (AU JEU SEULEMENT)".to_string()
+                }
+                Choice::Eco => format!("MODE ECO: {}", yes(settings.eco)),
                 Choice::SaveScenario => "SAUVEGARDER LE SCENARIO DE DEPART".to_string(),
                 Choice::SaveReplay => "SAUVEGARDER LE REPLAY".to_string(),
                 Choice::Browse => "OUVRIR UNE SAUVEGARDE".to_string(),
@@ -220,6 +234,10 @@ impl Menu {
             Choice::Precision => {
                 lines.push("BASSE: PLUS FLUIDE, LES PIECES PEUVENT TREMBLER".into());
                 lines.push("HAUTE: PLUS FIDELE, PLUS LENT".into());
+            }
+            Choice::Eco => {
+                lines.push("MOINS DE CALCUL POUR LES TAS DE DEBRIS".into());
+                lines.push("LES DEBRIS FINISSENT UN PEU AILLEURS".into());
             }
             _ => {}
         }
@@ -288,5 +306,23 @@ mod tests {
         assert_eq!(menu.adjust(1, &mut settings), Outcome::Stay);
         assert_eq!(menu.activate(&mut settings), Outcome::Precision);
         assert_eq!(settings.precision.level(), 1);
+    }
+
+    #[test]
+    fn the_eco_switch_toggles_and_says_it_is_for_the_game() {
+        let mut settings = Settings::default();
+        let mut menu = Menu::new(Page::Settings);
+        menu.move_by(3);
+        assert_eq!(menu.activate(&mut settings), Outcome::Eco);
+        assert!(settings.eco);
+        assert!(menu.lines(&settings).iter().any(|l| l == "> MODE ECO: OUI"));
+        settings.play = Play::Lab;
+        assert!(
+            menu.lines(&settings)
+                .iter()
+                .any(|l| l.contains("AU JEU SEULEMENT"))
+        );
+        assert_eq!(menu.adjust(1, &mut settings), Outcome::Eco);
+        assert!(!settings.eco);
     }
 }

@@ -530,6 +530,16 @@ impl Scene {
         }
     }
 
+    /// Mode éco d'Optimix : séparation économe des recouvrements
+    /// ([`Simulation::use_economical_separation`]).
+    pub fn set_eco(&mut self, eco: bool) {
+        if eco {
+            self.simulation.use_economical_separation();
+        } else {
+            self.simulation.stop_economical_separation();
+        }
+    }
+
     fn add(
         &mut self,
         spawn: Spawn,
@@ -1554,6 +1564,79 @@ mod tests {
         times.sort_by(f64::total_cmp);
         println!(
             "{} pièces ; médiane {:.1} ms, p95 {:.1} ms, max {:.0} ms, total {:.0} ms, {late} pas sur 480 au-delà de {budget:.1} ms",
+            scene.len(),
+            times[240],
+            times[456],
+            times[479],
+            total
+        );
+    }
+
+    /// Mesure, pas un test : un bloc de béton de 80 cm lâché de 5 m sur une
+    /// pyramide de béton, au cran 4. Il se fend en une trentaine de morceaux.
+    /// `cargo test --release -p sandbox spike_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "mesure de performance"]
+    fn spike_cost() {
+        for eco in [false, true] {
+            println!("mode éco : {eco}");
+            spike(eco);
+        }
+    }
+
+    fn spike(eco: bool) {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        scene.set_precision(Precision::new(4));
+        scene.set_eco(eco);
+        let concrete = Material::named("BETON").unwrap();
+        let spike = Brush {
+            form: Form::Pyramid,
+            sides: 4,
+            size: DVec3::new(0.4, 0.4, 0.6),
+            material: concrete,
+            snap: false,
+            ..Brush::default()
+        };
+        place(
+            &mut scene,
+            &spike,
+            DVec3::new(-2.0, 0.0, 0.0),
+            Fixing::Resting,
+        );
+        run(&mut scene, 60);
+        let model = model(Form::Block, DVec3::splat(0.8), 6).unwrap();
+        let block = Spawn {
+            position: DVec3::new(-2.0, 0.0, 5.0),
+            orientation: DQuat::IDENTITY,
+            velocity: DVec3::ZERO,
+            mass: concrete.density * model.volume,
+            model,
+            color: [0.62, 0.62, 0.60],
+            material: concrete,
+            brush: None,
+        };
+        scene.add(block, &[], Fixing::Resting).unwrap();
+        let mut times: Vec<f64> = (0..480)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                scene.step().unwrap();
+                1e3 * start.elapsed().as_secs_f64()
+            })
+            .collect();
+        let mut hash = std::hash::DefaultHasher::new();
+        for body in scene.view().drawn(false) {
+            let (p, q) = (body.position, body.orientation);
+            for value in [p.x, p.y, p.z, q.x, q.y, q.z, q.w] {
+                std::hash::Hash::hash(&value.to_bits(), &mut hash);
+            }
+        }
+        println!("empreinte {:016x}", std::hash::Hasher::finish(&hash));
+        let total: f64 = times.iter().sum();
+        let budget = 1e3 * TIME_STEP;
+        let late = times.iter().filter(|&&t| t > budget).count();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{} pièces ; médiane {:.2} ms, p95 {:.1} ms, max {:.0} ms, total {:.0} ms, {late} pas sur 480 au-delà de {budget:.1} ms",
             scene.len(),
             times[240],
             times[456],

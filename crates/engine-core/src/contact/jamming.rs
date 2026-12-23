@@ -63,7 +63,7 @@ pub(super) fn unjam(
     let mut constraints: Vec<Constraint> = Vec::new();
     let mut owners: Vec<Key> = Vec::new();
     let mut known = BTreeSet::new();
-    let mut residual = 0.0;
+    let mut residual = 0.0_f64;
     let mut moved = grouped.clone();
     // Les vitesses changent : de nouvelles paires peuvent apparaître.
     for _ in 0..4 {
@@ -132,18 +132,18 @@ pub(super) fn unjam(
         for c in &constraints[old..] {
             c.apply(solids, c.normal * c.push + c.drag);
         }
-        let fastest = solids
-            .iter()
-            .map(|s| s.velocity.length())
-            .fold(0.0, f64::max);
-        let speed = fastest.max(1.0);
-        residual = iterate_useful(
+        // Précision relative à la plus grande vitesse du groupe, pas de la scène.
+        // Un groupe déjà résolu à un tour précédent, sans nouvelle contrainte,
+        // n'est pas repris ; son écart est gardé (au pire, un groupe rejoint plus
+        // tard et résolu alors est encore compté comme non convergé).
+        residual = residual.max(iterate_useful(
             gaps.compute(),
             solids,
             &mut constraints,
-            JAM_ACCURACY * speed,
+            Tolerance::Speed(JAM_ACCURACY),
             ITERATIONS,
-        ) / speed;
+            old,
+        ));
         for c in constraints.iter().filter(|c| c.push > 0.0) {
             moved[c.a] = true;
             moved[c.b] = true;
@@ -161,5 +161,6 @@ pub(super) fn unjam(
             kept.entry(key).or_default().push((c.arm_a, c.push, c.drag));
         }
     }
-    (kept, residual <= 1e-3, moved)
+    // Écart d'au plus `1e-3` de la vitesse : dix fois la précision demandée.
+    (kept, residual <= 10.0, moved)
 }

@@ -211,77 +211,202 @@ fn pass_once(solids: &mut [Solid], constraints: &mut [Constraint], prepared: &[P
     change
 }
 
+/// Tolérance d'une résolution, fixée **groupe par groupe** : un groupe de
+/// contacts sans corps mobile commun avec les autres est résolu comme s'il était
+/// seul dans la scène, à une précision qui ne dépend que de ses propres corps.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Tolerance<'a> {
+    /// Écart de vitesse absolu (m/s).
+    Fixed(f64),
+    /// Fois la plus grande vitesse des corps du groupe, au moins `1 m/s`.
+    Speed(f64),
+    /// `Scaled(facteur, échelles, repli)` : fois la plus grande échelle des corps
+    /// du groupe (indices de la scène) ; `repli` si elle est nulle (groupe sans
+    /// force, qui n'aurait sinon aucune tolérance).
+    Scaled(f64, &'a [f64], f64),
+    /// Fin des chocs : un groupe qui contient un choc élastique (restitution
+    /// `> 0`) suit `elastic` avec la limite d'itérations demandée ; les autres
+    /// suivent `resting` avec `limit`.
+    Settling {
+        elastic: f64,
+        resting: (f64, &'a [f64], f64),
+        limit: usize,
+    },
+    /// Seuls les groupes qui contiennent un choc élastique sont résolus, à la
+    /// tolérance donnée ; les autres ne sont pas touchés.
+    ElasticOnly(&'a Tolerance<'a>),
+}
+
+impl Tolerance<'_> {
+    /// Tolérance et limite d'itérations d'un groupe de contraintes
+    /// `constraints`, de limite demandée `limit` ; `members` donne l'indice dans
+    /// la scène et l'état de chacun de ses corps.
+    fn bound<'s>(
+        &self,
+        members: impl Iterator<Item = (usize, &'s Solid)>,
+        constraints: &[Constraint],
+        limit: usize,
+    ) -> (f64, usize) {
+        let elastic = constraints.iter().any(|c| c.restitution > 0.0);
+        match *self {
+            Self::Settling {
+                elastic: factor,
+                resting: (scale, scales, fallback),
+                limit: resting,
+            } => {
+                if elastic {
+                    (Self::Speed(factor).of(members), limit)
+                } else {
+                    (Self::Scaled(scale, scales, fallback).of(members), resting)
+                }
+            }
+            Self::ElasticOnly(inner) => {
+                let (bound, limit) = inner.bound(members, constraints, limit);
+                (bound, if elastic { limit } else { 0 })
+            }
+            _ => (self.of(members), limit),
+        }
+    }
+
+    /// Tolérance d'un groupe : `members` donne l'indice dans la scène et l'état
+    /// de chacun de ses corps.
+    fn of<'s>(&self, members: impl Iterator<Item = (usize, &'s Solid)>) -> f64 {
+        match *self {
+            Self::Settling { .. } | Self::ElasticOnly(_) => {
+                unreachable!("tolérance par groupe : voir `bound`")
+            }
+            Self::Fixed(value) => value,
+            Self::Speed(factor) => {
+                factor
+                    * members
+                        .map(|(_, s)| s.velocity.length())
+                        .fold(0.0, f64::max)
+                        .max(1.0)
+            }
+            Self::Scaled(factor, scales, fallback) => {
+                let largest = members.map(|(i, _)| scales[i]).fold(0.0, f64::max);
+                factor * if largest > 0.0 { largest } else { fallback }
+            }
+        }
+    }
+}
+
+/// Écart rapporté à la tolérance.
+fn ratio(change: f64, tolerance: f64) -> f64 {
+    if tolerance > 0.0 {
+        change / tolerance
+    } else if change == 0.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Gauss-Seidel projeté : impulsions successives et cumulées. La normale ne tire
 /// jamais ; le frottement reste dans le cône `|Pt| ≤ μ Pn`. Les passages sont
 /// accélérés par un gradient conjugué non lisse ([`Conjugate`]).
 ///
-/// S'arrête quand plus aucune vitesse ne change de plus de `tolerance` ;
-/// retourne le dernier plus grand changement.
-///
-/// Passé [`BURST`] passes, où la plupart des résolutions ont fini, chaque **groupe** de contacts sans corps mobile commun
-/// est mené seul à la même tolérance ([`converge`]) : un groupe difficile ne fait
-/// plus travailler les autres, et la résolution exacte ne voit que lui. Les
+/// Chaque **groupe** de contacts sans corps mobile commun est mené seul à sa
+/// propre tolérance ([`Tolerance`]), jusqu'à ce que plus aucune de ses vitesses ne
+/// change de plus qu'elle : le résultat d'un groupe ne dépend pas des autres
+/// (avant le 24 décembre 2026, les premières passes et la tolérance portaient sur
+/// toute la scène, et une pile changeait selon ce qui se passait ailleurs). Les
 /// groupes sont répartis sur les cœurs ; le résultat est le même au bit près quel
 /// que soit leur nombre.
+///
+/// Retourne le plus grand écart restant, rapporté à la tolérance de son groupe
+/// (`≤ 1` : convergé).
 pub(crate) fn iterate(
     compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
-    tolerance: f64,
+    tolerance: Tolerance<'_>,
     limit: usize,
 ) -> f64 {
-    let prepared: Vec<Prepared> = constraints.iter().map(|c| c.prepare(solids)).collect();
-    let change = passes(solids, constraints, &prepared, tolerance, limit.min(BURST));
-    if change <= tolerance || limit <= BURST {
-        return change;
+    iterate_from(compute, solids, constraints, tolerance, limit, 0)
+}
+
+/// Comme [`iterate`], sans reprendre les groupes dont toutes les contraintes
+/// sont de rang `< from` : déjà résolus à un tour précédent et inchangés depuis,
+/// les reprendre les modifierait sous leur tolérance selon que d'autres groupes
+/// ont demandé un tour de plus.
+pub(crate) fn iterate_from(
+    compute: &Compute,
+    solids: &mut [Solid],
+    constraints: &mut [Constraint],
+    tolerance: Tolerance<'_>,
+    limit: usize,
+    from: usize,
+) -> f64 {
+    if constraints.len() <= from {
+        return 0.0;
     }
+    let prepared: Vec<Prepared> = constraints.iter().map(|c| c.prepare(solids)).collect();
     // Un choc entre deux corps n'a qu'un groupe : inutile de parcourir la scène.
     let pair = |c: &Constraint| (c.a, c.b);
     let single = constraints.iter().all(|c| pair(c) == pair(&constraints[0]));
-    let mut islands = if single {
-        Vec::new()
-    } else {
-        islands(solids, constraints, &prepared)
-    };
-    if islands.len() <= 1 {
-        return converge(
-            solids,
-            constraints,
-            &prepared,
-            change,
-            tolerance,
-            limit,
-            DENSE,
-        );
+    if single {
+        let (a, b) = pair(&constraints[0]);
+        let members = [(a, &solids[a]), (b, &solids[b])].into_iter();
+        let (bound, limit) = tolerance.bound(members, constraints, limit);
+        let change = settle_group(solids, constraints, &prepared, bound, limit);
+        return ratio(change, bound);
     }
-    // Dans une grande scène, seuls les petits groupes ont droit à la résolution
-    // exacte : un gros amas y passerait des secondes sans converger (voir GROUP).
-    let dense = if unknowns(constraints, &Held::none(constraints)).len() <= DENSE {
-        DENSE
-    } else {
-        GROUP
-    };
-    let solve = |island: &mut Island| {
-        island.change = converge(
+    let mut islands = islands(solids, constraints, &prepared);
+    islands.retain(|island| island.ranks.last().is_some_and(|&rank| rank >= from));
+    let bounds: Vec<(f64, usize)> = islands
+        .iter()
+        .map(|island| {
+            let members = island.bodies.iter().copied().zip(&island.solids);
+            tolerance.bound(members, &island.constraints, limit)
+        })
+        .collect();
+    let mut work: Vec<(Island, (f64, usize))> = islands.into_iter().zip(bounds).collect();
+    let solve = |(island, (bound, limit)): &mut (Island, (f64, usize))| {
+        island.change = settle_group(
             &mut island.solids,
             &mut island.constraints,
             &island.prepared,
-            change,
-            tolerance,
-            limit,
-            dense,
+            *bound,
+            *limit,
         );
     };
     if constraints.len() >= SHARED {
-        compute.for_each_mut_from(2, &mut islands, |_, island| solve(island));
+        compute.for_each_mut_from(2, &mut work, |_, item| solve(item));
     } else {
-        islands.iter_mut().for_each(solve);
+        work.iter_mut().for_each(solve);
     }
-    let worst = islands.iter().map(|i| i.change).fold(0.0, f64::max);
-    for island in islands {
+    let worst = work
+        .iter()
+        .map(|(island, (bound, _))| ratio(island.change, *bound))
+        .fold(0.0, f64::max);
+    for (island, _) in work {
         island.write_back(solids, constraints);
     }
     worst
+}
+
+/// Un groupe : [`BURST`] passes, puis [`converge`] s'il n'a pas fini.
+fn settle_group(
+    solids: &mut [Solid],
+    constraints: &mut [Constraint],
+    prepared: &[Prepared],
+    tolerance: f64,
+    limit: usize,
+) -> f64 {
+    let change = passes(solids, constraints, prepared, tolerance, limit.min(BURST));
+    if change <= tolerance || limit <= BURST {
+        return change;
+    }
+    converge(
+        solids,
+        constraints,
+        prepared,
+        change,
+        tolerance,
+        limit,
+        DENSE,
+    )
 }
 
 /// Mène un groupe à la tolérance, `limit` passes au plus en comptant les
@@ -328,11 +453,6 @@ const REFINES: usize = 8;
 const BURST: usize = 64;
 /// Inconnues au-delà desquelles la matrice dense coûte trop cher.
 const DENSE: usize = 800;
-/// La même limite pour chaque groupe d'une scène qui, d'un bloc, dépasse
-/// [`DENSE`]. Mesuré sur 60 cubes versés : au-delà de 600 inconnues, tous les
-/// appels épuisaient leurs [`ROUNDS`] essais, en 4 à 6 s. Une tour de 10 cubes en
-/// a 120.
-const GROUP: usize = DENSE / 2;
 
 /// Part du cône de Coulomb au-delà de laquelle un contact est tenu pour glissant.
 const EDGE: f64 = 0.999;
@@ -532,22 +652,27 @@ impl Factor {
     ) -> Option<Self> {
         let n = unknowns.len();
         // `A` ne couple deux inconnues que par un corps commun : assemblée corps par
-        // corps (rang, signe, bras).
-        let mut touching: Vec<Vec<(usize, f64, DVec3)>> = vec![Vec::new(); solids.len()];
+        // corps (corps, rang, signe, bras), dans l'ordre des corps puis des rangs.
+        // Triées plutôt que rangées dans une liste par corps de la scène : un choc
+        // entre deux corps ne parcourt pas les `N` corps.
+        let mut touching: Vec<(usize, usize, f64, DVec3)> = Vec::with_capacity(2 * n);
         for (rank, &(index, _)) in unknowns.iter().enumerate() {
             let c = &constraints[index];
-            touching[c.a].push((rank, 1.0, c.arm_a));
-            touching[c.b].push((rank, -1.0, c.arm_b));
+            touching.push((c.a, rank, 1.0, c.arm_a));
+            touching.push((c.b, rank, -1.0, c.arm_b));
         }
+        // Tri stable : les rangs restent croissants pour chaque corps.
+        touching.sort_by_key(|entry| entry.0);
         let mut lower = vec![0.0; n * n];
-        for (body, list) in solids.iter().zip(&touching) {
+        for list in touching.chunk_by(|x, y| x.0 == y.0) {
+            let body = &solids[list[0].0];
             if body.inverse_mass == 0.0 {
                 continue;
             }
-            for &(i, si, ri) in list {
+            for &(_, i, si, ri) in list {
                 let di = unknowns[i].1;
                 let turn = body.inverse_inertia * ri.cross(di);
-                for &(j, sj, rj) in list.iter().take_while(|entry| entry.0 <= i) {
+                for &(_, j, sj, rj) in list.iter().take_while(|entry| entry.1 <= i) {
                     let dj = unknowns[j].1;
                     lower[i * n + j] +=
                         si * sj * (body.inverse_mass * di.dot(dj) + turn.dot(rj.cross(dj)));
@@ -845,20 +970,38 @@ fn roots(solids: &[Solid], constraints: &[Constraint]) -> Vec<usize> {
     parents
 }
 
-/// Numéro de groupe de chaque contrainte, dans l'ordre d'apparition.
+/// Numéro de groupe de chaque contrainte, dans l'ordre d'apparition. Même
+/// partition que [`roots`], mais sur les seuls corps des contraintes : appelée
+/// à chaque résolution, y compris pour le choc de deux corps, elle ne parcourt
+/// pas les `N` corps de la scène. La numérotation ne dépend que de la partition
+/// et de l'ordre des contraintes.
 fn groups(solids: &[Solid], constraints: &[Constraint]) -> Vec<usize> {
-    let mut parents = roots(solids, constraints);
-    let mut number = vec![usize::MAX; solids.len()];
+    let mut bodies: Vec<usize> = constraints.iter().flat_map(|c| [c.a, c.b]).collect();
+    bodies.sort_unstable();
+    bodies.dedup();
+    let local = |body: usize| {
+        bodies
+            .binary_search(&body)
+            .expect("corps d'une contrainte, rangé ci-dessus")
+    };
+    let movable = |body: usize| solids[body].inverse_mass > 0.0;
+    let mut parents: Vec<usize> = (0..bodies.len()).collect();
+    for c in constraints {
+        if movable(c.a) && movable(c.b) {
+            let (a, b) = (
+                root(&mut parents, local(c.a)),
+                root(&mut parents, local(c.b)),
+            );
+            parents[a] = b;
+        }
+    }
+    let mut number = vec![usize::MAX; bodies.len()];
     let mut next = 0;
     constraints
         .iter()
         .map(|c| {
-            let moving = if solids[c.a].inverse_mass > 0.0 {
-                c.a
-            } else {
-                c.b
-            };
-            let head = root(&mut parents, moving);
+            let moving = if movable(c.a) { c.a } else { c.b };
+            let head = root(&mut parents, local(moving));
             if number[head] == usize::MAX {
                 number[head] = next;
                 next += 1;
@@ -949,42 +1092,57 @@ const SHARED: usize = 64;
 /// - Ils sont parcourus **de proche en proche** à partir du décor fixe, avec le
 ///   pas de [`Conjugate`] après chaque passage ; sa direction repart de zéro
 ///   quand l'examen change l'ensemble parcouru.
-/// - Arrêt quand, sur **tous** les contacts, ni l'approche en trop ni, là où
-///   l'on pousse, la séparation en trop ne dépassent `accuracy` (m/s), ou après
-///   `limit` passages.
+/// - Arrêt quand, sur **tous** les contacts du groupe, ni l'approche en trop ni,
+///   là où l'on pousse, la séparation en trop ne dépassent la tolérance du
+///   groupe ([`Tolerance`], m/s), ou après `limit` passages.
 ///
-/// Retourne la pire approche en trop restante. Les groupes sans corps mobile
-/// commun sont résolus séparément, sur plusieurs cœurs : le résultat ne dépend
-/// pas de leur nombre.
+/// Retourne la pire approche en trop restante, rapportée à la tolérance de son
+/// groupe. Les groupes sans corps mobile commun sont résolus séparément, chacun
+/// comme s'il était seul, sur plusieurs cœurs : le résultat ne dépend pas de leur
+/// nombre. Les groupes dont toutes les contraintes sont de rang `< from` ne sont
+/// pas repris (voir [`iterate_from`]).
 pub(crate) fn iterate_useful(
     compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
-    accuracy: f64,
+    tolerance: Tolerance<'_>,
     limit: usize,
+    from: usize,
 ) -> f64 {
     let prepared: Vec<Prepared> = constraints.iter().map(|c| c.prepare(solids)).collect();
     let mut islands = islands(solids, constraints, &prepared);
+    islands.retain(|island| island.ranks.last().is_some_and(|&rank| rank >= from));
     let large = islands
         .iter()
         .filter(|i| i.constraints.len() >= SHARED)
         .count();
-    let solve = |island: &mut Island| {
+    let bounds: Vec<(f64, usize)> = islands
+        .iter()
+        .map(|island| {
+            let members = island.bodies.iter().copied().zip(&island.solids);
+            tolerance.bound(members, &island.constraints, limit)
+        })
+        .collect();
+    let mut work: Vec<(Island, (f64, usize))> = islands.into_iter().zip(bounds).collect();
+    let solve = |(island, (bound, limit)): &mut (Island, (f64, usize))| {
         island.change = useful(
             &mut island.solids,
             &mut island.constraints,
             &island.prepared,
-            accuracy,
-            limit,
+            *bound,
+            *limit,
         );
     };
     if large > 1 {
-        compute.for_each_mut_from(2, &mut islands, |_, island| solve(island));
+        compute.for_each_mut_from(2, &mut work, |_, item| solve(item));
     } else {
-        islands.iter_mut().for_each(solve);
+        work.iter_mut().for_each(solve);
     }
-    let worst = islands.iter().map(|i| i.change).fold(0.0, f64::max);
-    for island in islands {
+    let worst = work
+        .iter()
+        .map(|(island, (bound, _))| ratio(island.change, *bound))
+        .fold(0.0, f64::max);
+    for (island, _) in work {
         island.write_back(solids, constraints);
     }
     worst
@@ -1079,7 +1237,7 @@ pub(crate) fn rebound(
     compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
-    tolerance: f64,
+    tolerance: Tolerance<'_>,
     limit: usize,
 ) {
     if !constraints
@@ -1097,7 +1255,9 @@ pub(crate) fn rebound(
         c.push = 0.0;
         c.drag = DVec3::ZERO;
     }
-    iterate(compute, solids, constraints, tolerance, limit);
+    // Seuls les groupes qui rebondissent : les autres gardent leurs impulsions,
+    // rendues ci-dessous, sans être repris.
+    iterate(compute, solids, constraints, Tolerance::ElasticOnly(&tolerance), limit);
     for (c, (push, drag)) in constraints.iter_mut().zip(kept) {
         c.push += push * (1.0 + c.restitution);
         c.drag += drag;
@@ -1222,9 +1382,11 @@ mod tests {
             passes(&mut all, &mut every, &prepared, 0.0, 4_000);
             let allowed = f64::max(1e-3, missing(&all, &every));
             let (mut solids, mut constraints) = piles(&[4, 6, 3, 5, 2], friction);
-            let worst = iterate_useful(&Compute::new(), &mut solids, &mut constraints, 1e-3, 4_000);
+            let fixed = Tolerance::Fixed(1e-3);
+            let worst =
+                iterate_useful(&Compute::new(), &mut solids, &mut constraints, fixed, 4_000, 0);
             let lack = missing(&solids, &constraints);
-            assert_eq!(worst.to_bits(), lack.to_bits());
+            assert_eq!(worst.to_bits(), (lack / 1e-3).to_bits());
             assert!(lack <= allowed, "{friction} : {lack} pour {allowed}");
             assert!(
                 constraints
@@ -1233,7 +1395,7 @@ mod tests {
             );
             // Même résultat, groupe par groupe ou d'un seul tenant.
             let (mut again, mut repeated) = piles(&[4, 6, 3, 5, 2], friction);
-            iterate_useful(&Compute::new(), &mut again, &mut repeated, 1e-3, 4_000);
+            iterate_useful(&Compute::new(), &mut again, &mut repeated, fixed, 4_000, 0);
             assert_eq!(bits(&again, &repeated), bits(&solids, &constraints));
         }
     }
@@ -1257,7 +1419,7 @@ mod tests {
                 &Compute::serial(),
                 &mut alone,
                 &mut alone_c,
-                tolerance,
+                Tolerance::Fixed(tolerance),
                 limit,
             );
             assert!(alone_c.len() >= SHARED || friction == 0.0);
@@ -1267,13 +1429,13 @@ mod tests {
                     &Compute::with_threads(cores).unwrap(),
                     &mut solids,
                     &mut constraints,
-                    tolerance,
+                    Tolerance::Fixed(tolerance),
                     limit,
                 );
                 assert_eq!(found.to_bits(), expected.to_bits(), "{tolerance} {limit}");
                 assert_eq!(bits(&solids, &constraints), bits(&alone, &alone_c));
             }
-            if expected <= tolerance {
+            if expected <= 1.0 {
                 converged += 1;
             } else {
                 capped += 1;
@@ -1283,20 +1445,63 @@ mod tests {
     }
 
     /// Un groupe ne dépend pas des autres : résolu avec eux ou seul, mêmes bits.
+    /// Piles frottantes (arrêt à la limite), piles sans frottement qui convergent
+    /// à des passages différents (avant le 24 décembre 2026, les premières passes
+    /// continuaient pour toutes tant qu'une seule n'avait pas fini), et tolérance
+    /// relative à la vitesse avec une pile bien plus rapide que les autres.
     #[test]
     fn a_group_is_solved_as_if_it_were_alone() {
-        let heights = [12, 30, 7];
-        let solve = |heights: &[usize]| {
-            let (mut solids, mut constraints) = piles(heights, 0.5);
-            iterate(&Compute::new(), &mut solids, &mut constraints, 1e-9, 4_000);
-            (solids, constraints)
-        };
-        let (together, _) = solve(&heights);
-        for count in 1..=heights.len() {
-            let (some, _) = solve(&heights[..count]);
-            let shared = &together[..some.len()];
-            assert_eq!(bits(&some, &[]), bits(shared, &[]), "{count} piles");
+        let cases: [(&[usize], f64, f64); 3] =
+            [(&[12, 30, 7], 0.5, 1e-9), (&[4, 6, 3, 5, 2], 0.0, 1e-6), (&[3, 9, 2], 0.0, 1e-7)];
+        for (heights, friction, tolerance) in cases {
+            // `fast` : la dernière pile tombe bien plus vite que les autres.
+            let solve = |heights: &[usize], speed: bool, fast: bool| {
+                let (mut solids, mut constraints) = piles(heights, friction);
+                if fast {
+                    let last = *heights.last().unwrap();
+                    let count = solids.len();
+                    for s in &mut solids[count - last..] {
+                        s.velocity *= 50.0;
+                    }
+                }
+                let rule = if speed {
+                    Tolerance::Speed(tolerance)
+                } else {
+                    Tolerance::Fixed(tolerance)
+                };
+                iterate(&Compute::new(), &mut solids, &mut constraints, rule, 4_000);
+                (solids, constraints)
+            };
+            for speed in [false, true] {
+                let (together, all) = solve(heights, speed, speed);
+                for count in 1..heights.len() {
+                    let (some, own) = solve(&heights[..count], speed, false);
+                    let shared = &together[..some.len()];
+                    assert_eq!(bits(&some, &[]), bits(shared, &[]), "{count} piles");
+                    assert_eq!(bits(&[], &own), bits(&[], &all[..own.len()]), "{count}");
+                }
+            }
         }
+    }
+
+    /// `iterate_from` ne reprend pas un groupe déjà résolu : ajouter une pile
+    /// ensuite laisse les autres au bit près.
+    #[test]
+    fn a_solved_group_is_not_taken_again() {
+        let (mut solids, mut constraints) = piles(&[4, 6], 0.0);
+        let first = Tolerance::Fixed(1e-6);
+        iterate(&Compute::new(), &mut solids, &mut constraints, first, 4_000);
+        let (before, kept) = (bits(&solids, &[]), bits(&[], &constraints));
+        // Même scène plus une pile : les contraintes de la troisième pile
+        // viennent après celles des deux premières.
+        let (mut more, mut more_c) = piles(&[4, 6, 5], 0.0);
+        let old = constraints.len();
+        more[..solids.len()].clone_from_slice(&solids);
+        more_c[..old].clone_from_slice(&constraints);
+        iterate_from(&Compute::new(), &mut more, &mut more_c, first, 4_000, old);
+        assert_eq!(bits(&more[..solids.len()], &[]), before);
+        assert_eq!(bits(&[], &more_c[..old]), kept);
+        assert!(more_c[old..].iter().any(|c| c.push > 0.0));
     }
 
     /// Retirer des inconnues d'une factorisation gardée donne la solution d'une

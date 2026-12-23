@@ -65,6 +65,8 @@ enum Action {
     /// Donner un corps au joueur à cet endroit, ou le retirer.
     Body(Option<DVec3>),
     Precision(Precision),
+    /// Mode éco d'Optimix, actif ou non.
+    Eco(bool),
     /// Commencer à enregistrer, s'il n'y a pas déjà un enregistrement.
     Record,
     SaveScenario,
@@ -227,6 +229,7 @@ impl App {
                 Ok(new) => {
                     *scene = new;
                     scene.set_precision(self.settings.precision);
+                    scene.set_eco(self.settings.eco_active());
                     self.camera = Camera::new();
                     if self.solid
                         && let Err(error) = scene.set_player(Some(self.camera.eye))
@@ -300,6 +303,7 @@ impl App {
                 }
             }
             Action::Precision(precision) => scene.set_precision(precision),
+            Action::Eco(eco) => scene.set_eco(eco),
             Action::Record => scene.record(),
             Action::SaveScenario => {
                 let scenario = scene.scenario(self.settings.precision);
@@ -420,6 +424,7 @@ impl App {
                 self.actions
                     .push(Action::Precision(self.settings.precision));
             }
+            Outcome::Eco => self.actions.push(Action::Eco(self.settings.eco_active())),
             Outcome::Resume => self.menu = None,
             Outcome::SaveScenario if self.settings.play == Play::Lab => {
                 self.actions.push(Action::SaveScenario);

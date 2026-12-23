@@ -701,3 +701,64 @@ fn a_fast_spinning_box_hitting_a_block_conserves_both_momenta() {
     assert!((l - l0).length() <= 1e-3 * l0.length(), "{l} contre {l0}");
     assert!(e <= e0 * (1.0 + 1e-9), "{e} J contre {e0} J");
 }
+
+/// Bloc d'acier de 4 kg lâché sur une barre d'acier encastrée (`E = 210 GPa`) :
+/// le couplage d'un contact aussi raide échouait (`NotConverged("couplage
+/// rigide")` vers le 60e pas, 1 à 53 s par pas, mesuré le 23 décembre 2026) tant
+/// que les systèmes de Newton étaient résolus par gradient conjugué. Avec la
+/// factorisation directe, chaque pas aboutit et le bloc se pose. Long (~15 s).
+#[test]
+#[ignore = "long : ~15 s en release"]
+fn a_steel_block_dropped_on_a_steel_bar_comes_to_rest_on_it() {
+    let mesh = TetMesh::block(DVec3::new(2.0, 0.03, 0.03), (20, 2, 2)).unwrap();
+    let bar = Solid::new(mesh, Material::new(210e9, 0.3, 7800.0).unwrap());
+    let mut state = bar.rest_state();
+    let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+        .filter(|&i| state.positions[i].x.abs() < 1e-12)
+        .map(|i| (i, [true; 3]))
+        .collect();
+    let weights: Vec<DVec3> = bar.masses().iter().map(|m| DVec3::Z * (-G * m)).collect();
+    let side = 0.08;
+    let mass = 7800.0 * side * side * side;
+    let start = DVec3::new(1.5, 0.015, 0.03 + side / 2.0 + 0.2);
+    let mut block = RigidBody::new(
+        Primitive::Box {
+            half: DVec3::splat(side / 2.0),
+        },
+        mass,
+        start,
+    )
+    .unwrap();
+    block.load = DVec3::Z * (-G * mass);
+    let mut bodies = [block];
+    let mut touched = false;
+    for _ in 0..120 {
+        let report = bar
+            .step_with_bodies_report(
+                &mut state,
+                &weights,
+                &fixed,
+                1.0 / 120.0,
+                Scheme::BackwardEuler,
+                &[],
+                &mut bodies,
+                0.5,
+            )
+            .unwrap();
+        touched |= report.touching > 0;
+    }
+    assert!(touched);
+    let block = &bodies[0];
+    // Posé : immobile, sa face basse sur le dessus de la barre fléchie (sous sa
+    // hauteur de repos, de moins d'un centimètre).
+    assert!(block.velocity.length() <= 1e-2, "{}", block.velocity);
+    let bottom = block.center.z - side / 2.0;
+    let top = state
+        .positions
+        .iter()
+        .filter(|p| (p.x - 1.5).abs() <= 0.05)
+        .map(|p| p.z)
+        .fold(f64::MIN, f64::max);
+    assert!((bottom - top).abs() <= 1e-3, "{bottom} contre {top}");
+    assert!(top < 0.03 && top > 0.02, "dessus de la barre {top}");
+}

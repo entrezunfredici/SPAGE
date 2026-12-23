@@ -181,24 +181,19 @@ pub(super) fn settle(
         if constraints.len() == old {
             break;
         }
-        let speed = solids
-            .iter()
-            .map(|s| s.velocity.length())
-            .fold(0.0, f64::max)
-            .max(1.0);
         // Un choc élastique doit rendre toute son énergie : même précision que
         // `collide`. Sinon, ce sont des appuis : même effort que `rest`. À
         // pleine précision, un tas de 60 cubes passait ici le double du temps
-        // de tout le reste du pas (mesuré).
-        let (tolerance, limit) = if constraints.iter().any(|c| c.restitution > 0.0) {
-            (1e-13 * speed, ITERATIONS)
-        } else {
-            (
-                1e-8 * gained.iter().copied().fold(0.0, f64::max),
-                iterations,
-            )
+        // de tout le reste du pas (mesuré). Tolérances groupe par groupe ; les
+        // groupes sans nouvelle contrainte ne sont pas repris.
+        let elastic = Tolerance::Speed(1e-13);
+        let most = gained.iter().copied().fold(0.0, f64::max);
+        let tolerance = Tolerance::Settling {
+            elastic: 1e-13,
+            resting: (1e-8, gained, most),
+            limit: iterations,
         };
-        iterate(gaps.compute(), solids, &mut constraints, tolerance, limit);
+        iterate_from(gaps.compute(), solids, &mut constraints, tolerance, ITERATIONS, old);
         // Position : chaque point finit au contact. Vitesse : un choc arrête
         // toute l'approche, puis rend la part élastique.
         let stopped: Vec<(DVec3, DVec3)> = solids.iter().map(|s| (s.velocity, s.angular)).collect();
@@ -209,19 +204,20 @@ pub(super) fn settle(
             {
                 c.target = 0.0;
             }
-            iterate(
+            iterate_from(
                 gaps.compute(),
                 solids,
                 &mut constraints,
-                1e-13 * speed,
+                Tolerance::ElasticOnly(&elastic),
                 ITERATIONS,
+                old,
             );
         }
         rebound(
             gaps.compute(),
             solids,
             &mut constraints[old..],
-            1e-13 * speed,
+            elastic,
             ITERATIONS,
         );
         for ((total, s), (velocity, angular)) in bounced.iter_mut().zip(solids.iter()).zip(stopped)

@@ -6,7 +6,7 @@
 //! recouvrements restants sont écartés.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use glam::{DMat3, DQuat, DVec3};
@@ -15,7 +15,9 @@ use crate::geometry::{self, Bounds, Piece};
 use crate::manifold::manifold;
 use crate::memo::Gaps;
 use crate::rotation::{Spin, world_inverse};
-use crate::solver::{Constraint, ITERATIONS, Solid, iterate, iterate_useful, rebound};
+use crate::solver::{
+    Constraint, ITERATIONS, Solid, Tolerance, iterate, iterate_from, iterate_useful, rebound,
+};
 use crate::{BodyId, Shape, SimulationError};
 
 mod broad_phase;
@@ -333,6 +335,9 @@ pub(crate) struct Effort {
     pub(crate) separations: usize,
     /// Recouvrement toléré, relatif à la taille des pièces.
     pub(crate) slop: f64,
+    /// Séparation **économe** : passer au repli dès que la séparation
+    /// ordinaire stagne, au lieu d'épuiser ses tours.
+    pub(crate) economical: bool,
 }
 
 impl Default for Effort {
@@ -341,6 +346,7 @@ impl Default for Effort {
             iterations: ITERATIONS,
             separations: 200,
             slop: 1e-9,
+            economical: false,
         }
     }
 }

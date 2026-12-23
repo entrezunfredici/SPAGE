@@ -5,6 +5,7 @@ use glam::DVec3;
 use crate::contact::{self, Gap, PenaltyContact, Sample};
 use engine_core::Compute;
 
+use crate::direct::Envelope;
 use crate::element::{self, Element, Incidence, Pattern};
 use crate::{DeformableError, Material, TetMesh};
 
@@ -41,6 +42,9 @@ pub struct Solid {
     pub(crate) incidence: Incidence,
     /// Place des blocs de la rigidité assemblée.
     pub(crate) pattern: Pattern,
+    /// Factorisation directe des systèmes de Newton, si elle est bon marché pour
+    /// ce maillage ; sinon gradient conjugué (voir `direct.rs`).
+    pub(crate) direct: Option<Envelope>,
     /// Politique de calcul parallèle (par défaut tous les cœurs).
     pub(crate) compute: Compute,
     /// Masse concentrée en chaque sommet (kg) : `ρ W / 4` par élément.
@@ -82,6 +86,7 @@ impl Solid {
         let elements = element::elements(&mesh);
         let incidence = Incidence::new(&elements, mesh.rest.len());
         let pattern = Pattern::new(&elements, &incidence);
+        let direct = Envelope::new(&pattern);
         let mut masses = vec![0.0; mesh.rest.len()];
         for e in &elements {
             for &n in &e.nodes {
@@ -96,6 +101,7 @@ impl Solid {
             elements,
             incidence,
             pattern,
+            direct,
             compute: Compute::new(),
             masses,
             damping: (0.0, 0.0),
@@ -130,6 +136,8 @@ impl Solid {
     /// **au carré** du gradient conjugué, `1e-26` par défaut). Les relâcher
     /// (`1e-9` et `1e-18`) divise le temps de calcul par `~2` pour un pas
     /// qui reste précis à `~1e-9` : pour le temps réel, pas pour les validations.
+    /// `cg` ne sert pas quand le maillage est assez petit pour une factorisation
+    /// directe (voir `direct.rs`), exacte à l'arrondi près.
     pub fn with_tolerance(mut self, newton: f64, cg: f64) -> Result<Self, DeformableError> {
         if !(newton.is_finite() && newton > 0.0 && cg.is_finite() && cg > 0.0) {
             return Err(DeformableError::InvalidInput("précision : valeurs > 0"));
@@ -211,7 +219,7 @@ impl Solid {
     /// Équilibre statique sous des charges mortes `loads` (N par sommet), avec
     /// des sommets bloqués : `fixed` donne `(sommet, [x, y, z])`, `true` pour une
     /// composante bloquée à sa position de repos. Newton à rotations gelées dans
-    /// la rigidité, gradient conjugué sans matrice. Retourne les positions.
+    /// la rigidité, factorisation directe ou gradient conjugué. Retourne les positions.
     ///
     /// Les blocages doivent supprimer les mouvements rigides, sinon le système
     /// est singulier et le calcul échoue.
@@ -624,7 +632,12 @@ impl Solid {
     }
 
     /// Résout `(mass_shift M + stiff_shift K) δ = rhs` sur les degrés de liberté
-    /// libres (`mass_shift = 0`, `stiff_shift = 1` : équilibre statique).
+    /// libres (`mass_shift = 0`, `stiff_shift = 1` : équilibre statique), par
+    /// gradient conjugué préconditionné. Si le maillage permet une factorisation
+    /// directe (voir `direct.rs`), le gradient conjugué n'a droit qu'au nombre
+    /// d'itérations qui coûte autant qu'elle : un système bien conditionné (solide
+    /// mou) converge avant et garde exactement son résultat, un système mal
+    /// conditionné (barre d'acier fine) passe à la factorisation.
     #[allow(clippy::too_many_arguments)]
     fn conjugate_gradient(
         &self,
@@ -635,6 +648,80 @@ impl Solid {
         stiff_shift: f64,
         touching: &[PenaltyContact],
         stiffness_diagonal: &mut Option<Vec<DVec3>>,
+    ) -> Result<Vec<DVec3>, DeformableError> {
+        let n = rhs.len();
+        // `K` assemblée une fois par résolution : chaque produit ne lit plus que
+        // ses blocs, au lieu de refaire la réponse de chaque élément.
+        let blocks = self.pattern.assemble(
+            &self.elements,
+            &self.incidence,
+            &self.compute,
+            &self.material,
+            rotations,
+        );
+        let system = (mass_shift, stiff_shift, touching);
+        let Some(envelope) = &self.direct else {
+            let limit = 10 * 3 * n + 100;
+            return self.iterate(
+                &blocks,
+                rhs,
+                project,
+                system,
+                rotations,
+                stiffness_diagonal,
+                limit,
+            );
+        };
+        // Coût d'une itération : un produit par les blocs (`18` opérations par
+        // bloc) et une dizaine d'opérations vectorielles par degré de liberté.
+        let iteration = 18.0 * blocks.len() as f64 + 30.0 * n as f64;
+        let budget = (envelope.budget() / iteration).ceil() as usize;
+        if budget > 0 {
+            match self.iterate(
+                &blocks,
+                rhs,
+                project,
+                system,
+                rotations,
+                stiffness_diagonal,
+                budget,
+            ) {
+                Err(DeformableError::NotConverged(_)) => {}
+                done => return done,
+            }
+        }
+        // Projection de chaque sommet : `project` agit sommet par sommet, ses
+        // images des trois axes en sont les colonnes.
+        let mut columns = [vec![DVec3::X; n], vec![DVec3::Y; n], vec![DVec3::Z; n]];
+        for column in &mut columns {
+            project(column);
+        }
+        let projections: Vec<glam::DMat3> = (0..n)
+            .map(|i| glam::DMat3::from_cols(columns[0][i], columns[1][i], columns[2][i]))
+            .collect();
+        envelope.solve(
+            &self.pattern,
+            &blocks,
+            &self.masses,
+            mass_shift,
+            stiff_shift,
+            touching,
+            &projections,
+            rhs,
+        )
+    }
+
+    /// Gradient conjugué préconditionné (Jacobi), au plus `limit` itérations.
+    #[allow(clippy::too_many_arguments)]
+    fn iterate(
+        &self,
+        blocks: &[glam::DMat3],
+        rhs: &[DVec3],
+        project: &impl Fn(&mut [DVec3]),
+        (mass_shift, stiff_shift, touching): (f64, f64, &[PenaltyContact]),
+        rotations: &[glam::DMat3],
+        stiffness_diagonal: &mut Option<Vec<DVec3>>,
+        limit: usize,
     ) -> Result<Vec<DVec3>, DeformableError> {
         let n = rhs.len();
         let dot = |a: &[DVec3], b: &[DVec3]| self.compute.sum(a.len(), |i| a[i].dot(b[i]));
@@ -688,23 +775,14 @@ impl Solid {
         precondition(&r, &mut z);
         let mut p = z.clone();
         let mut k_p = vec![DVec3::ZERO; n];
-        // `K` assemblée une fois par résolution : chaque produit ne lit plus que
-        // ses blocs, au lieu de refaire la réponse de chaque élément.
-        let blocks = self.pattern.assemble(
-            &self.elements,
-            &self.incidence,
-            &self.compute,
-            &self.material,
-            rotations,
-        );
         let mut rr = dot(&r, &r);
         let mut rz = dot(&r, &z);
         let stop = self.tolerance.1 * rr;
-        for _ in 0..(10 * 3 * n + 100) {
+        for _ in 0..limit {
             if rr <= stop {
                 return Ok(solution);
             }
-            self.pattern.apply(&self.compute, &blocks, &p, &mut k_p);
+            self.pattern.apply(&self.compute, blocks, &p, &mut k_p);
             if stiff_shift != 1.0 {
                 for k in k_p.iter_mut() {
                     *k *= stiff_shift;

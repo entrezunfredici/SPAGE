@@ -429,6 +429,16 @@ impl Pattern {
         blocks
     }
 
+    /// Structure donnée ligne par ligne (`rows` : début de chaque ligne dans
+    /// `columns`), pour d'autres éléments : [`Self::assemble`] n'y sert pas.
+    pub(crate) fn from_rows(rows: Vec<usize>, columns: Vec<usize>) -> Self {
+        Self {
+            rows,
+            columns,
+            slots: Vec::new(),
+        }
+    }
+
     /// Nombre de sommets.
     pub(crate) fn nodes(&self) -> usize {
         self.rows.len() - 1

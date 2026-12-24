@@ -103,8 +103,20 @@ pub(super) fn rest(
     // ses corps pendant le pas (forces ou rotation), pas de celle de la scène.
     let scales: Vec<f64> = gained.iter().zip(&spin).map(|(g, s)| g.max(*s)).collect();
     let tolerance = Tolerance::Scaled(1e-8, &scales, largest);
-    let residual = iterate(gaps.compute(), solids, &mut constraints, tolerance, iterations);
-    rebound(gaps.compute(), solids, &mut constraints, tolerance, iterations);
+    let residual = iterate(
+        gaps.compute(),
+        solids,
+        &mut constraints,
+        tolerance,
+        iterations,
+    );
+    rebound(
+        gaps.compute(),
+        solids,
+        &mut constraints,
+        tolerance,
+        iterations,
+    );
     // Au-delà d'un millième de la vitesse gagnée par pas, l'écart est signalé.
     let converged = residual <= 1e5;
 

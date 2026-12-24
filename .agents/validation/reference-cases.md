@@ -276,6 +276,16 @@ Voir la [fiche](../knowledge/physics/mechanics/deformable-solids.md). Dans `crat
 - **Poutre en porte-à-faux**, `L = 1 m`, section `0,1 × 0,1 m`, `E = 1 GPa`, `ν = 0,3`, charge `100 N` en bout (flèche d'Euler-Bernoulli `4,000 mm`, avec cisaillement de Timoshenko `κ = 5/6` : `4,031 mm`). Flèche mesurée sur la flèche de Timoshenko, par éléments dans l'épaisseur : `1 → 0,219`, `2 → 0,504`, `3 → 0,684`, `4 → 0,787`, `6 → 0,887`, `8 → 0,930`, `12 → 0,963`. **Verrouillage** : les tétraèdres linéaires raidissent la flexion, la flèche approche la théorie par le bas ; ordre de convergence mesuré environ `1,6` (test `≥ 1,4`, long). Ne pas valider de flexion avec moins de 8 éléments dans l'épaisseur à mieux que 10 %.
 - Refus : positions de mauvaise longueur, blocages inconnus, rigidité singulière (sans appuis), élément retourné.
 
+### Flexion, tétraèdres quadratiques
+
+Dans `crates/physics-deformable/tests/quadratic.rs`. Poutre d'acier encastrée `2 m × 3 cm × 3 cm`, `10 N` répartis sur le bout libre, flèche de Timoshenko `P L³/(3 E I) + P L/(κ G A)` (`1,882 mm`). Statique (`h → ∞`).
+
+- **20 × 2 × 2 divisions** : quadratiques à `3 %` (mesuré `0,991`) ; linéaires `< 0,35` (mesuré `0,070`, verrouillage).
+- **10 × 1 × 1 divisions** : quadratiques à `6 %` (mesuré `0,977`).
+- **Forces = −∇énergie** (différences centrées), **mouvement rigide** sans énergie (`≤ 1e-9 J`) ni force, **corps libre** (trapèzes) : quantité de mouvement conservée, moment cinétique à `1e-5` (dérive du schéma : `2,3e-6`, contre `5,1e-6` en linéaire), énergie à `1e-3`.
+- **Bloc posé au sol** : ne traverse pas (`≥ −1e-6 m`), vitesse finale `≤ 1e-3 m/s`.
+- Refus : `mechanical_heat` sur des éléments quadratiques.
+
 ### Dynamique (M1, étape 2)
 
 Dans `crates/physics-deformable/tests/dynamics.rs`. Deux schémas implicites, Newton à rigidité gelée et gradient conjugué : Euler implicite (ordre 1, dissipatif) et règle des trapèzes (Newmark `β = 1/4`, `γ = 1/2`).

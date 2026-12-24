@@ -1257,7 +1257,13 @@ pub(crate) fn rebound(
     }
     // Seuls les groupes qui rebondissent : les autres gardent leurs impulsions,
     // rendues ci-dessous, sans être repris.
-    iterate(compute, solids, constraints, Tolerance::ElasticOnly(&tolerance), limit);
+    iterate(
+        compute,
+        solids,
+        constraints,
+        Tolerance::ElasticOnly(&tolerance),
+        limit,
+    );
     for (c, (push, drag)) in constraints.iter_mut().zip(kept) {
         c.push += push * (1.0 + c.restitution);
         c.drag += drag;
@@ -1383,8 +1389,14 @@ mod tests {
             let allowed = f64::max(1e-3, missing(&all, &every));
             let (mut solids, mut constraints) = piles(&[4, 6, 3, 5, 2], friction);
             let fixed = Tolerance::Fixed(1e-3);
-            let worst =
-                iterate_useful(&Compute::new(), &mut solids, &mut constraints, fixed, 4_000, 0);
+            let worst = iterate_useful(
+                &Compute::new(),
+                &mut solids,
+                &mut constraints,
+                fixed,
+                4_000,
+                0,
+            );
             let lack = missing(&solids, &constraints);
             assert_eq!(worst.to_bits(), (lack / 1e-3).to_bits());
             assert!(lack <= allowed, "{friction} : {lack} pour {allowed}");
@@ -1451,8 +1463,11 @@ mod tests {
     /// relative à la vitesse avec une pile bien plus rapide que les autres.
     #[test]
     fn a_group_is_solved_as_if_it_were_alone() {
-        let cases: [(&[usize], f64, f64); 3] =
-            [(&[12, 30, 7], 0.5, 1e-9), (&[4, 6, 3, 5, 2], 0.0, 1e-6), (&[3, 9, 2], 0.0, 1e-7)];
+        let cases: [(&[usize], f64, f64); 3] = [
+            (&[12, 30, 7], 0.5, 1e-9),
+            (&[4, 6, 3, 5, 2], 0.0, 1e-6),
+            (&[3, 9, 2], 0.0, 1e-7),
+        ];
         for (heights, friction, tolerance) in cases {
             // `fast` : la dernière pile tombe bien plus vite que les autres.
             let solve = |heights: &[usize], speed: bool, fast: bool| {

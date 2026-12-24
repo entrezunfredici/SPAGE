@@ -105,6 +105,28 @@ impl Envelope {
         projections: &[DMat3],
         rhs: &[DVec3],
     ) -> Result<Vec<DVec3>, DeformableError> {
+        let values = self.factorize(
+            pattern,
+            blocks,
+            masses,
+            (mass_shift, stiff_shift),
+            touching,
+            projections,
+        )?;
+        Ok(self.apply_inverse(&values, projections, rhs))
+    }
+
+    /// Factorisation de `P A P + (I − P)` (voir [`Self::solve`]), à réutiliser
+    /// avec [`Self::apply_inverse`] pour plusieurs seconds membres.
+    pub(crate) fn factorize(
+        &self,
+        pattern: &Pattern,
+        blocks: &[DMat3],
+        masses: &[f64],
+        (mass_shift, stiff_shift): (f64, f64),
+        touching: &[PenaltyContact],
+        projections: &[DMat3],
+    ) -> Result<Vec<f64>, DeformableError> {
         let nodes = self.rank.len();
         let mut values = vec![0.0; *self.start.last().unwrap_or(&0)];
         // Ajoute le bloc `block` en (sommet `a`, sommet `b`), partie inférieure.
@@ -153,19 +175,31 @@ impl Envelope {
             add(a, a, DMat3::IDENTITY - *p, &mut values);
         }
         self.factor(&mut values)?;
+        Ok(values)
+    }
+
+    /// `δ = P (P A P + (I − P))⁻¹ rhs` pour une factorisation de
+    /// [`Self::factorize`] ; `rhs` déjà projeté.
+    pub(crate) fn apply_inverse(
+        &self,
+        values: &[f64],
+        projections: &[DMat3],
+        rhs: &[DVec3],
+    ) -> Vec<DVec3> {
+        let nodes = self.rank.len();
         let mut x = vec![0.0; 3 * nodes];
         for (a, value) in rhs.iter().enumerate() {
             for axis in 0..3 {
                 x[3 * self.rank[a] + axis] = value[axis];
             }
         }
-        self.substitute(&values, &mut x);
-        Ok((0..nodes)
+        self.substitute(values, &mut x);
+        (0..nodes)
             .map(|a| {
                 let r = 3 * self.rank[a];
                 projections[a] * DVec3::new(x[r], x[r + 1], x[r + 2])
             })
-            .collect())
+            .collect()
     }
 
     /// Cholesky `A = L Lᵀ` en place, ligne par ligne (George et Liu, § 4.3).

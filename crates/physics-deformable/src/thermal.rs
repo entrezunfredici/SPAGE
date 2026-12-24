@@ -154,6 +154,11 @@ impl Solid {
         time_step: f64,
         scheme: Scheme,
     ) -> Result<Vec<f64>, DeformableError> {
+        if self.quadratic.is_some() {
+            return Err(DeformableError::InvalidInput(
+                "chaleur de la déformation : tétraèdres linéaires seulement",
+            ));
+        }
         let thermal = self.thermal_properties()?;
         self.check_temperatures(temperatures)?;
         self.check(&before.positions)?;

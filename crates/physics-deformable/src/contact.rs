@@ -347,6 +347,12 @@ struct Pass {
     next: State,
     touching: usize,
     impulses: Vec<(DVec3, DVec3)>,
+    /// Dérivée des impulsions des corps (6 composantes chacun : linéaire puis
+    /// angulaire) par rapport à leurs vitesses supposées, en ligne :
+    /// `jacobian[6 B × ligne + colonne]`. Poussée normale des sommets tenus
+    /// seulement (ni frottement ni pénalité des faces) ; `None` sans
+    /// factorisation directe.
+    jacobian: Option<Vec<f64>>,
 }
 
 /// Passes du point fixe qui repartent de la solution de la passe précédente.
@@ -460,6 +466,66 @@ fn anderson(history: &mut Vec<(Vec<f64>, Vec<f64>)>, x: &[f64], r: &[f64]) -> Ve
         }
     }
     next
+}
+
+/// Dérivée du résidu `r(x) = G(x) − x` du couplage avec les corps rigides,
+/// `M⁻¹ ∂J/∂x − I` (en ligne), `M⁻¹` agissant par corps (masse, inertie à
+/// l'orientation de départ).
+fn coupling_matrix(bodies: &[RigidBody], jacobian: &[f64]) -> Vec<f64> {
+    let size = 6 * bodies.len();
+    let mut matrix = vec![0.0; size * size];
+    for (k, b) in bodies.iter().enumerate() {
+        let inverse = b.inverse_inertia_at(b.orientation);
+        for column in 0..size {
+            let entry = |row: usize| jacobian[row * size + column];
+            let linear = DVec3::new(entry(6 * k), entry(6 * k + 1), entry(6 * k + 2)) / b.mass;
+            let angular =
+                inverse * DVec3::new(entry(6 * k + 3), entry(6 * k + 4), entry(6 * k + 5));
+            for axis in 0..3 {
+                matrix[(6 * k + axis) * size + column] = linear[axis];
+                matrix[(6 * k + 3 + axis) * size + column] = angular[axis];
+            }
+        }
+    }
+    for i in 0..size {
+        matrix[i * size + i] -= 1.0;
+    }
+    matrix
+}
+
+/// Résout `B y = r` (`B` dense, en ligne), par élimination de Gauss avec
+/// pivot partiel ; `None` si `B` est singulière.
+fn solve_dense(size: usize, b: &[f64], r: &[f64]) -> Option<Vec<f64>> {
+    let mut matrix: Vec<Vec<f64>> = (0..size)
+        .map(|i| {
+            let mut row = b[i * size..(i + 1) * size].to_vec();
+            row.push(r[i]);
+            row
+        })
+        .collect();
+    for col in 0..size {
+        let pivot = (col..size)
+            .max_by(|a, b| matrix[*a][col].abs().total_cmp(&matrix[*b][col].abs()))
+            .unwrap_or(col);
+        matrix.swap(col, pivot);
+        let d = matrix[col][col];
+        if d.abs() <= 1e-300 || !d.is_finite() {
+            return None;
+        }
+        for row in col + 1..size {
+            let factor = matrix[row][col] / d;
+            for k in col..=size {
+                let sub = matrix[col][k] * factor;
+                matrix[row][k] -= sub;
+            }
+        }
+    }
+    let mut y = vec![0.0; size];
+    for i in (0..size).rev() {
+        let tail: f64 = (i + 1..size).map(|j| matrix[i][j] * y[j]).sum();
+        y[i] = (matrix[i][size] - tail) / matrix[i][i];
+    }
+    y.iter().all(|v| v.is_finite()).then_some(y)
 }
 
 /// Plafond de la raideur de contact d'un corps, en `m / h²` : au-delà, un pas de
@@ -897,6 +963,10 @@ impl Solid {
             .map(|p| p.abs().max_element())
             .fold(f64::MIN_POSITIVE, f64::max);
         let mut history: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+        // Quasi-Newton : dernier point, résidu et dérivée, et correction de
+        // Broyden accumulée (voir plus bas).
+        let mut secant: Option<(Vec<f64>, Vec<f64>, Vec<f64>)> = None;
+        let mut correction = vec![0.0; 36 * bodies.len() * bodies.len()];
         let mut result = None;
         // Solution de la passe précédente : point de départ de la suivante.
         let mut warm: Option<Vec<DVec3>> = None;
@@ -971,7 +1041,47 @@ impl Solid {
             // tous (boîte large sur une colonne raide : 80 passes sans résultat).
             let x: Vec<f64> = guess.iter().flatten().copied().collect();
             let r: Vec<f64> = mapped.iter().flat_map(|(_, r)| r.iter().copied()).collect();
-            let next = anderson(&mut history, &x, &r);
+            // Pas de Newton quand la sensibilité des impulsions est connue : la
+            // vitesse obtenue `G(x) = x₀ + M⁻¹ (h F + J(x))` a pour dérivée
+            // `M⁻¹ ∂J/∂x`, et l'on résout `(I − M⁻¹ ∂J/∂x) δ = r`. Un contact
+            // raide rend cette dérivée très grande : le point fixe accéléré mettait
+            // 15 à 25 passes à la deviner (acier sur acier), Newton la connaît.
+            //
+            // La dérivée calculée ne porte que sur la poussée des sommets tenus
+            // (ni pénalité des faces ni frottement) : elle est corrigée de passe
+            // en passe par la mise à jour de Broyden (C. G. Broyden, « A class of
+            // methods for solving nonlinear simultaneous equations », *Math.
+            // Comp.* 19 (1965) 577–593), sur l'écart `C` entre la vraie dérivée de
+            // `r` et `M⁻¹ ∂J/∂x − I` : `C += (Δr − B Δx) Δxᵀ / ‖Δx‖²`.
+            let newton = pass.jacobian.as_ref().and_then(|jacobian| {
+                let size = x.len();
+                let base = coupling_matrix(bodies, jacobian);
+                if let Some((x_old, r_old, b_old)) = &secant {
+                    let dx: Vec<f64> = x.iter().zip(x_old).map(|(a, b)| a - b).collect();
+                    let dr: Vec<f64> = r.iter().zip(r_old).map(|(a, b)| a - b).collect();
+                    let norm: f64 = dx.iter().map(|d| d * d).sum();
+                    if norm > 0.0 {
+                        for i in 0..size {
+                            let predicted: f64 =
+                                (0..size).map(|j| b_old[i * size + j] * dx[j]).sum();
+                            let miss = (dr[i] - predicted) / norm;
+                            for j in 0..size {
+                                correction[i * size + j] += miss * dx[j];
+                            }
+                        }
+                    }
+                }
+                let b: Vec<f64> = base.iter().zip(&correction).map(|(a, c)| a + c).collect();
+                secant = Some((x.clone(), r.clone(), b.clone()));
+                solve_dense(size, &b, &r).map(|d| d.into_iter().map(|d| -d).collect::<Vec<f64>>())
+            });
+            let next = match newton {
+                Some(step) => {
+                    history.clear();
+                    x.iter().zip(&step).map(|(x, d)| x + d).collect()
+                }
+                None => anderson(&mut history, &x, &r),
+            };
             for (k, chunk) in next.as_chunks::<6>().0.iter().enumerate() {
                 guess[k] = *chunk;
             }
@@ -1157,6 +1267,20 @@ impl Solid {
                 impulses[k].1 -= lever.cross(on_node);
             }
         }
+        let jacobian = if motions.is_empty() {
+            None
+        } else {
+            self.impulse_jacobian(
+                state,
+                &next,
+                fixed,
+                (h, reaction_time),
+                scheme,
+                (&active, &reactions),
+                surfaces,
+                motions,
+            )?
+        };
         // Dernière correction de position (sommets entrés dans un obstacle).
         // Faces (pénalité) : poussée normale `κ S · pénétration`, et frottement de
         // Coulomb sur la vitesse tangentielle du point d'échantillonnage, borné par
@@ -1213,7 +1337,80 @@ impl Solid {
             next,
             touching,
             impulses,
+            jacobian,
         })
+    }
+
+    /// Dérivée des impulsions des corps par rapport à leurs vitesses supposées
+    /// (voir [`Pass::jacobian`]). Une vitesse `(v, ω)` du corps impose au sommet
+    /// tenu `i` le déplacement normal `sᵢ = h nᵢ · (v + ω × (pᵢ − c))` ; la
+    /// réaction répond par [`Solid::reaction_sensitivity`], et l'impulsion reçue par
+    /// le corps vaut `nᵢ (nᵢ · Rᵢ) τ` (`τ` : durée de la réaction) pour un sommet
+    /// qui pousse.
+    #[allow(clippy::too_many_arguments)]
+    fn impulse_jacobian(
+        &self,
+        state: &State,
+        next: &State,
+        fixed: &[(usize, [bool; 3])],
+        (h, reaction_time): (f64, f64),
+        scheme: Scheme,
+        (active, reactions): (&[Option<Held>], &[DVec3]),
+        surfaces: &[Surface],
+        motions: &[Motion],
+    ) -> Result<Option<Vec<f64>>, DeformableError> {
+        let n = state.positions.len();
+        let bodies = motions.len();
+        let owner = |i: usize| active[i].and_then(|held| surfaces[held.surface].body);
+        let unit = |e: usize| DVec3::AXES[e % 3];
+        // Champ de déplacements imposés de chaque vitesse unité de chaque corps.
+        let pushes: Vec<Vec<DVec3>> = (0..6 * bodies)
+            .map(|column| {
+                let (k, e) = (column / 6, column % 6);
+                (0..n)
+                    .map(|i| match (active[i], owner(i)) {
+                        (Some(held), Some(body)) if body == k => {
+                            let arm = state.positions[i] - motions[k].start;
+                            let speed = if e < 3 { unit(e) } else { unit(e).cross(arm) };
+                            held.normal * (h * held.normal.dot(speed))
+                        }
+                        _ => DVec3::ZERO,
+                    })
+                    .collect()
+            })
+            .collect();
+        if pushes.iter().all(|w| w.iter().all(|v| *v == DVec3::ZERO)) {
+            return Ok(None);
+        }
+        let normals: Vec<Option<(DVec3, f64)>> = active
+            .iter()
+            .map(|a| a.map(|a| (a.normal, a.shift)))
+            .collect();
+        let Some(changes) =
+            self.reaction_sensitivity(&next.positions, fixed, h, scheme, &normals, &pushes)?
+        else {
+            return Ok(None);
+        };
+        let size = 6 * bodies;
+        let mut jacobian = vec![0.0; size * size];
+        for (column, change) in changes.iter().enumerate() {
+            for i in 0..n {
+                let (Some(held), Some(k)) = (active[i], owner(i)) else {
+                    continue;
+                };
+                if reactions[i].dot(held.normal) >= 0.0 {
+                    continue;
+                }
+                let along = held.normal * (held.normal.dot(change[i]) * reaction_time);
+                let lever = next.positions[i] - motions[k].end(h);
+                let angular = lever.cross(along);
+                for axis in 0..3 {
+                    jacobian[(6 * k + axis) * size + column] += along[axis];
+                    jacobian[(6 * k + 3 + axis) * size + column] += angular[axis];
+                }
+            }
+        }
+        Ok(Some(jacobian))
     }
 
     /// Résout les contacts de l'état avec des obstacles fixes. `friction` est le
@@ -1271,6 +1468,95 @@ impl Solid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dérivée des impulsions d'un corps par rapport à sa vitesse supposée :
+    /// sans frottement ni pénalité des faces, elle est exacte. Comparée à une
+    /// différence finie centrée, pour une boîte posée sur une colonne raide.
+    #[test]
+    fn the_impulse_jacobian_matches_a_finite_difference() {
+        let mesh = TetMesh::block(DVec3::new(0.2, 0.2, 1.0), (2, 2, 6)).unwrap();
+        let column = Solid::new(mesh, crate::Material::new(1e10, 0.3, 2000.0).unwrap())
+            .with_face_stiffness(0.0)
+            .unwrap();
+        assert!(column.direct.is_some());
+        let state = column.rest_state();
+        let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+            .filter(|&i| state.positions[i].z.abs() < 1e-12)
+            .map(|i| (i, [true; 3]))
+            .collect();
+        let loads = vec![DVec3::ZERO; state.positions.len()];
+        let body = RigidBody::new(
+            engine_core::Primitive::Box {
+                half: DVec3::new(0.15, 0.15, 0.1),
+            },
+            50.0,
+            DVec3::new(0.1, 0.1, 1.1),
+        )
+        .unwrap();
+        let h = 1e-3;
+        let pass = |v: DVec3, w: DVec3| {
+            let center = body.center + v * h;
+            let orientation = (DQuat::from_scaled_axis(w * h) * body.orientation).normalize();
+            let surfaces: Vec<Surface> = body
+                .obstacles_at(body.center, body.orientation)
+                .into_iter()
+                .zip(body.obstacles_at(center, orientation))
+                .map(|(start, end)| Surface {
+                    start,
+                    end,
+                    body: Some(0),
+                })
+                .collect();
+            let motions = [Motion {
+                velocity: v,
+                angular: w,
+                start: body.center,
+                mass: body.mass,
+            }];
+            column
+                .contact_pass(
+                    &state,
+                    &loads,
+                    &fixed,
+                    h,
+                    Scheme::BackwardEuler,
+                    &surfaces,
+                    &motions,
+                    0.0,
+                    None,
+                )
+                .unwrap()
+        };
+        let (v, w) = (DVec3::new(0.0, 0.0, -0.05), DVec3::new(0.02, -0.01, 0.0));
+        let base = pass(v, w);
+        assert_eq!(base.touching, 9, "les neuf sommets du dessus sont tenus");
+        let jacobian = base.jacobian.expect("factorisation directe");
+        let epsilon = 1e-6;
+        for column in [2, 3, 4] {
+            let unit = |e: usize| if column == e { epsilon } else { 0.0 };
+            let dv = DVec3::new(unit(0), unit(1), unit(2));
+            let dw = DVec3::new(unit(3), unit(4), unit(5));
+            let (plus, minus) = (pass(v + dv, w + dw), pass(v - dv, w - dw));
+            assert_eq!((plus.touching, minus.touching), (9, 9));
+            for row in 0..6 {
+                let pick = |p: &Pass| {
+                    let (linear, angular) = p.impulses[0];
+                    if row < 3 {
+                        linear[row]
+                    } else {
+                        angular[row - 3]
+                    }
+                };
+                let difference = (pick(&plus) - pick(&minus)) / (2.0 * epsilon);
+                let exact = jacobian[row * 6 + column];
+                let scale = jacobian.iter().map(|x| x.abs()).fold(0.0, f64::max);
+                assert!(
+                    (difference - exact).abs() <= 1e-5 * scale,
+                    "({row}, {column}) : {difference} contre {exact}"
+                );
+            }
+        }
+    }
 
     /// `face_gaps` avant le filtre des obstacles proches : chaque point de chaque
     /// sous-triangle parcourt tous les obstacles. Référence du test d'égalité.

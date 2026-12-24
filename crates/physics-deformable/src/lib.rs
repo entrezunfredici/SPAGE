@@ -10,6 +10,7 @@ mod element;
 mod error;
 mod material;
 mod mesh;
+mod quadratic;
 mod rigid;
 mod solve;
 mod thermal;

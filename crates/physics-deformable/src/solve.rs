@@ -7,6 +7,7 @@ use engine_core::Compute;
 
 use crate::direct::Envelope;
 use crate::element::{self, Element, Incidence, Pattern};
+use crate::quadratic::{self, Quadratic};
 use crate::{DeformableError, Material, TetMesh};
 
 /// Schéma d'intégration en temps (implicite, résolu par Newton).
@@ -45,6 +46,10 @@ pub struct Solid {
     /// Factorisation directe des systèmes de Newton, si elle est bon marché pour
     /// ce maillage ; sinon gradient conjugué (voir `direct.rs`).
     pub(crate) direct: Option<Envelope>,
+    /// Éléments quadratiques à 10 nœuds, s'il y en a ([`Self::quadratic`]) : la
+    /// mécanique les utilise ; `elements` est alors leur subdivision linéaire,
+    /// qui sert aux masses, à la chaleur et aux contacts.
+    pub(crate) quadratic: Option<Quadratic>,
     /// Politique de calcul parallèle (par défaut tous les cœurs).
     pub(crate) compute: Compute,
     /// Masse concentrée en chaque sommet (kg) : `ρ W / 4` par élément.
@@ -102,6 +107,7 @@ impl Solid {
             incidence,
             pattern,
             direct,
+            quadratic: None,
             compute: Compute::new(),
             masses,
             damping: (0.0, 0.0),
@@ -109,6 +115,107 @@ impl Solid {
             samples,
             face_stiffness,
             face_smoothing,
+        }
+    }
+
+    /// Solide de `mesh` en `material`, en **tétraèdres quadratiques** à 10 nœuds
+    /// (voir `quadratic.rs`) : chaque arête reçoit un nœud en son milieu, ajouté
+    /// après les sommets de `mesh` (dont les indices ne changent pas). Bien plus
+    /// juste en flexion que les tétraèdres linéaires à maillage égal. Masses,
+    /// chaleur et contacts utilisent la subdivision de chaque élément en 8
+    /// tétraèdres linéaires, sur les mêmes nœuds ; la chaleur produite par la
+    /// déformation ([`Self::mechanical_heat`]) n'est pas encore disponible.
+    pub fn quadratic(mesh: TetMesh, material: Material) -> Result<Self, DeformableError> {
+        let (refined, nodes) = quadratic::refine(&mesh)?;
+        let mut solid = Self::new(refined, material);
+        let elements = Quadratic::new(&solid.mesh.rest, nodes);
+        solid.pattern = elements.pattern().clone();
+        solid.direct = Envelope::new(&solid.pattern);
+        solid.quadratic = Some(elements);
+        Ok(solid)
+    }
+
+    /// Positions de repos des nœuds (m), nœuds de milieu d'arête compris.
+    pub fn rest(&self) -> &[DVec3] {
+        &self.mesh.rest
+    }
+
+    /// Forces élastiques dans `out` ; rend les rotations (une par élément
+    /// linéaire, quatre par élément quadratique).
+    fn elastic_forces(
+        &self,
+        x: &[DVec3],
+        out: &mut [DVec3],
+    ) -> Result<Vec<glam::DMat3>, DeformableError> {
+        match &self.quadratic {
+            Some(q) => q.forces(&self.elements, &self.compute, &self.material, x, out),
+            None => element::forces(
+                &self.elements,
+                &self.incidence,
+                &self.compute,
+                &self.material,
+                x,
+                out,
+            ),
+        }
+    }
+
+    /// `out = K delta` à rotations fixées.
+    fn elastic_apply(&self, rotations: &[glam::DMat3], delta: &[DVec3], out: &mut [DVec3]) {
+        match &self.quadratic {
+            Some(q) => q.stiffness_apply(
+                &self.elements,
+                &self.compute,
+                &self.material,
+                rotations,
+                delta,
+                out,
+            ),
+            None => element::stiffness_apply(
+                &self.elements,
+                &self.incidence,
+                &self.compute,
+                &self.material,
+                rotations,
+                delta,
+                out,
+                &mut Vec::new(),
+            ),
+        }
+    }
+
+    /// Blocs de `K` à rotations fixées, à la place de `self.pattern`.
+    fn elastic_blocks(&self, rotations: &[glam::DMat3]) -> Vec<glam::DMat3> {
+        match &self.quadratic {
+            Some(q) => q.assemble(&self.elements, &self.compute, &self.material, rotations),
+            None => self.pattern.assemble(
+                &self.elements,
+                &self.incidence,
+                &self.compute,
+                &self.material,
+                rotations,
+            ),
+        }
+    }
+
+    /// Diagonale de `K` à rotations fixées.
+    fn elastic_diagonal(&self, rotations: &[glam::DMat3], out: &mut [DVec3]) {
+        match &self.quadratic {
+            Some(q) => q.stiffness_diagonal(
+                &self.elements,
+                &self.compute,
+                &self.material,
+                rotations,
+                out,
+            ),
+            None => element::stiffness_diagonal(
+                &self.elements,
+                &self.incidence,
+                &self.compute,
+                &self.material,
+                rotations,
+                out,
+            ),
         }
     }
 
@@ -198,21 +305,17 @@ impl Solid {
     /// Énergie élastique (J) pour les positions `x`.
     pub fn energy(&self, x: &[DVec3]) -> Result<f64, DeformableError> {
         self.check(x)?;
-        element::energy(&self.elements, &self.compute, &self.material, x)
+        match &self.quadratic {
+            Some(q) => q.energy(&self.elements, &self.compute, &self.material, x),
+            None => element::energy(&self.elements, &self.compute, &self.material, x),
+        }
     }
 
     /// Forces élastiques (N) sur chaque sommet pour les positions `x`.
     pub fn forces(&self, x: &[DVec3]) -> Result<Vec<DVec3>, DeformableError> {
         self.check(x)?;
         let mut out = vec![DVec3::ZERO; x.len()];
-        element::forces(
-            &self.elements,
-            &self.incidence,
-            &self.compute,
-            &self.material,
-            x,
-            &mut out,
-        )?;
+        self.elastic_forces(x, &mut out)?;
         Ok(out)
     }
 
@@ -264,14 +367,7 @@ impl Solid {
         let mut x = self.mesh.rest.clone();
         let mut residual = vec![DVec3::ZERO; n];
         for _ in 0..NEWTON_LIMIT {
-            let rotations = element::forces(
-                &self.elements,
-                &self.incidence,
-                &self.compute,
-                &self.material,
-                &x,
-                &mut residual,
-            )?;
+            let rotations = self.elastic_forces(&x, &mut residual)?;
             for (r, load) in residual.iter_mut().zip(loads) {
                 *r += *load;
             }
@@ -449,30 +545,14 @@ impl Solid {
         // Force au début du pas, pour les trapèzes.
         let mut start_force = vec![DVec3::ZERO; n];
         if trapezoid {
-            let rotations = element::forces(
-                &self.elements,
-                &self.incidence,
-                &self.compute,
-                &self.material,
-                &state.positions,
-                &mut start_force,
-            )?;
+            let rotations = self.elastic_forces(&state.positions, &mut start_force)?;
             for (f, load) in start_force.iter_mut().zip(loads) {
                 *f += *load;
             }
             // Amortissement au début du pas : `−C v₀`.
             if alpha != 0.0 || beta != 0.0 {
                 let mut stiff_v = vec![DVec3::ZERO; n];
-                element::stiffness_apply(
-                    &self.elements,
-                    &self.incidence,
-                    &self.compute,
-                    &self.material,
-                    &rotations,
-                    &state.velocities,
-                    &mut stiff_v,
-                    &mut Vec::new(),
-                );
+                self.elastic_apply(&rotations, &state.velocities, &mut stiff_v);
                 for i in 0..n {
                     start_force[i] -=
                         state.velocities[i] * (alpha * self.masses[i]) + stiff_v[i] * beta;
@@ -516,14 +596,7 @@ impl Solid {
         let mut converged = false;
         let mut last_size = f64::INFINITY;
         for _ in 0..STEP_NEWTON_LIMIT {
-            let rotations = element::forces(
-                &self.elements,
-                &self.incidence,
-                &self.compute,
-                &self.material,
-                &x,
-                &mut residual,
-            )?;
+            let rotations = self.elastic_forces(&x, &mut residual)?;
             // `residual` = f(x') ; on forme `−g = f(x') + f₀ + loads − shift M (x' − x − h v)`.
             for i in 0..n {
                 let inertia =
@@ -547,16 +620,7 @@ impl Solid {
                     })
                     .collect();
                 let mut stiff_v = vec![DVec3::ZERO; n];
-                element::stiffness_apply(
-                    &self.elements,
-                    &self.incidence,
-                    &self.compute,
-                    &self.material,
-                    &rotations,
-                    &end_velocity,
-                    &mut stiff_v,
-                    &mut Vec::new(),
-                );
+                self.elastic_apply(&rotations, &end_velocity, &mut stiff_v);
                 for i in 0..n {
                     residual[i] -= end_velocity[i] * (alpha * self.masses[i]) + stiff_v[i] * beta;
                 }
@@ -631,6 +695,99 @@ impl Solid {
         Ok(last_force)
     }
 
+    /// Sensibilité des réactions des sommets tenus, pour le couplage avec les
+    /// corps rigides. À l'équilibre linéarisé du pas en `positions`
+    /// (`A Δx = b` sur les directions libres, `A` la rigidité tangente du pas sans
+    /// la pénalité des faces), chaque champ `push` de déplacements imposés en plus
+    /// le long des normales tenues change la réaction nette `R = b − A Δx` de
+    /// `dR = −A (w − P (P A P)⁻¹ P A w)`. Rend un `dR` par champ, ou `None` si le
+    /// maillage n'a pas de factorisation directe (chaque champ coûterait une
+    /// résolution itérative entière).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reaction_sensitivity(
+        &self,
+        positions: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        time_step: f64,
+        scheme: Scheme,
+        normals: &[Option<(DVec3, f64)>],
+        pushes: &[Vec<DVec3>],
+    ) -> Result<Option<Vec<Vec<DVec3>>>, DeformableError> {
+        let Some(envelope) = &self.direct else {
+            return Ok(None);
+        };
+        let n = self.mesh.rest.len();
+        let mut free = vec![[true; 3]; n];
+        for &(node, mask) in fixed {
+            for axis in 0..3 {
+                free[node][axis] &= !mask[axis];
+            }
+        }
+        // Projection de chaque sommet, comme dans `step_constrained` :
+        // `P = D − u uᵀ`, `D` les axes libres, `u` la normale tenue restreinte à
+        // ces axes, normée.
+        let projections: Vec<glam::DMat3> = (0..n)
+            .map(|i| {
+                let mask = DVec3::new(
+                    f64::from(u8::from(free[i][0])),
+                    f64::from(u8::from(free[i][1])),
+                    f64::from(u8::from(free[i][2])),
+                );
+                let mut p = glam::DMat3::from_diagonal(mask);
+                if let Some(Some((nrm, _))) = normals.get(i) {
+                    let along = *nrm * mask;
+                    let length = along.length();
+                    if length > 1e-12 {
+                        let u = along / length;
+                        p -= glam::DMat3::from_cols(u * u.x, u * u.y, u * u.z);
+                    }
+                }
+                p
+            })
+            .collect();
+        let h = time_step;
+        let (coefficient, rate) = match scheme {
+            Scheme::BackwardEuler => (1.0, 1.0 / h),
+            Scheme::Trapezoidal => (4.0, 2.0 / h),
+        };
+        let (alpha, beta) = self.damping;
+        let mass_shift = coefficient / (h * h) + alpha * rate;
+        let stiff_shift = 1.0 + beta * rate;
+        let mut scratch = vec![DVec3::ZERO; n];
+        let rotations = self.elastic_forces(positions, &mut scratch)?;
+        let blocks = self.elastic_blocks(&rotations);
+        let values = envelope.factorize(
+            &self.pattern,
+            &blocks,
+            &self.masses,
+            (mass_shift, stiff_shift),
+            &[],
+            &projections,
+        )?;
+        let apply = |w: &[DVec3]| -> Vec<DVec3> {
+            let mut out = vec![DVec3::ZERO; n];
+            self.pattern.apply(&self.compute, &blocks, w, &mut out);
+            for ((o, x), m) in out.iter_mut().zip(w).zip(&self.masses) {
+                *o = *o * stiff_shift + *x * (mass_shift * m);
+            }
+            out
+        };
+        let changes = pushes
+            .iter()
+            .map(|w| {
+                let rhs: Vec<DVec3> = apply(w)
+                    .iter()
+                    .zip(&projections)
+                    .map(|(v, p)| *p * *v)
+                    .collect();
+                let y = envelope.apply_inverse(&values, &projections, &rhs);
+                let moved: Vec<DVec3> = w.iter().zip(&y).map(|(a, b)| *a - *b).collect();
+                apply(&moved).into_iter().map(|v| -v).collect()
+            })
+            .collect();
+        Ok(Some(changes))
+    }
+
     /// Résout `(mass_shift M + stiff_shift K) δ = rhs` sur les degrés de liberté
     /// libres (`mass_shift = 0`, `stiff_shift = 1` : équilibre statique), par
     /// gradient conjugué préconditionné. Si le maillage permet une factorisation
@@ -652,13 +809,7 @@ impl Solid {
         let n = rhs.len();
         // `K` assemblée une fois par résolution : chaque produit ne lit plus que
         // ses blocs, au lieu de refaire la réponse de chaque élément.
-        let blocks = self.pattern.assemble(
-            &self.elements,
-            &self.incidence,
-            &self.compute,
-            &self.material,
-            rotations,
-        );
+        let blocks = self.elastic_blocks(rotations);
         let system = (mass_shift, stiff_shift, touching);
         let Some(envelope) = &self.direct else {
             let limit = 10 * 3 * n + 100;
@@ -734,14 +885,7 @@ impl Solid {
             // préconditionneur.
             let diagonal = stiffness_diagonal.get_or_insert_with(|| {
                 let mut out = vec![DVec3::ZERO; n];
-                element::stiffness_diagonal(
-                    &self.elements,
-                    &self.incidence,
-                    &self.compute,
-                    &self.material,
-                    rotations,
-                    &mut out,
-                );
+                self.elastic_diagonal(rotations, &mut out);
                 out
             });
             inverse.copy_from_slice(diagonal);

@@ -193,7 +193,14 @@ pub(super) fn settle(
             resting: (1e-8, gained, most),
             limit: iterations,
         };
-        iterate_from(gaps.compute(), solids, &mut constraints, tolerance, ITERATIONS, old);
+        iterate_from(
+            gaps.compute(),
+            solids,
+            &mut constraints,
+            tolerance,
+            ITERATIONS,
+            old,
+        );
         // Position : chaque point finit au contact. Vitesse : un choc arrête
         // toute l'approche, puis rend la part élastique.
         let stopped: Vec<(DVec3, DVec3)> = solids.iter().map(|s| (s.velocity, s.angular)).collect();

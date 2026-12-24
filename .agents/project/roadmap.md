@@ -73,6 +73,7 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | Chimie et dégradation | Corrosion d'un matériau avec conservation de la masse |
 | Construction et terrain | Pièces assemblées, puis formes libres et planètes modifiables |
 | Couplage multiphysique | Échange entre deux solveurs déjà validés |
+| Ondes ([ADR 0025](../design/adr/0025-scalar-waves.md)) | Propagation scalaire commune au son, à la lumière et aux vagues longues : solveur fait, couplage et affichage à décider |
 | Électromagnétisme | Charge dans des champs uniformes |
 | Relativité | Modèles relativistes spécialisés, après le jalon G1 |
 | Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |

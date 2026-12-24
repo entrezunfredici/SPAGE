@@ -52,6 +52,21 @@ pub struct Touch {
 }
 
 impl Touch {
+    /// Centre de la section de contact.
+    pub fn center(&self) -> DVec3 {
+        self.center
+    }
+
+    /// Deux directions de la section, puis la normale de la forme vers l'appui.
+    pub fn axes(&self) -> [DVec3; 3] {
+        self.axes
+    }
+
+    /// Demi-largeurs de la section selon les deux premières directions, en m.
+    pub fn half(&self) -> [f64; 2] {
+        self.half
+    }
+
     /// Aire de la section de contact en m².
     pub fn area(&self) -> f64 {
         4.0 * self.half[0] * self.half[1]
@@ -579,6 +594,18 @@ impl Structures {
         touches: &[Touch],
         fixing: Fixing,
     ) -> Result<PartId, SimulationError> {
+        let contacts: Vec<_> = touches.iter().map(|&touch| (touch, fixing)).collect();
+        self.add_each(simulation, placed, &contacts)
+    }
+
+    /// Comme [`Self::add`], avec une fixation propre à chaque contact. Une
+    /// fixation que l'appui n'accepte pas laisse la pièce simplement posée.
+    pub fn add_each(
+        &mut self,
+        simulation: &mut Simulation,
+        placed: Placed,
+        contacts: &[(Touch, Fixing)],
+    ) -> Result<PartId, SimulationError> {
         if !(placed.mass.is_finite() && placed.mass > 0.0) {
             return Err(SimulationError::InvalidMass(placed.mass));
         }
@@ -586,9 +613,9 @@ impl Structures {
         let back = placed.orientation.inverse();
         // Au sol, un contact non ancré reste noté : c'est un appui qui pousse sans
         // retenir, nécessaire quand l'ensemble est tenu ailleurs.
-        let joints: Vec<Joint> = touches
+        let joints: Vec<Joint> = contacts
             .iter()
-            .filter_map(|touch| {
+            .filter_map(|&(touch, fixing)| {
                 let other = self.support_material(touch.support);
                 let holds = fixing != Fixing::Resting && fixing.joins(placed.material, other);
                 let fixing = match (touch.support, holds) {
@@ -803,8 +830,8 @@ impl Structures {
     /// Avance la simulation d'un pas, calcule les efforts, rompt les liaisons
     /// et fend les pièces dépassées.
     pub fn step(&mut self, simulation: &mut Simulation) -> Result<Report, SimulationError> {
-        simulation.advance()?;
-        self.evaluate(simulation);
+        engine_core::tmp_prof::time(5, || simulation.advance())?;
+        engine_core::tmp_prof::time(6, || self.evaluate(simulation));
 
         let broken: Vec<Broken> = self
             .joints
@@ -859,7 +886,9 @@ impl Structures {
             self.assemblies.remove(&body);
         }
         for (id, cut, value) in cracked {
-            if let Some(fracture) = self.split(id, cut, value, &mut states)? {
+            if let Some(fracture) =
+                engine_core::tmp_prof::time(7, || self.split(id, cut, value, &mut states))?
+            {
                 report.fractures.push(fracture);
             }
         }

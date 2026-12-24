@@ -14,6 +14,7 @@ mod replay;
 mod scene;
 mod screenshot;
 mod settings;
+mod sizes;
 mod storage;
 
 use std::path::PathBuf;
@@ -35,9 +36,12 @@ Commandes dans la fenêtre :
   ZQSD            se déplacer (WASD sur un clavier anglais)
   Espace / Maj    monter / descendre
   clic droit      poser, puis choisir la fixation à la molette et valider
+                  (Tab : passer d'un contact à l'autre pour les régler à part)
   clic gauche     retirer la pièce visée
   clic molette    reprendre les réglages de la pièce visée
   molette         régler ; Tab maintenu : choisir le réglage
+  T               écrire les dimensions (Tab : suivante, Entrée : valider,
+                  Échap : annuler)
   X G F           efforts en couleur, grille, lancer une boule
   Ctrl gauche     courir, pour percuter
   V               corps physique (pousse) ou caméra libre (traverse)

@@ -233,8 +233,18 @@ pub(crate) enum Tolerance<'a> {
         limit: usize,
     },
     /// Seuls les groupes qui contiennent un choc élastique sont résolus, à la
-    /// tolérance donnée ; les autres ne sont pas touchés.
-    ElasticOnly(&'a Tolerance<'a>),
+    /// tolérance donnée ; les autres ne sont pas touchés. Le nombre est l'effort
+    /// demandé pour les appuis (voir [`elastic_limit`]).
+    ElasticOnly(&'a Tolerance<'a>, usize),
+}
+
+/// Passages au plus d'un groupe de `count` contacts qui contient un choc
+/// élastique : `limit`, mais pas plus de travail que pour [`SHARED`] contacts,
+/// sans descendre sous l'`effort` demandé pour les appuis. À effort maximal, rien
+/// n'est réduit. Sans cette borne, la dalle de 100 m qui se brise passait
+/// plusieurs secondes sur un seul pas (3500 contacts, 4000 passages).
+fn elastic_limit(limit: usize, effort: usize, count: usize) -> usize {
+    limit.min(effort.max(limit * SHARED / count.max(1)))
 }
 
 impl Tolerance<'_> {
@@ -255,13 +265,15 @@ impl Tolerance<'_> {
                 limit: resting,
             } => {
                 if elastic {
+                    let limit = elastic_limit(limit, resting, constraints.len());
                     (Self::Speed(factor).of(members), limit)
                 } else {
                     (Self::Scaled(scale, scales, fallback).of(members), resting)
                 }
             }
-            Self::ElasticOnly(inner) => {
+            Self::ElasticOnly(inner, effort) => {
                 let (bound, limit) = inner.bound(members, constraints, limit);
+                let limit = elastic_limit(limit, effort, constraints.len());
                 (bound, if elastic { limit } else { 0 })
             }
             _ => (self.of(members), limit),
@@ -272,7 +284,7 @@ impl Tolerance<'_> {
     /// de chacun de ses corps.
     fn of<'s>(&self, members: impl Iterator<Item = (usize, &'s Solid)>) -> f64 {
         match *self {
-            Self::Settling { .. } | Self::ElasticOnly(_) => {
+            Self::Settling { .. } | Self::ElasticOnly(..) => {
                 unreachable!("tolérance par groupe : voir `bound`")
             }
             Self::Fixed(value) => value,
@@ -430,7 +442,7 @@ fn converge(
     let mut refined = 0;
     while change > tolerance && spent < limit {
         // La résolution exacte coûte cher : on s'en sert tant qu'elle avance.
-        if refined == REFINES || !refine(solids, constraints, dense) {
+        if refined == REFINES || !crate::tmp_prof::time(14, || refine(solids, constraints, dense)) {
             return passes(solids, constraints, prepared, tolerance, limit - spent);
         }
         refined += 1;
@@ -632,14 +644,73 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// Optimization*, § 16.2 (cité de mémoire).
 struct Factor {
     unknowns: Vec<(usize, DVec3)>,
-    /// `L`, ligne par ligne, triangle inférieur (`n × n`).
-    lower: Vec<f64>,
+    lower: Profile,
     /// Rang de la première inconnue de chaque contrainte, ou `usize::MAX`.
     first: Vec<usize>,
     removed: Vec<bool>,
     /// Colonnes de `Y`, et lignes de `S` (triangle inférieur).
     columns: Vec<Vec<f64>>,
     schur: Vec<Vec<f64>>,
+}
+
+/// Triangle inférieur rangé **en profil** : chaque ligne `i` n'a que ses colonnes
+/// `start[i]..=i`. Une pièce ne touche que ses voisines, donc la plupart des
+/// lignes commencent par des zéros, que Cholesky ne remplit pas ; les sauter ne
+/// change pas un bit. Mesuré : dalle de 10 m brisée, 98 % des multiplications
+/// évitées. Méthode du profil (« skyline ») : George et Liu, *Computer Solution
+/// of Large Sparse Positive Definite Systems*, 1981 (cité de mémoire).
+struct Profile {
+    start: Vec<usize>,
+    /// Début de chaque ligne dans `values`.
+    offsets: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl Profile {
+    fn zeros(start: Vec<usize>) -> Self {
+        let mut offsets = Vec::with_capacity(start.len());
+        let mut size = 0;
+        for (i, &first) in start.iter().enumerate() {
+            offsets.push(size);
+            size += i + 1 - first;
+        }
+        Self {
+            start,
+            offsets,
+            values: vec![0.0; size],
+        }
+    }
+
+    /// Ligne `i`, de la colonne `start[i]` à la diagonale comprise.
+    fn row(&self, i: usize) -> &[f64] {
+        let from = self.offsets[i];
+        &self.values[from..=from + i - self.start[i]]
+    }
+
+    /// Cholesky `L Lᵀ`, en place, ligne par ligne ; `false` si la matrice n'est pas
+    /// définie positive (après la régularisation de `1e-9` de la diagonale).
+    fn factorize(&mut self) -> bool {
+        for i in 0..self.start.len() {
+            let first = self.start[i];
+            let (done, rest) = self.values.split_at_mut(self.offsets[i]);
+            let row = &mut rest[..=i - first];
+            for k in first..i {
+                let from = first.max(self.start[k]);
+                let above = &done[self.offsets[k]..=self.offsets[k] + k - self.start[k]];
+                let (known, pivot) = above[from - self.start[k]..].split_at(k - from);
+                row[k - first] =
+                    (row[k - first] - dot(&row[from - first..k - first], known)) / pivot[0];
+            }
+            let (known, last) = row.split_at_mut(i - first);
+            let diagonal = last[0];
+            let pivot = diagonal * (1.0 + 1e-9) - dot(known, known);
+            if pivot <= diagonal * 1e-12 || pivot.is_nan() {
+                return false;
+            }
+            last[0] = pivot.sqrt();
+        }
+        true
+    }
 }
 
 impl Factor {
@@ -663,7 +734,16 @@ impl Factor {
         }
         // Tri stable : les rangs restent croissants pour chaque corps.
         touching.sort_by_key(|entry| entry.0);
-        let mut lower = vec![0.0; n * n];
+        // Première inconnue couplée à chacune, par un corps mobile commun.
+        let mut start: Vec<usize> = (0..n).collect();
+        for list in touching.chunk_by(|x, y| x.0 == y.0) {
+            if solids[list[0].0].inverse_mass > 0.0 {
+                for entry in list {
+                    start[entry.1] = start[entry.1].min(list[0].1);
+                }
+            }
+        }
+        let mut lower = Profile::zeros(start);
         for list in touching.chunk_by(|x, y| x.0 == y.0) {
             let body = &solids[list[0].0];
             if body.inverse_mass == 0.0 {
@@ -672,27 +752,17 @@ impl Factor {
             for &(_, i, si, ri) in list {
                 let di = unknowns[i].1;
                 let turn = body.inverse_inertia * ri.cross(di);
+                let (from, first) = (lower.offsets[i], lower.start[i]);
                 for &(_, j, sj, rj) in list.iter().take_while(|entry| entry.1 <= i) {
                     let dj = unknowns[j].1;
-                    lower[i * n + j] +=
+                    lower.values[from + j - first] +=
                         si * sj * (body.inverse_mass * di.dot(dj) + turn.dot(rj.cross(dj)));
                 }
             }
         }
-        // Cholesky `L Lᵀ`, en place, ligne par ligne.
-        for i in 0..n {
-            let diagonal = lower[i * n + i];
-            let (done, rest) = lower.split_at_mut(i * n);
-            let row = &mut rest[..n];
-            for k in 0..i {
-                let above = &done[k * n..k * n + k];
-                row[k] = (row[k] - dot(&row[..k], above)) / done[k * n + k];
-            }
-            let pivot = diagonal * (1.0 + 1e-9) - dot(&row[..i], &row[..i]);
-            if pivot <= diagonal * 1e-12 || pivot.is_nan() {
-                return None;
-            }
-            row[i] = pivot.sqrt();
+        crate::tmp_prof::add(11, 1);
+        if !lower.factorize() {
+            return None;
         }
         let mut first = vec![usize::MAX; constraints.len()];
         for (rank, &(index, _)) in unknowns.iter().enumerate().rev() {
@@ -734,8 +804,9 @@ impl Factor {
     fn forward(&self, b: &mut [f64]) {
         let n = b.len();
         for i in 0..n {
-            let row = &self.lower[i * n..i * n + i];
-            b[i] = (b[i] - dot(row, &b[..i])) / self.lower[i * n + i];
+            let row = self.lower.row(i);
+            let (known, pivot) = row.split_at(row.len() - 1);
+            b[i] = (b[i] - dot(known, &b[self.lower.start[i]..i])) / pivot[0];
         }
     }
 
@@ -819,10 +890,12 @@ impl Factor {
         }
         // `Lᵀ Δ = w`.
         for i in (0..n).rev() {
-            w[i] /= self.lower[i * n + i];
+            let row = self.lower.row(i);
+            let (known, pivot) = row.split_at(row.len() - 1);
+            w[i] /= pivot[0];
             let value = w[i];
-            for k in 0..i {
-                w[k] -= self.lower[i * n + k] * value;
+            for (w, l) in w[self.lower.start[i]..i].iter_mut().zip(known) {
+                *w -= l * value;
             }
         }
         ranks.iter().map(|&rank| w[rank]).collect()
@@ -1205,6 +1278,11 @@ fn useful(
                 }
             }
             if (lack <= accuracy && excess <= accuracy) || pass == limit {
+                crate::tmp_prof::add(8, pass as u64);
+                crate::tmp_prof::add(9, (pass * order.len()) as u64);
+                if pass == limit {
+                    crate::tmp_prof::add(10, 1);
+                }
                 return lack;
             }
             if kept != active {
@@ -1232,13 +1310,13 @@ fn useful(
 /// rend à chaque point une fraction de l'impulsion qu'il a reçue, puis on
 /// empêche de nouveaux rapprochements. Pour un seul point c'est la loi
 /// `v⁺ = -e v⁻` ; à plusieurs points, contrairement à viser `-e v⁻` en chacun,
-/// cela ne crée pas d'énergie.
+/// cela ne crée pas d'énergie. `limit` et `effort` : voir [`elastic_limit`].
 pub(crate) fn rebound(
     compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     tolerance: Tolerance<'_>,
-    limit: usize,
+    (limit, effort): (usize, usize),
 ) {
     if !constraints
         .iter()
@@ -1261,7 +1339,7 @@ pub(crate) fn rebound(
         compute,
         solids,
         constraints,
-        Tolerance::ElasticOnly(&tolerance),
+        Tolerance::ElasticOnly(&tolerance, effort),
         limit,
     );
     for (c, (push, drag)) in constraints.iter_mut().zip(kept) {

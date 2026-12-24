@@ -336,3 +336,22 @@ Dans `crates/physics-coupling/tests/coupling.rs`. Les corps appartiennent à une
 - **Boule de la simulation sur un bloc libre** (`5 kg`, `2 m/s`, sans gravité) — quantité de mouvement totale (simulation + solide) conservée à `1e-6`, boule freinée.
 - **Cylindre** de la simulation sur la colonne : même compression à 5 %. **Simulation avec sommeil** : même résultat. **Deux boîtes empilées** (le corps du bas inscrit avec la charge `(M₁ + M₂) g`) : compression `(M₁ + M₂) g L/(E A)` à 5 %, écart des deux boîtes `0,2 m` à `1e-3`. Avec la charge du seul corps du bas : compression doublée (`9,8e-4 m`), retard d'un pas sur le poids porté.
 - **Intégrateur** : `advance` refuse Verlet vitesse (`CouplingError::Integrator`).
+
+## Ondes
+
+Voir la [fiche](../knowledge/physics/waves/linear-waves.md). Dans `crates/physics-waves/tests/waves.rs`. Tolérances fixées avant la première exécution.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Corde attachée, `c = 2 m/s`, 40 puis 80 mailles, `t = 0,3 s`, sans et avec `γ = 3 /s` | Mode 1 analytique | Ordre entre 1,9 et 2,1 ; erreur `< 1e-3` à 80 mailles | Ordre 2,000 ; `8,6e-5` et `4,6e-5` |
+| Mode (1, 2, 1) d'une boîte de 1 m, air, 16 mailles, 200 pas | Relation de dispersion numérique | `1e-10` | `4,6e-15` |
+| Impulsion lâchée au repos, 1D, pas limite | d'Alembert | `1e-11` | `4,1e-15` |
+| Boîte moitié air, moitié eau, 500 pas | Invariant constant | `1e-11` relatif | `2,0e-15` |
+| Même boîte, amortie ou à bords absorbants | Invariant jamais croissant | `1e-12` relatif par pas | Respecté |
+| Passage de `ρ c = 1` à `ρ c = 3` | `R = 1/2`, `T = 3/2` | `0,01` et `0,03` en absolu | `0,5000`, `1,5000` |
+| Sortie en incidence normale (onde de 0,5) | Écho nul | `< 1e-3` à 400 mailles, divisé par plus de 3,5 quand `dx` est divisé par 2 | `9,3e-4` puis `2,3e-4` |
+| Bout libre et bout attaché, aller-retour | Amplitude `+1` et `−1` | `1e-3` | Respecté |
+| Source ponctuelle 3D, à `0,5` et `0,69 m` | `S(t − r/c) / (4 π b r)` | 3 % du pic | 0,45 % et 0,89 % |
+| 1, 2 et 8 fils | Mêmes bits | Exact | Respecté |
+
+Refusés : milieu ou grille invalides, pas au-delà de la limite de stabilité, état initial non fini, source hors de la grille, sur un nœud tenu ou non finie (état inchangé).

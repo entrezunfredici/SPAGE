@@ -85,6 +85,12 @@ impl Material {
             // Plan le plus faible du saphir, même cristal que le rubis.
             "RUBIS" | "SAPHIR" => (2.38, false),
             "DIAMANT" => (2.0, false),
+            "TOPAZE" => (1.04, false),
+            // Plans de clivage, ceux des coupes de ces deux cristaux.
+            "FLUORITE" => (0.51, false),
+            "CALCITE" => (0.2, false),
+            // Béryl, plus faible des deux plans prismatiques mesurés.
+            "EMERAUDE" => (0.196, false),
             "ALU 6061" | "ALU 2014" => (27.0, true),
             _ => match self.family {
                 // Rupture en travers des fibres.
@@ -293,9 +299,9 @@ pub const MATERIALS: &[Material] = &[
     m("EINSTEINIUM", Family::Metal, 8840.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     brittle("VERRE", Family::Glass, 2530.0, 41.0, [0.66, 0.84, 0.80]),
     brittle("VERRE TREMPE", Family::Glass, 2530.0, 164.0, [0.56, 0.80, 0.78]),
-    brittle("BOROSILICATE", Family::Glass, 2230.0, 41.0, [0.78, 0.88, 0.90]),
+    brittle("BOROSILICATE", Family::Glass, 2230.0, 25.0, [0.78, 0.88, 0.90]),
     m("SILICE FONDUE", Family::Glass, 2203.0, [48.3, 1100.0, 48.3], true, [0.86, 0.92, 0.96]),
-    brittle("OBSIDIENNE", Family::Glass, 2400.0, 41.0, [0.10, 0.09, 0.12]),
+    brittle("OBSIDIENNE", Family::Glass, 2400.0, 35.0, [0.10, 0.09, 0.12]),
     brittle("QUARTZ", Family::Mineral, 2650.0, 41.0, [0.90, 0.90, 0.92]),
     brittle("AMETHYSTE", Family::Mineral, 2650.0, 41.0, [0.56, 0.34, 0.74]),
     brittle("RUBIS", Family::Mineral, 4010.0, 300.0, [0.78, 0.06, 0.20]),

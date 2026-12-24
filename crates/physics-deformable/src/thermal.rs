@@ -18,9 +18,23 @@
 
 use glam::DVec3;
 
+use crate::contact::{Obstacle, StepReport};
 use crate::element;
+use crate::rigid::RigidBody;
 use crate::solve::{Scheme, Solid, State};
 use crate::{DeformableError, Thermal};
+
+/// Itérations au plus de la phase adiabatique d'un pas couplé.
+const COUPLING_ITERATIONS: usize = 12;
+
+/// Accord de la phase adiabatique : variation de température d'une itération à l'autre,
+/// relative à la variation du pas.
+const COUPLING_TOLERANCE: f64 = 1e-9;
+
+/// Plancher de cet accord, relatif à la température : le pas mécanique n'est connu qu'à la
+/// tolérance de Newton, donc la chaleur et la température d'essai aussi. Sans plancher, une
+/// variation de température minuscule (vibration qui s'éteint) ne converge jamais.
+const COUPLING_FLOOR: f64 = 1e-12;
 
 impl Solid {
     fn thermal_properties(&self) -> Result<Thermal, DeformableError> {
@@ -141,6 +155,11 @@ impl Solid {
     ///   sur le pas, `wᵀ C w / h` avec `w = h v₁` (Euler implicite) ou
     ///   `h (v₀ + v₁)/2` (trapèzes), `K` à la rotation du milieu du pas.
     ///
+    /// Les éléments quadratiques utilisent les mêmes formules aux quatre points de
+    /// quadrature de chaque élément, avec `s`, `f` et `T̄` moyens sur ses 8 parties
+    /// linéaires ; la chaleur de chaque élément est répartie sur ses parties au
+    /// prorata du volume.
+    ///
     /// La dissipation numérique d'Euler implicite n'est pas comptée : ce n'est pas
     /// de la chaleur. La température est celle du début du pas (découpage
     /// isotherme, conditionnellement stable : Armero et Simo 1992), ce qui suppose
@@ -154,11 +173,6 @@ impl Solid {
         time_step: f64,
         scheme: Scheme,
     ) -> Result<Vec<f64>, DeformableError> {
-        if self.quadratic.is_some() {
-            return Err(DeformableError::InvalidInput(
-                "chaleur de la déformation : tétraèdres linéaires seulement",
-            ));
-        }
         let thermal = self.thermal_properties()?;
         self.check_temperatures(temperatures)?;
         self.check(&before.positions)?;
@@ -199,32 +213,61 @@ impl Solid {
         let (alpha, beta) = self.damping;
         let (mu, lambda) = (self.material.mu(), self.material.lambda());
         let material = &self.material;
-        let parts = self.compute.map(self.elements.len(), |i| {
-            let e = &self.elements[i];
-            let mean = e.nodes.iter().map(|&k| temperatures[k]).sum::<f64>() / 4.0;
-            let f0 = element::gradient(e, &before.positions);
-            let f1 = element::gradient(e, &after.positions);
-            let (g, dg, r) = element::stress_and_stretch_rate(e, (f0 + f1) * 0.5, mu, lambda)
-                .ok_or(DeformableError::InvertedElement(i))?;
-            // Dérivées en température par différence centrée : exactes pour `α`
-            // constant, pente moyenne de part et d'autre d'un coude de courbe.
-            let delta = 1e-3;
-            let stretch_rate = (thermal.thermal_strain(mean + delta, reference)
-                - thermal.thermal_strain(mean - delta, reference))
-                / (2.0 * delta);
-            let modulus_rate = (material.young_factor_at(mean + delta)
-                - material.young_factor_at(mean - delta))
-                / (2.0 * delta);
-            let rate = g * modulus_rate + dg * (e.modulus * stretch_rate);
-            let mut energy = mean * e.volume * element::contract(rate, f1 - f0);
-            if beta != 0.0 {
-                let [a, b, c, d] = e.nodes;
-                energy +=
-                    beta * element::quadratic(e, &r, mu, lambda, [w[a], w[b], w[c], w[d]]) / h;
+        let delta = 1e-3;
+        // Dérivées en température par différence centrée : exactes pour `α`
+        // constant, pente moyenne de part et d'autre d'un coude de courbe.
+        let rates = |mean: f64| {
+            (
+                (thermal.thermal_strain(mean + delta, reference)
+                    - thermal.thermal_strain(mean - delta, reference))
+                    / (2.0 * delta),
+                (material.young_factor_at(mean + delta) - material.young_factor_at(mean - delta))
+                    / (2.0 * delta),
+            )
+        };
+        let parts: Vec<[f64; 4]> = if let Some(quadratic) = &self.quadratic {
+            let energies = quadratic.heat_energies(
+                &self.elements,
+                &self.compute,
+                material,
+                (&before.positions, &after.positions),
+                &w,
+                temperatures,
+                &rates,
+                beta,
+                h,
+            )?;
+            // La chaleur d'un élément à 10 nœuds va à ses 8 parties linéaires, au
+            // prorata de leur volume, puis à leurs sommets (comme capacités et conduction).
+            let mut parts = vec![[0.0; 4]; self.elements.len()];
+            for (i, energy) in energies.iter().enumerate() {
+                let ids = quadratic.part_range(i);
+                let volume: f64 = ids.iter().map(|&k| self.elements[k].volume).sum();
+                for k in ids {
+                    parts[k] = [energy * self.elements[k].volume / volume / (4.0 * h); 4];
+                }
             }
-            Ok([energy / (4.0 * h); 4])
-        });
-        let parts: Vec<[f64; 4]> = parts.into_iter().collect::<Result<_, DeformableError>>()?;
+            parts
+        } else {
+            let parts = self.compute.map(self.elements.len(), |i| {
+                let e = &self.elements[i];
+                let mean = e.nodes.iter().map(|&k| temperatures[k]).sum::<f64>() / 4.0;
+                let f0 = element::gradient(e, &before.positions);
+                let f1 = element::gradient(e, &after.positions);
+                let (g, dg, r) = element::stress_and_stretch_rate(e, (f0 + f1) * 0.5, mu, lambda)
+                    .ok_or(DeformableError::InvertedElement(i))?;
+                let (stretch_rate, modulus_rate) = rates(mean);
+                let rate = g * modulus_rate + dg * (e.modulus * stretch_rate);
+                let mut energy = mean * e.volume * element::contract(rate, f1 - f0);
+                if beta != 0.0 {
+                    let [a, b, c, d] = e.nodes;
+                    energy +=
+                        beta * element::quadratic(e, &r, mu, lambda, [w[a], w[b], w[c], w[d]]) / h;
+                }
+                Ok([energy / (4.0 * h); 4])
+            });
+            parts.into_iter().collect::<Result<_, DeformableError>>()?
+        };
         let mut heat = vec![0.0; n];
         self.incidence.gather(&self.compute, &parts, &mut heat);
         if alpha != 0.0 {
@@ -233,6 +276,221 @@ impl Solid {
             }
         }
         Ok(heat)
+    }
+
+    /// Pas **thermomécanique couplé** : avance `state` et `temperatures` d'un pas
+    /// `time_step` en itérant la mécanique et la chaleur de la déformation jusqu'à
+    /// leur accord, puis conduit la chaleur à déformation figée. Rend le nombre de
+    /// pas mécaniques faits (`1` sans couplage : `α = 0` et pas d'amortissement).
+    ///
+    /// Découpage de Armero et Simo (1992) : phase **adiabatique** (mécanique et
+    /// variation de température due à la déformation, sans conduction), puis
+    /// phase de **conduction** à déformation figée. La phase adiabatique est
+    /// résolue à point fixe : le pas mécanique repart de `state` avec la température
+    /// d'essai `T*` (dilatation et module de [`Self::set_temperatures`]), la chaleur
+    /// [`Self::mechanical_heat`] est calculée à la température du **milieu du pas**
+    /// `(T + T*)/2`, et `T* ← T + h q / C`. Le facteur de contraction est de l'ordre
+    /// du couplage `δ = 9 K α² T / (ρ c)` (`≈ 1e-2` pour l'acier), donc quelques
+    /// itérations suffisent. Contrairement au découpage isotherme
+    /// ([`Self::mechanical_heat`] à la température du début du pas), ce schéma n'ajoute
+    /// pas de chaleur numérique de l'ordre de `h`.
+    ///
+    /// `fixed` tient des sommets (mécanique), `imposed` des températures
+    /// (conduction). Une erreur laisse `state`, `temperatures` et le solide inchangés.
+    #[allow(clippy::too_many_arguments)]
+    pub fn coupled_step(
+        &mut self,
+        state: &mut State,
+        temperatures: &mut [f64],
+        reference: f64,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        imposed: &[(usize, f64)],
+        time_step: f64,
+        scheme: Scheme,
+    ) -> Result<usize, DeformableError> {
+        let n = state.positions.len();
+        let mut advance = |solid: &Solid, from: &State| {
+            let mut next = from.clone();
+            solid.step(&mut next, loads, fixed, time_step, scheme)?;
+            Ok((next, vec![0.0; n], ()))
+        };
+        let (next, next_t, iterations, ()) = self.coupled_with(
+            state,
+            temperatures,
+            reference,
+            imposed,
+            time_step,
+            scheme,
+            &mut advance,
+        )?;
+        *state = next;
+        temperatures.copy_from_slice(&next_t);
+        Ok(iterations)
+    }
+
+    /// Comme [`Self::coupled_step`], avec des obstacles, des corps rigides et le frottement
+    /// de [`Self::step_with_bodies_report`] : le pas mécanique est celui du contact, et la
+    /// chaleur du frottement ([`StepReport::friction_heat`]) s'ajoute à celle de la
+    /// déformation. Rend le nombre de pas mécaniques faits et le rapport du dernier
+    /// (celui qui est gardé). `bodies` n'avance qu'en cas de succès. Une erreur laisse
+    /// tout inchangé.
+    #[allow(clippy::too_many_arguments)]
+    pub fn coupled_step_with_bodies(
+        &mut self,
+        state: &mut State,
+        temperatures: &mut [f64],
+        reference: f64,
+        loads: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        imposed: &[(usize, f64)],
+        time_step: f64,
+        scheme: Scheme,
+        obstacles: &[Obstacle],
+        bodies: &mut [RigidBody],
+        friction: f64,
+    ) -> Result<(usize, StepReport), DeformableError> {
+        let saved = bodies.to_vec();
+        let mut advance = |solid: &Solid, from: &State| {
+            let mut next = from.clone();
+            let mut moved = saved.clone();
+            let report = solid.step_with_bodies_report(
+                &mut next, loads, fixed, time_step, scheme, obstacles, &mut moved, friction,
+            )?;
+            Ok((next, report.friction_heat.clone(), (moved, report)))
+        };
+        let (next, next_t, iterations, (moved, report)) = self.coupled_with(
+            state,
+            temperatures,
+            reference,
+            imposed,
+            time_step,
+            scheme,
+            &mut advance,
+        )?;
+        *state = next;
+        temperatures.copy_from_slice(&next_t);
+        bodies.clone_from_slice(&moved);
+        Ok((iterations, report))
+    }
+
+    /// Phase adiabatique puis conduction, avec le pas mécanique `advance` (qui rend l'état
+    /// suivant, la chaleur du frottement par sommet en J, et ce que l'appelant garde).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn coupled_with<R>(
+        &mut self,
+        state: &State,
+        temperatures: &[f64],
+        reference: f64,
+        imposed: &[(usize, f64)],
+        time_step: f64,
+        scheme: Scheme,
+        advance: &mut dyn FnMut(&Solid, &State) -> Result<(State, Vec<f64>, R), DeformableError>,
+    ) -> Result<(State, Vec<f64>, usize, R), DeformableError> {
+        self.check_temperatures(temperatures)?;
+        let start = temperatures.to_vec();
+        let capacities = self.heat_capacities()?;
+        let outcome = self.adiabatic_phase(
+            state,
+            &start,
+            &capacities,
+            reference,
+            time_step,
+            scheme,
+            advance,
+        );
+        let (next_state, mut next_t, iterations, extra) = match outcome {
+            Ok(done) => done,
+            Err(error) => {
+                // Remet le solide à la température du début du pas.
+                let _ = self.set_temperatures(&start, reference);
+                return Err(error);
+            }
+        };
+        let zero = vec![0.0; start.len()];
+        if let Err(error) = self.heat_step(&mut next_t, reference, &zero, imposed, time_step) {
+            let _ = self.set_temperatures(&start, reference);
+            return Err(error);
+        }
+        Ok((next_state, next_t, iterations, extra))
+    }
+
+    /// Phase adiabatique : état et températures après le pas mécanique, sans conduction,
+    /// nombre de pas mécaniques faits, et ce que `advance` a rendu au dernier.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn adiabatic_phase<R>(
+        &mut self,
+        state: &State,
+        start: &[f64],
+        capacities: &[f64],
+        reference: f64,
+        time_step: f64,
+        scheme: Scheme,
+        advance: &mut dyn FnMut(&Solid, &State) -> Result<(State, Vec<f64>, R), DeformableError>,
+    ) -> Result<(State, Vec<f64>, usize, R), DeformableError> {
+        let thermal = self.thermal_properties()?;
+        let mut trial = start.to_vec();
+        let mut last: Option<(State, R, f64)> = None;
+        for iteration in 1..=COUPLING_ITERATIONS {
+            self.set_temperatures(&trial, reference)?;
+            let (next, friction, extra) = advance(self, state)?;
+            let mid: Vec<f64> = start
+                .iter()
+                .zip(&trial)
+                .map(|(a, b)| 0.5 * (a + b))
+                .collect();
+            let mut heat =
+                self.mechanical_heat(state, &next, &mid, reference, time_step, scheme)?;
+            for (q, f) in heat.iter_mut().zip(&friction) {
+                *q += f / time_step;
+            }
+            let updated: Vec<f64> = start
+                .iter()
+                .zip(&heat)
+                .zip(capacities)
+                .map(|((t, q), c)| t + q * time_step / c)
+                .collect();
+            let change = updated
+                .iter()
+                .zip(&trial)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            let size = updated
+                .iter()
+                .zip(start)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            let previous = std::mem::replace(&mut trial, updated);
+            let floor = COUPLING_FLOOR * trial.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+            // Ce que la mécanique voit de l'écart entre deux itérations : dilatation et module.
+            // Sous la précision demandée au pas (`with_tolerance`), une itération de plus ne
+            // changerait pas le résultat.
+            let seen = trial
+                .iter()
+                .zip(&previous)
+                .map(|(a, b)| {
+                    (thermal.thermal_strain(*a, reference) - thermal.thermal_strain(*b, reference))
+                        .abs()
+                        .max(
+                            (self.material.young_factor_at(*a) - self.material.young_factor_at(*b))
+                                .abs(),
+                        )
+                })
+                .fold(0.0, f64::max);
+            if change <= COUPLING_TOLERANCE * size + floor || seen <= self.tolerance.0 {
+                return Ok((next, trial, iteration, extra));
+            }
+            last = Some((next, extra, seen));
+        }
+        // Chaleur de contact non lisse (ensemble actif, frottement collé ou glissant) : l'écart
+        // stagne à quelques pour cent de la variation du pas. Accepté tant que la mécanique n'en
+        // voit rien de plus que cent fois la précision du pas ; au-delà, c'est un échec.
+        if let Some((next, extra, seen)) = last
+            && seen <= 100.0 * self.tolerance.0
+        {
+            return Ok((next, trial, COUPLING_ITERATIONS, extra));
+        }
+        Err(DeformableError::NotConverged("couplage thermomécanique"))
     }
 
     /// Pas thermique **avec rappel de la dilatation** : conduit la chaleur

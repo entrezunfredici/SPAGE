@@ -294,7 +294,17 @@ pub(crate) fn stress_and_stretch_rate(
     mu: f64,
     lambda: f64,
 ) -> Option<(DMat3, DMat3, DMat3)> {
-    let s = e.stretch;
+    stress_and_stretch_rate_at(e.stretch, f, mu, lambda)
+}
+
+/// Comme [`stress_and_stretch_rate`], pour une dilatation `s` donnée (éléments
+/// quadratiques : `s` moyen de leurs parties linéaires).
+pub(crate) fn stress_and_stretch_rate_at(
+    s: f64,
+    f: DMat3,
+    mu: f64,
+    lambda: f64,
+) -> Option<(DMat3, DMat3, DMat3)> {
     let r = rotation(f)?;
     let t = trace(r.transpose() * f);
     let g = (f * s - r * (s * s)) * (2.0 * mu) + r * (lambda * (s * t - 3.0 * s * s));

@@ -305,6 +305,67 @@ impl Quadratic {
         Ok(rotations)
     }
 
+    /// Chaleur de la déformation de chaque élément (J sur le pas), comme
+    /// [`crate::Solid::mechanical_heat`] pour les tétraèdres linéaires, mais aux
+    /// quatre points de quadrature : effet thermoélastique
+    /// `T̄ W (f' g + f s' ∂g/∂s) : ΔF` (`F` au milieu du pas) et dissipation de
+    /// Rayleigh `β wᵀ K w / h`. `T̄` est la moyenne, pondérée par le volume, des
+    /// parties linéaires ; `rates(T̄)` rend `(s', f')`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn heat_energies(
+        &self,
+        parts: &[Element],
+        compute: &Compute,
+        material: &Material,
+        positions: (&[DVec3], &[DVec3]),
+        w: &[DVec3],
+        temperatures: &[f64],
+        rates: &(impl Fn(f64) -> (f64, f64) + Sync),
+        beta: f64,
+        time_step: f64,
+    ) -> Result<Vec<f64>, DeformableError> {
+        let (mu, lambda) = (material.mu(), material.lambda());
+        let (before, after) = positions;
+        let per_element = compute.map(self.elements.len(), |i| {
+            let e = &self.elements[i];
+            let (s, modulus) = Self::state(e, parts);
+            let (mut volume, mut mean) = (0.0, 0.0);
+            for &k in &e.parts {
+                let part = &parts[k];
+                volume += part.volume;
+                mean +=
+                    part.volume * part.nodes.iter().map(|&n| temperatures[n]).sum::<f64>() / 4.0;
+            }
+            let mean = mean / volume;
+            let (stretch_rate, modulus_rate) = rates(mean);
+            let mut energy = 0.0;
+            for point in 0..POINTS {
+                let f0 = Self::gradient(e, point, before);
+                let f1 = Self::gradient(e, point, after);
+                let (g, dg, r) =
+                    crate::element::stress_and_stretch_rate_at(s, (f0 + f1) * 0.5, mu, lambda)
+                        .ok_or(DeformableError::InvertedElement(e.parts[0]))?;
+                let rate = g * modulus_rate + dg * (modulus * stretch_rate);
+                energy += mean * e.weight * crate::element::contract(rate, f1 - f0);
+                if beta != 0.0 {
+                    let d_f = Self::gradient(e, point, w);
+                    let local = r.transpose() * d_f;
+                    let sym = (local + local.transpose()) * 0.5;
+                    let k_w = 2.0 * mu * modulus * crate::element::contract(sym, sym)
+                        + lambda * modulus * trace(local) * trace(local);
+                    energy += beta * e.weight * s * k_w / time_step;
+                }
+            }
+            Ok(energy)
+        });
+        per_element.into_iter().collect()
+    }
+
+    /// Volumes au repos des parties linéaires de l'élément `i` (pour répartir sa chaleur).
+    pub(crate) fn part_range(&self, i: usize) -> [usize; 8] {
+        self.elements[i].parts
+    }
+
     /// Produit `K δ` à rotations fixées (voir [`crate::element::stiffness_apply`]).
     pub(crate) fn stiffness_apply(
         &self,

@@ -1266,7 +1266,9 @@ impl Simulation {
             self.close_pins(&mut solids, next, &owners);
             let rounds = if self.pins.is_empty() { 1 } else { PIN_ROUNDS };
             for round in 0..rounds {
-                if !contact::separate(&mut solids, &pulls, self.effort, gaps) && round + 1 == rounds
+                if !crate::tmp_prof::time(4, || {
+                    contact::separate(&mut solids, &pulls, self.effort, gaps)
+                }) && round + 1 == rounds
                 {
                     report.unconverged_steps += 1;
                 }

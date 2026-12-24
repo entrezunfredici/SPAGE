@@ -25,6 +25,7 @@
 | [ADR 0021 — Calcul parallèle dans le cœur](design/adr/0021-compute-in-the-core.md) | Acceptée, révisable |
 | [ADR 0023 — Le GPU pour la physique](design/adr/0023-gpu-for-physics.md) | Acceptée, révisable |
 | [ADR 0024 — SimulMax et Optimix : un seul moteur, des approximations déclarées](design/adr/0024-simulmax-and-optimix-as-settings.md) | Acceptée |
+| [ADR 0025 — Un solveur d'ondes commun](design/adr/0025-scalar-waves.md) | Proposée, crate en place |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

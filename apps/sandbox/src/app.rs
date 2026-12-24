@@ -29,6 +29,7 @@ use crate::render::{Frame, Renderer};
 use crate::replay::{Playback, Recording};
 use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View};
 use crate::settings::{Play, Precision, Settings};
+use crate::sizes::Sizes;
 use crate::storage::{self, Saved, Scenario};
 
 /// Au-delà, la simulation ralentit au lieu de bloquer l'affichage.
@@ -181,6 +182,8 @@ struct App {
     mode: Mode,
     /// Pose en attente du choix de la fixation.
     placing: Option<Pending>,
+    /// Dimensions en cours de saisie.
+    sizes: Option<Sizes>,
     /// Dernière fixation choisie, proposée d'abord.
     last_fixing: Fixing,
     /// Dernier refus ou dernière rupture.
@@ -266,7 +269,7 @@ impl App {
                         Ok(Ok(mut pending)) => {
                             pending.prefer(self.last_fixing);
                             // Sans choix à faire, la pose est immédiate.
-                            if pending.choices.len() > 1 {
+                            if pending.has_choice() {
                                 self.placing = Some(pending);
                                 return;
                             }
@@ -644,8 +647,17 @@ impl App {
             self.replay_key(key);
             return;
         }
+        if self.sizes.is_some() {
+            self.sizes_key(key);
+            return;
+        }
         match key {
             KeyCode::Escape if self.placing.is_some() => self.placing = None,
+            KeyCode::Tab => {
+                if let Some(pending) = &mut self.placing {
+                    pending.next_contact();
+                }
+            }
             KeyCode::Escape if self.captured => self.capture(false),
             KeyCode::Escape | KeyCode::KeyO => self.open(Page::Settings),
             KeyCode::KeyP => self.pause_or_run(),
@@ -667,6 +679,17 @@ impl App {
             KeyCode::Digit5 => self.actions.push(Action::Load(Kind::Soft)),
             // Touches à la même place en AZERTY et en QWERTY.
             KeyCode::KeyG => self.brush.snap = !self.brush.snap,
+            // La pose en cours garde ses dimensions.
+            KeyCode::KeyT
+                if self.placing.is_none()
+                    && !self
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Place { .. })) =>
+            {
+                self.message.clear();
+                self.sizes = Some(Sizes::new(&self.brush));
+            }
             KeyCode::KeyH => self.settings.help = !self.settings.help,
             KeyCode::KeyX => self.settings.stress = !self.settings.stress,
             KeyCode::KeyV => {
@@ -685,6 +708,42 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Saisie des dimensions. Les touches de déplacement gardent leur effet.
+    fn sizes_key(&mut self, key: KeyCode) {
+        let Some(sizes) = &mut self.sizes else {
+            return;
+        };
+        match key {
+            KeyCode::Tab => sizes.next(),
+            KeyCode::Backspace => sizes.erase(&mut self.brush),
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                self.close_sizes();
+            }
+            KeyCode::Escape => {
+                self.brush = sizes.before();
+                self.sizes = None;
+                self.message.clear();
+            }
+            _ => {
+                if let Some(c) = typed(key) {
+                    sizes.write(c, &mut self.brush);
+                }
+            }
+        }
+    }
+
+    /// Termine la saisie des dimensions ; `false` si un champ est à corriger.
+    fn close_sizes(&mut self) -> bool {
+        if self.sizes.as_mut().is_some_and(|sizes| !sizes.check()) {
+            self.message = "DIMENSION A CORRIGER".into();
+            return false;
+        }
+        if self.sizes.take().is_some() {
+            self.message.clear();
+        }
+        true
     }
 
     /// Met en pause ou reprend le calcul ; au laboratoire, le lancer commence
@@ -752,6 +811,8 @@ impl App {
         } else if let Some(pending) = &mut self.placing {
             // Vers le bas : élément suivant de la liste.
             pending.turn(-notches);
+        } else if let Some(sizes) = &mut self.sizes {
+            sizes.turn(notches, &mut self.brush);
         } else if self.keys.contains(&KeyCode::Tab) {
             self.mode = self.mode.step(-notches);
         } else {
@@ -779,6 +840,10 @@ impl App {
         if self.playback.is_some() {
             return;
         }
+        // Un clic valide les dimensions écrites, puis agit.
+        if !self.close_sizes() {
+            return;
+        }
         let (eye, forward) = (self.camera.eye, self.camera.forward());
         match button {
             MouseButton::Left => {
@@ -804,6 +869,25 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Chiffre ou point d'une touche, sans Maj sur un clavier français. Le point est
+/// aussi sur « , », « ; » et « : ».
+fn typed(key: KeyCode) -> Option<char> {
+    Some(match key {
+        KeyCode::Digit0 | KeyCode::Numpad0 => '0',
+        KeyCode::Digit1 | KeyCode::Numpad1 => '1',
+        KeyCode::Digit2 | KeyCode::Numpad2 => '2',
+        KeyCode::Digit3 | KeyCode::Numpad3 => '3',
+        KeyCode::Digit4 | KeyCode::Numpad4 => '4',
+        KeyCode::Digit5 | KeyCode::Numpad5 => '5',
+        KeyCode::Digit6 | KeyCode::Numpad6 => '6',
+        KeyCode::Digit7 | KeyCode::Numpad7 => '7',
+        KeyCode::Digit8 | KeyCode::Numpad8 => '8',
+        KeyCode::Digit9 | KeyCode::Numpad9 => '9',
+        KeyCode::KeyM | KeyCode::Comma | KeyCode::Period | KeyCode::NumpadDecimal => '.',
+        _ => return None,
+    })
 }
 
 impl ApplicationHandler for App {
@@ -885,10 +969,8 @@ impl ApplicationHandler for App {
                     brush: &self.brush,
                     mode: self.mode,
                     choosing: self.keys.contains(&KeyCode::Tab),
-                    fixing: self
-                        .placing
-                        .as_ref()
-                        .map(|p| (p.fixing(), p.choices.as_slice())),
+                    placing: self.placing.as_ref(),
+                    sizes: self.sizes.as_ref(),
                     message: &self.message,
                     help: self.settings.help,
                     stress: self.settings.stress,
@@ -899,13 +981,16 @@ impl ApplicationHandler for App {
                     (None, Some(playback)) => playback.lines(recording, !self.paused),
                     (None, None) => hud::lines(&self.view, &status),
                 };
-                let (bodies, fragments) = match &self.playback {
+                let (mut bodies, fragments): (Vec<_>, _) = match &self.playback {
                     Some(playback) => (recording.at(playback.time), recording.meshes()),
                     None => (
                         self.view.drawn(self.settings.stress).collect(),
                         self.view.fragments(),
                     ),
                 };
+                if ghost.is_some() {
+                    bodies.extend(self.placing.as_ref().and_then(Pending::highlight));
+                }
                 if let Some(graphics) = &mut self.graphics {
                     let aiming = self.menu.is_none() && self.playback.is_none();
                     graphics.draw(&bodies, fragments, &self.camera, ghost, (&lines, aiming));
@@ -946,6 +1031,7 @@ pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
         brush: Brush::default(),
         mode: Mode::Form,
         placing: None,
+        sizes: None,
         last_fixing: Fixing::Resting,
         message: String::new(),
         settings: Settings::default(),

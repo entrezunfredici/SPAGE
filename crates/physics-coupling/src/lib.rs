@@ -64,6 +64,14 @@ impl From<SimulationError> for CouplingError {
     }
 }
 
+/// Température du solide, avancée avec lui : voir [`Coupling::enable_thermal`].
+#[derive(Debug, Clone)]
+struct ThermalField {
+    temperatures: Vec<f64>,
+    reference: f64,
+    imposed: Vec<(usize, f64)>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Coupled {
     id: BodyId,
@@ -93,11 +101,15 @@ pub struct Coupling {
     predict: bool,
     /// Sous-pas du dernier pas : voir [`Self::substeps`].
     substeps: usize,
+    /// Chaleur : voir [`Self::enable_thermal`].
+    thermal: Option<ThermalField>,
+    /// Pas mécaniques du dernier pas thermomécanique : voir [`Self::thermal_iterations`].
+    thermal_iterations: usize,
     time_step: f64,
     bodies: Vec<Coupled>,
     /// État du solide et de la simulation avant le dernier couplage : voir
     /// [`Self::undo`].
-    before: Option<(State, Checkpoint)>,
+    before: Option<(State, Checkpoint, Option<Vec<f64>>)>,
 }
 
 impl Coupling {
@@ -116,6 +128,8 @@ impl Coupling {
             carry: false,
             predict: false,
             substeps: 1,
+            thermal: None,
+            thermal_iterations: 1,
             time_step,
             bodies: Vec::new(),
             before: None,
@@ -126,6 +140,43 @@ impl Coupling {
     /// quand un impact brutal a obligé à le subdiviser (jusqu'à 16).
     pub fn substeps(&self) -> usize {
         self.substeps
+    }
+
+    /// Active la chaleur : `temperatures` (K, une par sommet du solide) avancent avec lui
+    /// par [`Solid::coupled_step_with_bodies`] (pas adiabatique d'Armero et Simo : effet
+    /// thermoélastique, dissipation de l'amortissement, **chaleur du frottement** avec les
+    /// corps et les obstacles, puis conduction avec les températures `imposed`). Le solide
+    /// doit avoir des propriétés thermiques. Sans appel, le solide reste isotherme à
+    /// la température où il est.
+    pub fn enable_thermal(
+        &mut self,
+        temperatures: Vec<f64>,
+        reference: f64,
+        imposed: Vec<(usize, f64)>,
+    ) -> Result<(), CouplingError> {
+        if temperatures.len() != self.state.positions.len() {
+            return Err(CouplingError::Solid(DeformableError::InvalidInput(
+                "températures : une par sommet du solide",
+            )));
+        }
+        self.solid.set_temperatures(&temperatures, reference)?;
+        self.thermal = Some(ThermalField {
+            temperatures,
+            reference,
+            imposed,
+        });
+        Ok(())
+    }
+
+    /// Températures du solide (K), si [`Self::enable_thermal`] a été appelé.
+    pub fn temperatures(&self) -> Option<&[f64]> {
+        self.thermal.as_ref().map(|t| t.temperatures.as_slice())
+    }
+
+    /// Pas mécaniques que le dernier pas thermomécanique a faits (itérations du couplage
+    /// adiabatique) : `1` sans couplage thermique ni chaleur.
+    pub fn thermal_iterations(&self) -> usize {
+        self.thermal_iterations
     }
 
     /// Inscrit un corps de la simulation et la force extérieure constante que la
@@ -188,13 +239,20 @@ impl Coupling {
     /// configuration de la simulation a changé depuis
     /// ([`Simulation::restore_checkpoint`]).
     pub fn undo(&mut self, simulation: &mut Simulation) -> bool {
-        let Some((state, checkpoint)) = self.before.take() else {
+        let Some((state, checkpoint, temperatures)) = self.before.take() else {
             return false;
         };
         if simulation.restore_checkpoint(&checkpoint).is_err() {
             return false;
         }
         self.state = state;
+        if let (Some(field), Some(old)) = (self.thermal.as_mut(), temperatures) {
+            field.temperatures = old;
+            // Des températures déjà acceptées une fois : remises telles quelles.
+            let _ = self
+                .solid
+                .set_temperatures(&field.temperatures, field.reference);
+        }
         true
     }
 
@@ -292,22 +350,49 @@ impl Coupling {
         }
         let before = rigid.clone();
         let mut state = self.state.clone();
-        let report = self.solid.step_with_bodies_report(
-            &mut state,
-            &self.loads,
-            &self.fixed,
-            self.time_step,
-            self.scheme,
-            &self.obstacles,
-            &mut rigid,
-            self.friction,
-        )?;
+        let mut temperatures = self.thermal.as_ref().map(|t| t.temperatures.clone());
+        let report = match (&self.thermal, temperatures.as_mut()) {
+            (Some(field), Some(t)) => {
+                let (iterations, report) = self.solid.coupled_step_with_bodies(
+                    &mut state,
+                    t,
+                    field.reference,
+                    &self.loads,
+                    &self.fixed,
+                    &field.imposed,
+                    self.time_step,
+                    self.scheme,
+                    &self.obstacles,
+                    &mut rigid,
+                    self.friction,
+                )?;
+                self.thermal_iterations = iterations;
+                report
+            }
+            _ => {
+                self.thermal_iterations = 1;
+                self.solid.step_with_bodies_report(
+                    &mut state,
+                    &self.loads,
+                    &self.fixed,
+                    self.time_step,
+                    self.scheme,
+                    &self.obstacles,
+                    &mut rigid,
+                    self.friction,
+                )?
+            }
+        };
         self.substeps = report.substeps;
         // Tout est calculé : on applique, puis la simulation avance.
         let checkpoint = simulation.checkpoint();
         let given = self.give(simulation, &loads, &before, &rigid);
         let previous = std::mem::replace(&mut self.state, state);
-        self.before = Some((previous, checkpoint));
+        let previous_temperatures = match (self.thermal.as_mut(), temperatures) {
+            (Some(field), Some(t)) => Some(std::mem::replace(&mut field.temperatures, t)),
+            _ => None,
+        };
+        self.before = Some((previous, checkpoint, previous_temperatures));
         if given.is_err() {
             self.undo(simulation);
         }

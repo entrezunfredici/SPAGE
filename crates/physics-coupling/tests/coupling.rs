@@ -996,3 +996,175 @@ fn probe_peak_order() {
         }
     }
 }
+
+/// Colonne de 0,2 × 0,2 × 1 m en matériau thermique (`k = 50`, `c = 500`, `α` donné),
+/// pied tenu, avec un pavé de la simulation posé dessus qui glisse à `v` selon x.
+fn column_with_sliding_box(
+    alpha: f64,
+    young: f64,
+    v: f64,
+    friction: f64,
+) -> (Coupling, Simulation, BodyId) {
+    use physics_deformable::Thermal;
+    let mesh = TetMesh::block(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6)).unwrap();
+    let material = Material::new(young, 0.3, 1000.0)
+        .unwrap()
+        .with_thermal(Thermal::new(50.0, 500.0, alpha).unwrap());
+    let solid = Solid::new(mesh, material);
+    let state = solid.rest_state();
+    let mut coupling = Coupling::new(solid, state, H);
+    coupling.loads = coupling
+        .solid
+        .masses()
+        .iter()
+        .map(|m| DVec3::new(0.0, 0.0, -m * G))
+        .collect();
+    coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+    coupling.friction = friction;
+    let mass = 2000.0;
+    let (mut simulation, id) =
+        simulation(mass, DVec3::new(0.1, 0.1, 1.1), DVec3::new(v, 0.0, 0.0), G);
+    simulation
+        .set_collider(
+            id,
+            Collider::new(
+                Arc::new(Cuboid::new(DVec3::new(0.15, 0.15, 0.1)).unwrap()),
+                0.0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    coupling.attach(id, DVec3::new(0.0, 0.0, -mass * G));
+    (coupling, simulation, id)
+}
+
+/// Chaleur activée sans effet à produire (`α = 0`, ni amortissement, ni frottement) : le
+/// solide avance **au bit près** comme sans `enable_thermal`, et les températures ne bougent pas.
+#[test]
+fn enabling_the_heat_changes_nothing_when_there_is_no_heat_to_make() {
+    let (mut plain, mut sim_a, _) = column_with_sliding_box(0.0, 1e9, 0.0, 0.0);
+    let (mut hot, mut sim_b, _) = column_with_sliding_box(0.0, 1e9, 0.0, 0.0);
+    let n = hot.state.positions.len();
+    hot.enable_thermal(vec![300.0; n], 300.0, Vec::new())
+        .unwrap();
+    for _ in 0..40 {
+        plain.advance(&mut sim_a).unwrap();
+        hot.advance(&mut sim_b).unwrap();
+        assert_eq!(hot.thermal_iterations(), 1);
+    }
+    assert_eq!(plain.state.positions, hot.state.positions);
+    assert_eq!(plain.state.velocities, hot.state.velocities);
+    assert!(hot.temperatures().unwrap().iter().all(|t| *t == 300.0));
+}
+
+/// Un pavé qui glisse sur la colonne la chauffe de l'énergie que le frottement lui retire :
+/// colonne raide (`E = 1e10`), `μ = 0,3`, le pavé perd `½ m (v₀² − v²)` en énergie cinétique
+/// horizontale, la colonne n'en garde presque rien en cisaillement, le reste est chaleur
+/// (`67,6 J` contre `67,3 J`). Ce test ne vérifie **pas** la force de frottement : le pavé
+/// ralentit de `0,17 m/s²` au lieu de `μ g = 2,94 m/s²` (voir `probe_friction_vs_stiffness`).
+#[test]
+fn a_sliding_box_heats_the_column_by_the_energy_friction_removes() {
+    let (mut coupling, mut simulation, id) = column_with_sliding_box(1.2e-5, 1e10, 1.0, 0.3);
+    let n = coupling.state.positions.len();
+    coupling
+        .enable_thermal(vec![300.0; n], 300.0, Vec::new())
+        .unwrap();
+    for _ in 0..40 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let body = simulation.body(id).unwrap();
+    let speed = body.velocity().0.x;
+    let lost = 0.5 * 2000.0 * (1.0 - speed * speed);
+    let heat = coupling
+        .solid
+        .thermal_energy(coupling.temperatures().unwrap(), 300.0)
+        .unwrap();
+    eprintln!("GLISSE v = {speed:.4} m/s, énergie perdue {lost:.2} J, chaleur {heat:.2} J");
+    assert!(speed > 0.0 && speed < 0.99, "{speed} m/s");
+    assert!(
+        (heat - lost).abs() <= 0.05 * lost,
+        "chaleur {heat} J contre {lost} J perdus par le pavé"
+    );
+    // `undo` rend les températures d'avant le dernier pas.
+    let before = coupling.temperatures().unwrap().to_vec();
+    coupling.advance(&mut simulation).unwrap();
+    assert_ne!(before, coupling.temperatures().unwrap());
+    assert!(coupling.undo(&mut simulation));
+    assert_eq!(before, coupling.temperatures().unwrap());
+}
+
+/// Mesure (ignorée) : décélération du pavé et chaleur selon la raideur de la colonne.
+/// `μ g = 2,94 m/s²` attendu pour un glissement franc.
+#[test]
+#[ignore = "sonde"]
+fn probe_friction_vs_stiffness() {
+    for young in [1e6, 1e7, 1e8, 1e9, 1e10] {
+        let (mut coupling, mut simulation, id) = column_with_sliding_box(1.2e-5, young, 1.0, 0.3);
+        let n = coupling.state.positions.len();
+        coupling
+            .enable_thermal(vec![300.0; n], 300.0, Vec::new())
+            .unwrap();
+        for _ in 0..40 {
+            coupling.advance(&mut simulation).unwrap();
+        }
+        let speed = simulation.body(id).unwrap().velocity().0.x;
+        let lost = 0.5 * 2000.0 * (1.0 - speed * speed);
+        let heat = coupling
+            .solid
+            .thermal_energy(coupling.temperatures().unwrap(), 300.0)
+            .unwrap();
+        eprintln!(
+            "RAIDEUR E={young:e} : v = {speed:.4} m/s, décélération {:.3} m/s², perdu {lost:.1} J, chaleur {heat:.1} J",
+            (1.0 - speed) / (40.0 * H)
+        );
+    }
+}
+
+/// Mesure (ignorée) : décélération du pavé selon la densité de la colonne (`E = 1e10`).
+#[test]
+#[ignore = "sonde"]
+fn probe_friction_vs_density() {
+    use physics_deformable::Thermal;
+    for density in [1000.0, 10_000.0, 100_000.0] {
+        let mesh = TetMesh::block(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6)).unwrap();
+        let material = Material::new(1e10, 0.3, density)
+            .unwrap()
+            .with_thermal(Thermal::new(50.0, 500.0, 1.2e-5).unwrap());
+        let solid = Solid::new(mesh, material);
+        let state = solid.rest_state();
+        let mut coupling = Coupling::new(solid, state, H);
+        coupling.loads = coupling
+            .solid
+            .masses()
+            .iter()
+            .map(|m| DVec3::new(0.0, 0.0, -m * G))
+            .collect();
+        coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+        coupling.friction = 0.3;
+        let (mut simulation, id) = simulation(
+            2000.0,
+            DVec3::new(0.1, 0.1, 1.1),
+            DVec3::new(1.0, 0.0, 0.0),
+            G,
+        );
+        simulation
+            .set_collider(
+                id,
+                Collider::new(
+                    Arc::new(Cuboid::new(DVec3::new(0.15, 0.15, 0.1)).unwrap()),
+                    0.0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        coupling.attach(id, DVec3::new(0.0, 0.0, -2000.0 * G));
+        for _ in 0..40 {
+            coupling.advance(&mut simulation).unwrap();
+        }
+        let speed = simulation.body(id).unwrap().velocity().0.x;
+        eprintln!(
+            "DENSITE {density:e} : v = {speed:.4} m/s, décélération {:.3} m/s² (μ g = 2,94)",
+            (1.0 - speed) / (40.0 * H)
+        );
+    }
+}

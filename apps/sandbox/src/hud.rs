@@ -1,9 +1,10 @@
 //! Texte et viseur à l'écran, faits de petits rectangles : une police 5 × 7.
 
-use physics_structures::{Family, Fixing};
+use physics_structures::Family;
 
-use crate::build::{Brush, Form, Mode};
-use crate::scene::View;
+use crate::build::{Brush, Form, Mode, metres};
+use crate::scene::{Pending, View};
+use crate::sizes::Sizes;
 
 /// Rectangle en pixels, origine en haut à gauche.
 #[derive(Debug, Clone, Copy)]
@@ -123,8 +124,10 @@ pub struct Status<'a> {
     pub mode: Mode,
     /// La liste des modes est ouverte (Tab maintenu).
     pub choosing: bool,
-    /// Fixation en cours de choix : celle proposée et toutes les possibles.
-    pub fixing: Option<(Fixing, &'a [Fixing])>,
+    /// Pose dont les fixations sont en cours de choix.
+    pub placing: Option<&'a Pending>,
+    /// Dimensions en cours de saisie.
+    pub sizes: Option<&'a Sizes>,
     pub message: &'a str,
     pub help: bool,
     pub stress: bool,
@@ -139,9 +142,18 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         shape += &format!(" {} COTES", brush.sides);
     }
     shape += &match brush.form {
-        Form::Block => format!("   X {:.1}  Y {:.1}  Z {:.1} M", size.x, size.y, size.z),
-        Form::Sphere => format!("   DIAMETRE {:.1} M", size.x),
-        _ => format!("   DIAMETRE {:.1}  HAUTEUR {:.1} M", size.x, size.z),
+        Form::Block => format!(
+            "   X {}  Y {}  Z {} M",
+            metres(size.x),
+            metres(size.y),
+            metres(size.z)
+        ),
+        Form::Sphere => format!("   DIAMETRE {} M", metres(size.x)),
+        _ => format!(
+            "   DIAMETRE {}  HAUTEUR {} M",
+            metres(size.x),
+            metres(size.z)
+        ),
     };
     let turn = brush.angles * 180.0 / std::f64::consts::PI;
     shape += &format!(
@@ -185,13 +197,15 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
     if status.stress {
         lines.push("EFFORTS: VERT = FAIBLE, ROUGE = PRES DE CEDER".into());
     }
-    if let Some((chosen, choices)) = status.fixing {
+    if let Some(warming) = scene.warming() {
+        lines.push(format!("BLOC MOU: ECHAUFFEMENT MAX {warming:.5} K"));
+    }
+    if let Some(pending) = status.placing {
         lines.push(String::new());
-        lines.push("FIXATION (MOLETTE, CLIC DROIT VALIDE, ECHAP ANNULE)".into());
-        lines.extend(choices.iter().map(|&f| {
-            let mark = if f == chosen { ">" } else { " " };
-            format!("{mark} {}", f.name())
-        }));
+        lines.extend(pending.lines());
+    } else if let Some(sizes) = status.sizes {
+        lines.push(String::new());
+        lines.extend(sizes.lines());
     } else if status.choosing {
         lines.push(String::new());
         lines.extend(Mode::ALL.map(|m| {
@@ -200,11 +214,13 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         }));
     }
     lines.push(status.message.to_string());
-    if status.help && status.fixing.is_none() && !status.choosing {
+    let free = status.placing.is_none() && status.sizes.is_none();
+    if status.help && free && !status.choosing {
         lines.extend(
             [
                 "CLIC DROIT: POSER   CLIC GAUCHE: RETIRER   CLIC MOLETTE: PIPETTE",
                 "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
+                "T: ECRIRE LES DIMENSIONS",
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
                 "1 2 3 4 5: SCENES",
@@ -249,7 +265,8 @@ pub fn layout(lines: &[String], width: f32, height: f32, crosshair: bool) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use physics_structures::MATERIALS;
+    use engine_core::DVec3;
+    use physics_structures::{Fixing, MATERIALS};
 
     use super::*;
     use crate::menu::{Menu, Page};
@@ -301,14 +318,29 @@ mod tests {
     #[test]
     fn every_character_of_the_display_has_a_glyph() {
         let scene = Scene::new(Kind::Site).unwrap();
-        let mut brush = Brush::default();
-        let choices = Fixing::ALL;
-        let check = |brush: &Brush, fixing, choosing| {
+        let mut brush = Brush {
+            snap: false,
+            ..Brush::default()
+        };
+        // Un pavé posé au sol contre un premier : deux contacts.
+        let mut site = Scene::new(Kind::Site).unwrap();
+        let prepare = |site: &Scene, target: DVec3| {
+            let eye = DVec3::new(-2.0, -2.0, 1.0);
+            let ready = site.prepare(&brush, eye, (target - eye).normalize());
+            ready.unwrap().unwrap_or_else(|r| panic!("{r:?}"))
+        };
+        let first = prepare(&site, DVec3::new(-2.0, 0.0, 0.0));
+        site.confirm(first).unwrap();
+        let mut pending = prepare(&site, DVec3::new(-2.0, -0.2, 0.2));
+        assert!(pending.lines().iter().any(|l| l.starts_with("2 CONTACTS")));
+        let sizes = Sizes::new(&brush);
+        let check = |brush: &Brush, placing: Option<&Pending>, choosing| {
             let status = Status {
                 brush,
                 mode: Mode::Scale,
                 choosing,
-                fixing,
+                placing,
+                sizes: Some(&sizes),
                 message: "RUPTURE: COLLE (123 %)",
                 help: true,
                 stress: true,
@@ -322,8 +354,12 @@ mod tests {
         for _ in 0..5 {
             check(&brush, None, false);
             check(&brush, None, true);
-            check(&brush, Some((Fixing::Glue, &choices[..])), false);
+            check(&brush, Some(&pending), false);
+            pending.next_contact();
             brush.adjust(Mode::Form, 1);
+        }
+        for c in Fixing::ALL.iter().flat_map(|f| f.name().chars()) {
+            assert!(c == ' ' || glyph(c) != [0; 7], "{c:?}");
         }
         // Tous les noms de matière.
         for material in MATERIALS {

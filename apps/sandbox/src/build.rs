@@ -42,6 +42,15 @@ impl Form {
             Self::Pyramid => "PYRAMIDE",
         }
     }
+
+    /// Dimensions qui décrivent la forme : nom et axe de `Brush::size`.
+    pub fn dimensions(self) -> &'static [(&'static str, usize)] {
+        match self {
+            Self::Block => &[("LARGEUR X", 0), ("PROFONDEUR Y", 1), ("HAUTEUR Z", 2)],
+            Self::Sphere => &[("DIAMETRE", 0)],
+            Self::Cylinder | Self::Prism | Self::Pyramid => &[("DIAMETRE", 0), ("HAUTEUR", 2)],
+        }
+    }
 }
 
 /// Formes standard, dans l'ordre de la molette.
@@ -221,6 +230,21 @@ const TURN: f64 = TAU / 24.0;
 const STEP: f64 = 0.1;
 const SMALLEST: f64 = 0.1;
 const LARGEST: f64 = 2.0;
+/// Limites d'une dimension écrite au clavier, en mètres. En dessous de 5 mm, deux
+/// faces ne se recouvrent plus assez pour être fixées (`Structures::touching`).
+pub const THINNEST: f64 = 0.005;
+pub const LONGEST: f64 = 100.0;
+
+/// Longueur au millimètre, sans zéros inutiles.
+pub fn metres(value: f64) -> String {
+    let text = format!("{value:.3}");
+    let short = text.trim_end_matches('0');
+    if short.ends_with('.') {
+        format!("{short}0")
+    } else {
+        short.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Brush {
@@ -259,9 +283,11 @@ fn turned(angle: f64, notches: i32) -> f64 {
     ((angle / TURN).round() + f64::from(notches)).rem_euclid(24.0) * TURN
 }
 
-/// Dimension ajustée de `notches` pas, sans dérive des sommes décimales.
+/// Dimension ajustée de `notches` pas, sans dérive des sommes décimales. Une
+/// dimension écrite hors des limites de la molette peut y revenir ou rester.
 fn resized(value: f64, notches: i32) -> f64 {
-    (((value / STEP).round() + f64::from(notches)) * STEP).clamp(SMALLEST, LARGEST)
+    (((value / STEP).round() + f64::from(notches)) * STEP)
+        .clamp(SMALLEST.min(value), LARGEST.max(value))
 }
 
 impl Brush {
@@ -269,14 +295,15 @@ impl Brush {
     pub fn adjust(&mut self, mode: Mode, notches: i32) {
         match mode {
             Mode::Form => self.form = neighbour(&FORMS, self.form, notches),
-            Mode::X => self.size.x = resized(self.size.x, notches),
-            Mode::Y => self.size.y = resized(self.size.y, notches),
-            Mode::Z => self.size.z = resized(self.size.z, notches),
+            Mode::X => self.resize(0, notches),
+            Mode::Y => self.resize(1, notches),
+            Mode::Z => self.resize(2, notches),
             Mode::Scale => {
                 let largest = self.size.max_element();
                 let factor = resized(largest, notches) / largest;
-                self.size =
-                    (self.size * factor).clamp(DVec3::splat(SMALLEST), DVec3::splat(LARGEST));
+                let least = self.size.min(DVec3::splat(SMALLEST));
+                let most = self.size.max(DVec3::splat(LARGEST));
+                self.size = (self.size * factor).clamp(least, most);
             }
             Mode::Sides => {
                 let count = (MAX_SIDES - MIN_SIDES + 1) as i32;
@@ -304,6 +331,11 @@ impl Brush {
                 self.material = same[(index + notches).rem_euclid(same.len() as i32) as usize];
             }
         }
+    }
+
+    /// Change la dimension de cet axe de `notches` pas.
+    pub fn resize(&mut self, axis: usize, notches: i32) {
+        self.size[axis] = resized(self.size[axis], notches);
     }
 
     pub fn orientation(&self) -> DQuat {

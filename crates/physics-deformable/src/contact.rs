@@ -353,18 +353,28 @@ struct Pass {
     /// seulement (ni frottement ni pénalité des faces) ; `None` sans
     /// factorisation directe.
     jacobian: Option<Vec<f64>>,
+    /// Chaleur du frottement de chaque sommet (J) sur ce passage.
+    friction_heat: Vec<f64>,
 }
 
 /// Passes du point fixe qui repartent de la solution de la passe précédente.
 const WARM_PASSES: usize = 12;
 
 /// Résultat d'un pas avec corps rigides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StepReport {
     /// Sommets en contact à la fin du pas.
     pub touching: usize,
     /// Sous-pas faits : `1` si le pas est passé tel quel, plus s'il a fallu le subdiviser.
     pub substeps: usize,
+    /// Chaleur du frottement de chaque sommet (J) pendant le pas : énergie cinétique relative
+    /// à la surface retirée par le frottement de Coulomb des sommets tenus et des faces
+    /// (`½ m δ (2 v_t − δ)` pour une vitesse tangente `v_t` réduite de `δ`). Elle est donnée
+    /// **entièrement au solide** (le partage avec l'autre corps dépend de ses propriétés
+    /// thermiques, que le moteur n'a pas) ; la correction finale de position
+    /// ([`Solid::collide`]) n'est pas comptée. À diviser par le pas pour la donner à
+    /// [`Solid::heat_step`] en W.
+    pub friction_heat: Vec<f64>,
 }
 
 /// Niveaux de subdivision d'un pas qui échoue (`2^4 = 16` sous-pas au plus).
@@ -887,10 +897,11 @@ impl Solid {
         let failure = match self.step_once(
             state, loads, fixed, time_step, scheme, obstacles, bodies, friction,
         ) {
-            Ok(touching) => {
+            Ok((touching, friction_heat)) => {
                 return Ok(StepReport {
                     touching,
                     substeps: 1,
+                    friction_heat,
                 });
             }
             Err(e @ (DeformableError::NotConverged(_) | DeformableError::InvertedElement(_))) => e,
@@ -924,9 +935,16 @@ impl Solid {
             friction,
             splits - 1,
         )?;
+        let friction_heat = first
+            .friction_heat
+            .iter()
+            .zip(&second.friction_heat)
+            .map(|(a, b)| a + b)
+            .collect();
         Ok(StepReport {
             touching: second.touching,
             substeps: first.substeps + second.substeps,
+            friction_heat,
         })
     }
 
@@ -941,7 +959,7 @@ impl Solid {
         obstacles: &[Obstacle],
         bodies: &mut [RigidBody],
         friction: f64,
-    ) -> Result<usize, DeformableError> {
+    ) -> Result<(usize, Vec<f64>), DeformableError> {
         if !(friction.is_finite() && friction >= 0.0) {
             return Err(DeformableError::InvalidInput("frottement ≥ 0"));
         }
@@ -1102,7 +1120,7 @@ impl Solid {
             b.angular_velocity = b.inverse_inertia_at(orientation) * momentum;
         }
         *state = pass.next;
-        Ok(pass.touching)
+        Ok((pass.touching, pass.friction_heat))
     }
 
     /// Un pas du solide avec des surfaces dont le mouvement est supposé connu.
@@ -1235,6 +1253,7 @@ impl Solid {
             Scheme::Trapezoidal => 0.5 * h,
         };
         let mut impulses = vec![(DVec3::ZERO, DVec3::ZERO); motions.len()];
+        let mut friction_heat = vec![0.0; n];
         for i in 0..n {
             let Some(held) = active[i] else { continue };
             let mut push = (-reactions[i].dot(held.normal)).max(0.0) * reaction_time;
@@ -1259,6 +1278,7 @@ impl Solid {
                     let change = -tangential * (removed / speed);
                     next.velocities[i] += change;
                     on_node += change * masses[i];
+                    friction_heat[i] += 0.5 * masses[i] * removed * (2.0 * speed - removed);
                 }
             }
             if let Some(k) = surfaces[held.surface].body {
@@ -1323,6 +1343,10 @@ impl Solid {
                             next.velocities[*node] += impulse * (*w / masses[*node]);
                         }
                         on_solid += impulse;
+                        let energy = 0.5 * effective * removed * (2.0 * speed - removed);
+                        for (node, w) in sample.nodes.iter().zip(&sample.weights) {
+                            friction_heat[*node] += energy * *w;
+                        }
                     }
                 }
                 if let Some(k) = surfaces[c.surface].body {
@@ -1338,6 +1362,7 @@ impl Solid {
             touching,
             impulses,
             jacobian,
+            friction_heat,
         })
     }
 

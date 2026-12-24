@@ -24,7 +24,7 @@ Une impulsion `P` en un point donne `v_A += P/m_A` et `ω_A += I_A⁻¹ (r_A × 
 
 ## Formes
 
-Une forme convexe est décrite par sa fonction support, éventuellement arrondie, et par sa **face, arête ou sommet** le plus avancé dans une direction. Une forme creuse est un assemblage de pièces convexes. Un plan infini est un corps fixe.
+Une forme convexe est décrite par sa fonction support, éventuellement arrondie, et par sa **face, arête ou sommet** le plus avancé dans une direction (sommets à 2 % de l'étendue près, sans ceux qui sont derrière un autre : ils sont sur la face opposée d'une forme mince). Une forme creuse est un assemblage de pièces convexes. Un plan infini est un corps fixe.
 
 - **Écart et normale** : GJK quand les cœurs sont séparés, EPA quand ils se recouvrent ; point support contre un plan. Le point du simplexe le plus proche est cherché parmi les seuls sous-ensembles qui contiennent le dernier sommet ajouté (sous-algorithme de Johnson) : GJK 24 % plus rapide sur l'effondrement d'un mur de béton (19 décembre 2026). Démarrer GJK depuis la normale du saut précédent de l'avancée conservative ne retirait que 5 % des itérations : non retenu.
 - **Points de contact** : un point pour un sommet, les points les plus proches pour deux arêtes croisées, sinon la face la plus riche découpe l'autre.

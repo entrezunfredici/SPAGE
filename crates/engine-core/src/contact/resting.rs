@@ -115,7 +115,7 @@ pub(super) fn rest(
         solids,
         &mut constraints,
         tolerance,
-        iterations,
+        (iterations, iterations),
     );
     // Au-delà d'un millième de la vitesse gagnée par pas, l'écart est signalé.
     let converged = residual <= 1e5;

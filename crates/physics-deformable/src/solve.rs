@@ -124,7 +124,7 @@ impl Solid {
     /// juste en flexion que les tétraèdres linéaires à maillage égal. Masses,
     /// chaleur et contacts utilisent la subdivision de chaque élément en 8
     /// tétraèdres linéaires, sur les mêmes nœuds ; la chaleur produite par la
-    /// déformation ([`Self::mechanical_heat`]) n'est pas encore disponible.
+    /// déformation ([`Self::mechanical_heat`]) se calcule aux points de quadrature.
     pub fn quadratic(mesh: TetMesh, material: Material) -> Result<Self, DeformableError> {
         let (refined, nodes) = quadratic::refine(&mesh)?;
         let mut solid = Self::new(refined, material);

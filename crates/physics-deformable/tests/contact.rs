@@ -434,7 +434,10 @@ fn graded_axis(length: f64, center: f64, core: f64, fine: f64, growth: f64) -> V
 /// décroissance ralentit, l'extrapolation à `h → 0` n'est donc pas fiable et un autre
 /// écart subsiste : le bloc fini en explique environ la moitié (mailles de 10 mm, blocs de
 /// 0,2, 0,3 et 0,4 m : `1,293`, `1,229`, `1,195` ; variables `SIDE` et `THICK`). Le critère de 5 % n'est **pas
-/// atteint** ; le test fixe seulement que l'écart ne se dégrade pas.
+/// atteint** ; le test fixe seulement que l'écart ne se dégrade pas. Variable `QUAD` :
+/// tétraèdres quadratiques. Mesuré sur le même maillage gradué (bloc de 0,2 m, mailles de
+/// 15 mm sous la boule) : rapport `1,477` en linéaire (6 s) contre `1,189` en quadratique
+/// (17 min), soit le niveau des mailles linéaires de 5 mm.
 #[test]
 #[ignore = "lent (6 minutes) : à lancer à la main"]
 fn hertz_force_on_a_graded_mesh() {
@@ -467,10 +470,11 @@ fn hertz_force_on_a_graded_mesh() {
         z
     };
     let mesh = TetMesh::graded(&xs, &xs, &zs).unwrap();
-    let force = indentation_force_on(mesh, side, thickness, depth);
+    let quadratic = std::env::var("QUAD").is_ok();
+    let force = indentation_force_with(mesh, quadratic, side, thickness, depth);
     let hertz = 4.0 / 3.0 * (1e6 / (1.0 - 0.09)) * 0.1_f64.sqrt() * depth.powf(1.5);
     let ratio = force / hertz;
-    eprintln!("FINE {fine} : rapport {ratio}");
+    eprintln!("FINE {fine} quadratique={quadratic} : rapport {ratio}");
     assert!((1.0..=1.25).contains(&ratio), "rapport {ratio}");
 }
 
@@ -496,4 +500,71 @@ fn probe_hertz_quadratic() {
             start.elapsed().as_secs_f64()
         );
     }
+}
+
+/// Chaleur du frottement : un bloc qui glisse sur le sol (`μ = 0,3`) dissipe le travail
+/// du frottement `μ m g d` sur la distance glissée `d`, et le rapport du pas
+/// (`StepReport::friction_heat`) le compte au sommet près, sans rien d'autre qu'un
+/// coefficient de Coulomb.
+#[test]
+fn the_friction_heat_equals_the_work_of_the_friction_force() {
+    let (solid, mut state) = block(DVec3::new(0.2, 0.2, 0.1), (2, 2, 1), 1e9, 0.0);
+    for v in &mut state.velocities {
+        *v = DVec3::new(1.0, 0.0, 0.0);
+    }
+    let loads = weight(&solid);
+    let masses = solid.masses().to_vec();
+    let mass: f64 = masses.iter().sum();
+    let center = |s: &State| {
+        s.positions
+            .iter()
+            .zip(&masses)
+            .map(|(p, m)| *p * *m)
+            .sum::<DVec3>()
+            / mass
+    };
+    let start = center(&state);
+    let (h, steps) = (1e-4, 2000);
+    let mut heat = 0.0;
+    for _ in 0..steps {
+        let report = solid
+            .step_with_bodies_report(
+                &mut state,
+                &loads,
+                &[],
+                h,
+                Scheme::Trapezoidal,
+                &[floor()],
+                &mut [],
+                0.3,
+            )
+            .unwrap();
+        assert!(report.friction_heat.iter().all(|q| *q >= 0.0));
+        heat += report.friction_heat.iter().sum::<f64>();
+    }
+    let slid = (center(&state) - start).x;
+    let expected = 0.3 * mass * G * slid;
+    eprintln!("FROTTEMENT {heat:.5e} J contre {expected:.5e} J (d = {slid:.4} m)");
+    assert!(
+        (heat - expected).abs() <= 0.05 * expected,
+        "{heat} J contre {expected} J"
+    );
+    // Sans frottement, rien.
+    let (solid, mut state) = block(DVec3::new(0.2, 0.2, 0.1), (2, 2, 1), 1e9, 0.0);
+    for v in &mut state.velocities {
+        *v = DVec3::new(1.0, 0.0, 0.0);
+    }
+    let report = solid
+        .step_with_bodies_report(
+            &mut state,
+            &weight(&solid),
+            &[],
+            h,
+            Scheme::Trapezoidal,
+            &[floor()],
+            &mut [],
+            0.0,
+        )
+        .unwrap();
+    assert!(report.friction_heat.iter().all(|q| *q == 0.0));
 }

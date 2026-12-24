@@ -435,6 +435,84 @@ fn a_loaded_stone_beam_snaps_in_the_middle_and_a_steel_one_holds() {
     }
 }
 
+/// Deux murs de béton en coin, et une dalle de béton de 2 m de côté tenue
+/// seulement contre leurs faces, avec une fixation par mur.
+fn slab_in_a_corner(on_a: Fixing, on_b: Fixing) -> (World, [PartId; 3], usize) {
+    let mut world = World::new();
+    let a = world.block(
+        DVec3::new(-0.1, 1.1, 1.001),
+        DVec3::new(0.1, 1.1, 1.0),
+        "BETON",
+        Fixing::Anchor,
+    );
+    let b = world.block(
+        DVec3::new(1.001, 0.1, 1.001),
+        DVec3::new(1.0, 0.1, 1.0),
+        "BETON",
+        Fixing::Cement,
+    );
+    let half = DVec3::new(1.0, 1.0, 0.075);
+    let at = DVec3::new(1.001, 1.201, 1.875);
+    let shape: Arc<dyn Shape> = Arc::new(Cuboid::new(half).unwrap());
+    let mut vertices = shape.feature(DVec3::X);
+    vertices.extend(shape.feature(-DVec3::X));
+    let material = Material::named("BETON").unwrap();
+    let contacts: Vec<_> = world
+        .structures
+        .touching(&world.simulation, shape.as_ref(), at, DQuat::IDENTITY)
+        .into_iter()
+        .map(|touch| {
+            let on_first = touch.support == Support::Part(a);
+            (touch, if on_first { on_a } else { on_b })
+        })
+        .collect();
+    assert_eq!(contacts.len(), 2);
+    let before = world.structures.joints();
+    let placed = Placed {
+        mass: material.density * shape.volume().unwrap(),
+        shape,
+        position: at,
+        orientation: DQuat::IDENTITY,
+        velocity: DVec3::ZERO,
+        material,
+        vertices,
+    };
+    let slab = world
+        .structures
+        .add_each(&mut world.simulation, placed, &contacts)
+        .unwrap();
+    let added = world.structures.joints() - before;
+    (world, [a, b, slab], added)
+}
+
+#[test]
+fn a_slab_in_a_corner_is_held_by_the_fixing_of_each_wall() {
+    use Fixing::{Cement, Mortar, Resting, Weld};
+    // Cimentée aux deux murs, elle tient.
+    let (mut world, [.., slab], added) = slab_in_a_corner(Cement, Cement);
+    let z = world.position(slab).z;
+    assert_eq!(added, 2);
+    assert!(world.run(240).is_empty());
+    assert_eq!(world.structures.group(slab).len(), 3);
+    assert!((world.position(slab).z - z).abs() <= 1e-9);
+    // Au mortier des deux côtés, un joint de la dalle cède.
+    let (mut world, [.., slab], added) = slab_in_a_corner(Mortar, Mortar);
+    assert_eq!(added, 2);
+    let broken = world.run(240);
+    let first = broken.first().expect("le mortier aurait dû céder");
+    assert_eq!((first.part, first.fixing), (slab, Mortar));
+    // Mélange : chaque mur garde la sienne, et c'est le mortier qui cède.
+    let (mut world, [_, b, slab], added) = slab_in_a_corner(Cement, Mortar);
+    assert_eq!(added, 2);
+    let broken = world.run(240);
+    let first = broken.first().expect("le mortier aurait dû céder");
+    assert_eq!((first.part, first.fixing), (slab, Mortar));
+    assert_eq!(first.support, Support::Part(b));
+    // Un seul mur fixé, ou une fixation impossible : une seule liaison.
+    assert_eq!(slab_in_a_corner(Cement, Resting).2, 1);
+    assert_eq!(slab_in_a_corner(Cement, Weld).2, 1);
+}
+
 #[test]
 fn a_slab_lying_flat_is_not_broken_by_a_weight() {
     // Même dalle et même charge, mais portée sur toute sa longueur.

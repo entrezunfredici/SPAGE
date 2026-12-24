@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    BodyId, Collider, ConvexHull, DQuat, DVec3, Particle, Plane, Shape, Simulation,
+    BodyId, Collider, ConvexHull, DMat3, DQuat, DVec3, Particle, Plane, Shape, Simulation,
     SimulationError, convex_triangles,
 };
 use physics_coupling::Coupling;
-use physics_deformable::{Material as Rubber, Obstacle, Solid, TetMesh};
+use physics_deformable::{Material as Rubber, Obstacle, Solid, TetMesh, Thermal};
 use physics_dynamics::UniformGravity;
 use physics_structures::{
     Family, Fixing, Fracture, Material, PartId, Placed, Structures, Support, Touch,
@@ -22,12 +22,13 @@ use crate::player::{Player, RADIUS};
 use crate::ray::Hitbox;
 use crate::replay::{Chunk, Pose, STEPS_PER_IMAGE};
 use crate::settings::Precision;
-use crate::storage::{Op, Scenario};
+use crate::storage::{Fixings, Op, Scenario};
 
 /// Pas fixe de la physique, en secondes.
 pub const TIME_STEP: f64 = 1.0 / 120.0;
-/// Une pièce plus loin de l'origine est retirée.
-const FAR: f64 = 40.0;
+/// Une pièce plus loin de l'origine est retirée. Laisse la place aux morceaux
+/// d'une pièce de 100 m.
+const FAR: f64 = 200.0;
 /// Portée de la construction, en mètres.
 const REACH: f64 = 12.0;
 
@@ -50,6 +51,9 @@ fn compute() -> engine_core::Compute {
 const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 const RESTITUTION: f64 = 0.2;
 const FRICTION: f64 = 0.5;
+
+/// Température ambiante (K) du bloc mou au départ et de la référence de sa dilatation.
+const AMBIENT: f64 = 293.15;
 
 /// Ce qu'il faut pour dessiner un corps.
 #[derive(Debug, Clone, Copy)]
@@ -111,31 +115,155 @@ pub struct Aim {
     part: Option<PartId>,
 }
 
-/// Pose en attente du choix de la fixation.
+/// Un appui touché par la pièce à poser, et sa fixation.
+struct Contact {
+    touch: Touch,
+    /// Matière de l'appui, ou le sol.
+    name: &'static str,
+    choices: Vec<Fixing>,
+    fixing: Fixing,
+}
+
+impl Contact {
+    /// Prend cette fixation, ou reste simplement posé si l'appui la refuse.
+    fn set(&mut self, fixing: Fixing) {
+        self.fixing = if self.choices.contains(&fixing) {
+            fixing
+        } else {
+            Fixing::Resting
+        };
+    }
+}
+
+/// Pose en attente du choix des fixations : la même pour tous les contacts, ou
+/// une par contact.
 pub struct Pending {
     brush: Brush,
     model: Model,
     position: DVec3,
-    touches: Vec<Touch>,
-    pub choices: Vec<Fixing>,
-    chosen: usize,
+    contacts: Vec<Contact>,
+    /// Fixations possibles avec au moins un appui.
+    choices: Vec<Fixing>,
+    /// Fixation commune.
+    common: Fixing,
+    /// Contact réglé seul ; `None` : tous à la fois.
+    focus: Option<usize>,
+}
+
+/// Contacts affichés au plus à la fois.
+const LISTED: usize = 6;
+
+/// Fixation suivante dans la liste, en boucle.
+fn turned(choices: &[Fixing], from: Fixing, notches: i32) -> Fixing {
+    let rank = choices.iter().position(|&f| f == from).unwrap_or(0) as i32;
+    choices[(rank + notches).rem_euclid(choices.len() as i32) as usize]
 }
 
 impl Pending {
     pub fn fixing(&self) -> Fixing {
-        self.choices[self.chosen]
+        self.common
     }
 
-    /// Propose cette fixation si elle est possible.
-    pub fn prefer(&mut self, fixing: Fixing) {
-        if let Some(index) = self.choices.iter().position(|&f| f == fixing) {
-            self.chosen = index;
+    /// Y a-t-il autre chose à faire que simplement poser ?
+    pub fn has_choice(&self) -> bool {
+        self.choices.len() > 1
+    }
+
+    fn set_all(&mut self, fixing: Fixing) {
+        self.common = fixing;
+        for contact in &mut self.contacts {
+            contact.set(fixing);
         }
     }
 
+    /// Propose partout cette fixation si elle est possible.
+    pub fn prefer(&mut self, fixing: Fixing) {
+        if self.choices.contains(&fixing) {
+            self.set_all(fixing);
+        }
+    }
+
+    /// Change la fixation du contact réglé, ou de tous.
     pub fn turn(&mut self, notches: i32) {
-        let count = self.choices.len() as i32;
-        self.chosen = (self.chosen as i32 + notches).rem_euclid(count) as usize;
+        match self.focus {
+            Some(index) => {
+                let contact = &mut self.contacts[index];
+                contact.fixing = turned(&contact.choices, contact.fixing, notches);
+            }
+            None => self.set_all(turned(&self.choices, self.common, notches)),
+        }
+    }
+
+    /// Passe au contact suivant ; après le dernier, à tous.
+    pub fn next_contact(&mut self) {
+        if self.contacts.len() > 1 {
+            let next = self.focus.map_or(0, |index| index + 1);
+            self.focus = (next < self.contacts.len()).then_some(next);
+        }
+    }
+
+    /// Texte du choix en cours.
+    pub fn lines(&self) -> Vec<String> {
+        let mark = |marked| if marked { ">" } else { " " };
+        let (title, choices, chosen) = match self.focus {
+            Some(index) => {
+                let contact = &self.contacts[index];
+                (
+                    format!("FIXATION DU CONTACT {} : {}", index + 1, contact.name),
+                    &contact.choices,
+                    contact.fixing,
+                )
+            }
+            None => ("FIXATION".into(), &self.choices, self.common),
+        };
+        let mut lines = vec![format!(
+            "{title}   (MOLETTE, CLIC DROIT VALIDE, ECHAP ANNULE)"
+        )];
+        lines.extend(
+            choices
+                .iter()
+                .map(|&f| format!("{} {}", mark(f == chosen), f.name())),
+        );
+        let count = self.contacts.len();
+        if count > 1 {
+            lines.push(format!("{count} CONTACTS   (TAB: LES REGLER UN PAR UN)"));
+            // La fenêtre de la liste suit le contact réglé.
+            let first = self
+                .focus
+                .map_or(0, |index| (index + 1).saturating_sub(LISTED));
+            for (index, contact) in self.contacts.iter().enumerate().skip(first).take(LISTED) {
+                lines.push(format!(
+                    "{} {} {} : {}",
+                    mark(self.focus == Some(index)),
+                    index + 1,
+                    contact.name,
+                    contact.fixing.name()
+                ));
+            }
+            if count > LISTED {
+                lines.push(format!("  + {} AUTRES", count - LISTED));
+            }
+        }
+        lines
+    }
+
+    /// Plaque de couleur sur la surface du contact réglé seul.
+    pub fn highlight(&self) -> Option<Drawn> {
+        let touch = &self.contacts[self.focus?].touch;
+        let [u, v, normal] = touch.axes();
+        let [a, b] = touch.half();
+        // Dépasse un peu, pour se voir entre les deux pièces.
+        let margin = 0.015;
+        Some(Drawn {
+            position: touch.center(),
+            orientation: DQuat::from_mat3(&DMat3::from_cols(u, v, normal)),
+            visual: Visual {
+                mesh: Mesh::Cube,
+                scale: DVec3::new(a + margin, b + margin, margin),
+                color: [1.0, 0.75, 0.05],
+                opacity: 1.0,
+            },
+        })
     }
 
     pub fn drawn(&self) -> Drawn {
@@ -217,7 +345,11 @@ impl Soft {
             .collect();
         let tets = block.tets().to_vec();
         let mesh = TetMesh::new(rest.clone(), tets.clone()).expect("maillage du bloc");
-        let foam = Rubber::new(1.5e4, 0.35, 300.0).expect("matériau du bloc");
+        // Propriétés thermiques d'une mousse de caoutchouc : conductivité 0,1 W/(m K), chaleur
+        // massique 1500 J/(kg K), dilatation 1,7e-4 /K. Ordres de grandeur, non sourcés.
+        let foam = Rubber::new(1.5e4, 0.35, 300.0)
+            .expect("matériau du bloc")
+            .with_thermal(Thermal::new(0.1, 1500.0, 1.7e-4).expect("propriétés thermiques"));
         let solid = Solid::new(mesh, foam)
             .with_compute(compute())
             .with_damping(0.0, 2e-3)
@@ -231,6 +363,11 @@ impl Soft {
             .iter()
             .map(|m| GRAVITY * *m)
             .collect();
+        // Chaleur : l'amortissement et le frottement échauffent le bloc, isolé de l'air.
+        let nodes = coupling.state.positions.len();
+        coupling
+            .enable_thermal(vec![AMBIENT; nodes], AMBIENT, Vec::new())
+            .expect("chaleur du bloc");
         coupling.obstacles = vec![Obstacle::plane(DVec3::ZERO, DVec3::Z).expect("sol")];
         coupling.friction = FRICTION;
         coupling.scheme = physics_deformable::Scheme::Trapezoidal;
@@ -461,7 +598,7 @@ impl Scene {
         };
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
-            scene.add(spawn, &[], Fixing::Resting)?;
+            scene.add(spawn, &[])?;
         }
         Ok(scene)
     }
@@ -486,28 +623,24 @@ impl Scene {
     pub fn from_scenario(scenario: &Scenario) -> Result<Self, SimulationError> {
         let mut scene = Self::new(scenario.kind)?;
         scene.set_precision(scenario.precision);
-        for &op in &scenario.ops {
-            match op {
+        for op in &scenario.ops {
+            match *op {
                 Op::Place {
                     brush,
                     position,
-                    fixing,
+                    ref fixings,
                 } => {
-                    let model = brush.model()?;
-                    let touches = scene.structures.touching(
-                        &scene.simulation,
-                        model.shape.as_ref(),
-                        position,
-                        brush.orientation(),
-                    );
-                    scene.confirm(Pending {
-                        brush,
-                        model,
-                        position,
-                        touches,
-                        choices: vec![fixing],
-                        chosen: 0,
-                    })?;
+                    let mut pending = scene.pending(brush, brush.model()?, position);
+                    pending.set_all(fixings.common);
+                    for contact in &mut pending.contacts {
+                        let support = scene.rank(contact.touch.support);
+                        if let Some(&(_, fixing)) =
+                            fixings.others.iter().find(|(other, _)| *other == support)
+                        {
+                            contact.set(fixing);
+                        }
+                    }
+                    scene.confirm(pending)?;
                 }
                 Op::Remove(rank) => {
                     if let Some(id) = scene.objects.keys().copied().nth(rank) {
@@ -543,12 +676,7 @@ impl Scene {
         }
     }
 
-    fn add(
-        &mut self,
-        spawn: Spawn,
-        touches: &[Touch],
-        fixing: Fixing,
-    ) -> Result<(), SimulationError> {
+    fn add(&mut self, spawn: Spawn, contacts: &[(Touch, Fixing)]) -> Result<(), SimulationError> {
         let Model {
             shape,
             mesh,
@@ -568,7 +696,7 @@ impl Scene {
         };
         let id = self
             .structures
-            .add(&mut self.simulation, placed, touches, fixing)?;
+            .add_each(&mut self.simulation, placed, contacts)?;
         self.objects.insert(
             id,
             Object {
@@ -633,34 +761,75 @@ impl Scene {
         if overlaps || on_player || low.z < -5e-3 {
             return Ok(Err(Refusal::Occupied));
         }
+        Ok(Ok(self.pending(*brush, model, position)))
+    }
+
+    /// La pose à cet endroit, simplement posée sur tout ce qu'elle touche.
+    fn pending(&self, brush: Brush, model: Model, position: DVec3) -> Pending {
         let touches = self.structures.touching(
             &self.simulation,
             model.shape.as_ref(),
             position,
-            orientation,
+            brush.orientation(),
         );
         let choices = self.structures.choices(brush.material, &touches);
-        Ok(Ok(Pending {
-            brush: *brush,
+        let contacts = touches
+            .into_iter()
+            .map(|touch| Contact {
+                touch,
+                name: match touch.support {
+                    Support::Ground => "SOL",
+                    Support::Part(id) => self.structures.material(id).map_or("?", |m| m.name),
+                },
+                choices: self.structures.choices(brush.material, &[touch]),
+                fixing: Fixing::Resting,
+            })
+            .collect();
+        Pending {
+            brush,
             model,
             position,
-            touches,
+            contacts,
             choices,
-            chosen: 0,
-        }))
+            common: Fixing::Resting,
+            focus: None,
+        }
+    }
+
+    /// Rang d'un appui dans l'ordre de pose ; `None` pour le sol.
+    fn rank(&self, support: Support) -> Option<usize> {
+        match support {
+            Support::Ground => None,
+            Support::Part(id) => self.objects.keys().position(|&other| other == id),
+        }
     }
 
     /// Second temps : la pièce existe, fixée comme choisi. Sa masse suit le
     /// volume et la matière ; l'inventaire est illimité.
     pub fn confirm(&mut self, pending: Pending) -> Result<(), SimulationError> {
-        let fixing = pending.fixing();
+        let common = pending.common;
         let brush = pending.brush;
         let mass = brush.mass(pending.model.volume);
+        // Seuls les contacts réglés à part sont notés un par un.
+        let others = pending
+            .contacts
+            .iter()
+            .filter(|contact| {
+                contact.fixing != common
+                    && (contact.fixing != Fixing::Resting || contact.choices.contains(&common))
+            })
+            .map(|contact| (self.rank(contact.touch.support), contact.fixing))
+            .collect();
         self.note(Op::Place {
             brush,
             position: pending.position,
-            fixing,
+            fixings: Fixings { common, others },
         });
+        let contacts: Vec<_> = pending
+            .contacts
+            .iter()
+            .map(|contact| (contact.touch, contact.fixing))
+            .collect();
         self.add(
             Spawn {
                 position: pending.position,
@@ -672,8 +841,7 @@ impl Scene {
                 brush: Some(brush),
                 model: pending.model,
             },
-            &pending.touches,
-            fixing,
+            &contacts,
         )
     }
 
@@ -731,7 +899,7 @@ impl Scene {
         // cubes de pin de 32 kg, qu'une balle de 4 kg ne pousse que de 6 cm.
         spawn.mass = 20.0;
         spawn.material = material("ACIER");
-        self.add(spawn, &[], Fixing::Resting)
+        self.add(spawn, &[])
     }
 
     /// Volume actuellement construit dans cette famille, en m³.
@@ -1018,6 +1186,15 @@ impl Scene {
                     player.touching(&self.simulation, self.ground),
                 ))
             }),
+            warming: self.soft.as_ref().and_then(|soft| {
+                let hottest = soft
+                    .coupling
+                    .temperatures()?
+                    .iter()
+                    .copied()
+                    .fold(f64::MIN, f64::max);
+                Some(hottest - AMBIENT)
+            }),
         }
     }
 }
@@ -1073,9 +1250,16 @@ pub struct View {
     asleep: usize,
     /// Yeux du corps du joueur, et s'il touche quelque chose.
     player: Option<(DVec3, bool)>,
+    /// Échauffement maximal du bloc mou (K) au-dessus de l'ambiante.
+    warming: Option<f64>,
 }
 
 impl View {
+    /// Échauffement maximal du solide déformable (K), s'il y en a un.
+    pub fn warming(&self) -> Option<f64> {
+        self.warming
+    }
+
     /// Maillages des morceaux présents.
     pub fn fragments(&self) -> &BTreeMap<u64, Arc<[Vertex]>> {
         &self.fragments
@@ -1182,6 +1366,10 @@ mod tests {
             .map(|(p, _)| p.z)
             .fold(f64::MAX, f64::min);
         assert!((0.275..0.29).contains(&pressed), "{pressed}");
+        // L'amortissement du bloc et le frottement du cube l'échauffent, très peu.
+        let warming = scene.view().warming().unwrap();
+        eprintln!("ECHAUFFEMENT {warming:.3e} K");
+        assert!((0.0..0.1).contains(&warming), "{warming} K");
     }
 
     #[test]
@@ -1255,6 +1443,100 @@ mod tests {
         assert!(scene.pick(eye, direction).is_some());
         assert!(scene.remove(eye, direction).unwrap());
         assert!((scene.consumed(Family::Wood) - 0.064).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn nothing_slides_on_wide_thin_plates() {
+        // Les coins du dessous d'une plaque ne comptent pas dans sa face du dessus.
+        for (wide, thick) in [(1.0, 0.005), (2.0, 0.02), (20.0, 0.2), (100.0, 0.2)] {
+            let mut scene = Scene::new(Kind::Site).unwrap();
+            let x = -0.5 * wide - 2.0;
+            let sizes = [DVec3::new(wide, wide, thick), DVec3::splat(0.4)];
+            for (size, z) in sizes.into_iter().zip([0.0, thick + 1e-3]) {
+                let brush = Brush {
+                    size,
+                    snap: false,
+                    ..Brush::default()
+                };
+                let at = DVec3::new(x, 0.0, z);
+                place(&mut scene, &brush, at, Fixing::Resting);
+            }
+            let top = *scene.objects.keys().next_back().unwrap();
+            let start = scene.placed(top).unwrap().0;
+            run(&mut scene, 240);
+            let moved = scene.placed(top).unwrap().0 - start;
+            assert!(moved.length() <= 3e-3, "{wide} x {thick} : {moved}");
+        }
+    }
+
+    #[test]
+    fn each_contact_can_have_its_own_fixing() {
+        // Dalle de béton sur un plot de béton et un plot de pin.
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let named = |name, size| Brush {
+            material: Material::named(name).unwrap(),
+            size,
+            snap: false,
+            ..Brush::default()
+        };
+        let post = DVec3::splat(0.4);
+        for (name, x) in [("BETON", -3.0), ("PIN", -2.2)] {
+            let at = DVec3::new(x, 0.0, 0.0);
+            place(&mut scene, &named(name, post), at, Fixing::Resting);
+        }
+        let slab = named("BETON", DVec3::new(2.0, 0.4, 0.1));
+        let (eye, direction) = look_at(DVec3::new(-3.0, 0.0, 0.401));
+        let prepare = |scene: &Scene| {
+            let pending = scene.prepare(&slab, eye, direction).unwrap();
+            pending.unwrap_or_else(|refusal| panic!("{refusal:?}"))
+        };
+        let fixings = |pending: &Pending| {
+            let each = pending.contacts.iter().map(|c| (c.name, c.fixing));
+            each.collect::<Vec<_>>()
+        };
+        let mut pending = prepare(&scene);
+        assert!(pending.highlight().is_none());
+
+        // Le ciment ne prend pas sur le bois, et cela se voit.
+        pending.prefer(Fixing::Cement);
+        assert_eq!(
+            fixings(&pending),
+            [("BETON", Fixing::Cement), ("PIN", Fixing::Resting)]
+        );
+        // Second contact seul : posé ou collé.
+        pending.next_contact();
+        pending.next_contact();
+        assert!(pending.highlight().is_some());
+        pending.turn(1);
+        assert_eq!(
+            fixings(&pending),
+            [("BETON", Fixing::Cement), ("PIN", Fixing::Glue)]
+        );
+        // Après le dernier contact, la molette les règle de nouveau tous.
+        pending.next_contact();
+        assert!(pending.highlight().is_none());
+
+        let before = scene.structures.joints();
+        scene.confirm(pending).unwrap();
+        assert_eq!(scene.structures.joints(), before + 2);
+
+        // Le scénario relu refait les deux mêmes liaisons.
+        let scenario = scene.scenario(Precision::default());
+        let text = scenario.text();
+        assert!(text.contains("SCELLEMENT AU CIMENT;"), "{text}");
+        let copy = Scene::from_scenario(&Scenario::parse(&text).unwrap()).unwrap();
+        assert_eq!(copy.structures.joints(), before + 2);
+        assert_eq!(copy.scenario(Precision::default()).text(), text);
+
+        // Sans réglage à part : une seule liaison, et l'ancien format.
+        let slab_id = *scene.objects.keys().next_back().unwrap();
+        scene.remove_part(slab_id).unwrap();
+        let mut pending = prepare(&scene);
+        pending.prefer(Fixing::Cement);
+        scene.confirm(pending).unwrap();
+        assert_eq!(scene.structures.joints(), before + 1);
+        let text = scene.scenario(Precision::default()).text();
+        assert!(text.contains("SCELLEMENT AU CIMENT\t"), "{text}");
     }
 
     #[test]
@@ -1514,6 +1796,104 @@ mod tests {
         assert_eq!(found.unwrap().err(), Some(Refusal::Occupied));
     }
 
+    fn tmp_run(name: &str, size: DVec3, limit: f64) {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let x = -size.x / 2.0 - 2.0;
+        let b = |size, mat| Brush {
+            material: Material::named(mat).unwrap(),
+            size,
+            snap: false,
+            ..Brush::default()
+        };
+        place(
+            &mut scene,
+            &b(DVec3::splat(0.4), "ACIER"),
+            DVec3::new(x, 0.0, 0.0),
+            Fixing::Anchor,
+        );
+        place(
+            &mut scene,
+            &b(size, "BETON"),
+            DVec3::new(x, 0.0, 0.401),
+            Fixing::Resting,
+        );
+        if std::env::var("PARTIEL").is_ok() {
+            scene.simulation.use_partial_sleeping();
+        }
+        engine_core::tmp_prof::take();
+        let all = std::time::Instant::now();
+        let (mut worst, mut n, mut sum) = (0.0_f64, 0, 0.0);
+        println!(
+            "TMP {name} pas | total rest sweep unjam settle separe | advance evalue fend | passes contraintes*passes plafond | objets contacts endormis non-conv"
+        );
+        while n < 480 && all.elapsed().as_secs_f64() < limit {
+            let t = std::time::Instant::now();
+            scene.step().unwrap();
+            let ms = 1e3 * t.elapsed().as_secs_f64();
+            worst = worst.max(ms);
+            sum += ms;
+            n += 1;
+            if n % 20 == 0 {
+                let p = engine_core::tmp_prof::take();
+                let m = |k: usize| p[k] as f64 / 2e4;
+                println!(
+                    "TMP {name} {n} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} | {:.1} {:.1} {:.1} | {} {}k {} | {} {} {} {:?} || refine {:.1} ms facto {} resout-settle {} ms*20 {} elast {}",
+                    sum / 20.0,
+                    m(0),
+                    m(1),
+                    m(2),
+                    m(3),
+                    m(4),
+                    m(5),
+                    m(6),
+                    m(7),
+                    p[8] / 20,
+                    p[9] / 20000,
+                    p[10],
+                    scene.len(),
+                    scene.simulation.contact_impulses().len(),
+                    scene.view().asleep(),
+                    scene.simulation.contact_report().unconverged_steps,
+                    m(14),
+                    p[11],
+                    p[12] / 1000,
+                    p[13] / 1000,
+                    p[15]
+                );
+                sum = 0.0;
+            }
+        }
+        let mut fast: Vec<(f64, bool)> = scene
+            .objects
+            .iter()
+            .filter_map(|(&id, o)| {
+                let b = scene.structures.body(id)?;
+                let v = scene.simulation.body(b)?.velocity().0.length();
+                let w = scene.simulation.rotation(b).map_or(0.0, |r| r.angular_velocity.length());
+                let (low, high) = bounds(o.shape.as_ref(), DVec3::ZERO, DQuat::IDENTITY);
+                Some((v + w * low.length().max(high.length()), scene.simulation.is_asleep(b)))
+            })
+            .collect();
+        fast.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("TMP {name} vitesses {:.4?} rapides {} mediane {:.5}", &fast[..fast.len().min(5)], fast.iter().filter(|f| f.0 > 0.02).count(), fast[fast.len() / 2].0);
+        println!(
+            "TMP {name} FIN {n} pas pire {worst:.0} total {:.1} s",
+            all.elapsed().as_secs_f64()
+        );
+    }
+    #[test]
+    fn tmp_a10() {
+        tmp_run("a10", DVec3::new(10.0, 10.0, 0.2), 14.0);
+    }
+    #[test]
+    fn tmp_c30() { tmp_run("c30", DVec3::new(30.0, 30.0, 0.2), 14.0); }
+    #[test]
+    fn tmp_d100() { tmp_run("d100", DVec3::new(100.0, 0.4, 0.4), 10.0); }
+    #[test]
+    fn tmp_b100() {
+        tmp_run("b100", DVec3::new(100.0, 100.0, 0.2), 20.0);
+    }
+
     /// Mesure, pas un test : coût par pas quand des dalles se fendent.
     /// `cargo test --release -p sandbox breaking_cost -- --ignored --nocapture`
     #[test]
@@ -1630,7 +2010,7 @@ mod tests {
             material: concrete,
             brush: None,
         };
-        scene.add(block, &[], Fixing::Resting).unwrap();
+        scene.add(block, &[]).unwrap();
         let mut times: Vec<f64> = (0..480)
             .map(|_| {
                 let start = std::time::Instant::now();

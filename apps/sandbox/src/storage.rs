@@ -22,13 +22,50 @@ pub const FOLDER: &str = "sauvegardes";
 
 const SCENARIO: &str = "SPAGE SCENARIO 1";
 
+/// Fixations d'une pose : la même partout, sauf pour les appuis cités.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fixings {
+    pub common: Fixing,
+    /// Rang de la pièce d'appui dans l'ordre de pose (`None` : le sol).
+    pub others: Vec<(Option<usize>, Fixing)>,
+}
+
+impl Fixings {
+    /// `COLLE`, ou `COLLE;SOL=ANCRAGE EN FONDATION;3=MORTIER`.
+    fn text(&self) -> String {
+        let mut text = self.common.name().to_string();
+        for (support, fixing) in &self.others {
+            let support = support.map_or_else(|| "SOL".into(), |rank| rank.to_string());
+            text += &format!(";{support}={}", fixing.name());
+        }
+        text
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let named = |name: &str| Fixing::ALL.into_iter().find(|f| f.name() == name);
+        let mut parts = text.split(';');
+        let common = named(parts.next()?)?;
+        let others = parts
+            .map(|part| {
+                let (support, fixing) = part.split_once('=')?;
+                let support = match support {
+                    "SOL" => None,
+                    rank => Some(rank.parse().ok()?),
+                };
+                Some((support, named(fixing)?))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self { common, others })
+    }
+}
+
 /// Une action de construction, rejouable.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Op {
     Place {
         brush: Brush,
         position: DVec3,
-        fixing: Fixing,
+        fixings: Fixings,
     },
     /// Retrait de la pièce de ce rang, dans l'ordre de pose.
     Remove(usize),
@@ -60,16 +97,16 @@ impl Scenario {
             self.precision.level()
         );
         for op in &self.ops {
-            text += &match *op {
+            text += &match op {
                 Op::Place {
                     brush,
                     position,
-                    fixing,
+                    fixings,
                 } => format!(
                     "pose\t{}\t{}\t{}\t{}\t{}\n",
                     brush.form.name(),
                     brush.material.name,
-                    fixing.name(),
+                    fixings.text(),
                     brush.sides,
                     numbers(&[
                         position.x,
@@ -151,14 +188,10 @@ impl Scenario {
                         angles: DVec3::new(v[6], v[7], v[8]),
                         snap: false,
                     };
-                    let fixing = word(3)?;
                     found.ops.push(Op::Place {
                         brush,
                         position: DVec3::new(v[0], v[1], v[2]),
-                        fixing: Fixing::ALL
-                            .into_iter()
-                            .find(|f| f.name() == fixing)
-                            .ok_or_else(bad)?,
+                        fixings: Fixings::parse(word(3)?).ok_or_else(bad)?,
                     });
                 }
                 "retrait" => {
@@ -345,6 +378,21 @@ mod tests {
             .unwrap();
         assert_eq!(original.scenario(precision).text(), scenario.text());
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn fixings_read_back_and_the_old_single_name_still_works() {
+        let old = Fixings::parse("COLLE").unwrap();
+        assert_eq!((old.common, old.others.len()), (Fixing::Glue, 0));
+        assert_eq!(old.text(), "COLLE");
+        let mixed = Fixings {
+            common: Fixing::Cement,
+            others: vec![(None, Fixing::Anchor), (Some(3), Fixing::Resting)],
+        };
+        assert_eq!(Fixings::parse(&mixed.text()), Some(mixed));
+        for bad in ["", "COLLE;", "COLLE;3", "COLLE;x=COLLE", "COLLE;3=RIEN"] {
+            assert!(Fixings::parse(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

@@ -162,29 +162,6 @@ fn a_free_quadratic_body_keeps_its_momentum_and_energy() {
     assert!((e - e0).abs() <= 1e-3 * e0, "{e} J contre {e0} J");
 }
 
-/// La chaleur de la déformation n'est pas encore écrite pour ces éléments : elle
-/// est refusée, pas fausse.
-#[test]
-fn mechanical_heat_is_refused_for_quadratic_elements() {
-    use physics_deformable::Thermal;
-    let mesh = TetMesh::block(DVec3::splat(0.1), (1, 1, 1)).unwrap();
-    let material = Material::new(1e9, 0.3, 1000.0)
-        .unwrap()
-        .with_thermal(Thermal::new(50.0, 500.0, 1e-5).unwrap());
-    let solid = Solid::quadratic(mesh, material).unwrap();
-    let state = solid.rest_state();
-    let temperatures = vec![300.0; state.positions.len()];
-    let heat = solid.mechanical_heat(
-        &state,
-        &state,
-        &temperatures,
-        300.0,
-        1e-3,
-        Scheme::BackwardEuler,
-    );
-    assert!(heat.is_err());
-}
-
 /// Les contacts passent par la subdivision linéaire, sur les mêmes nœuds : un
 /// bloc quadratique lâché sur le sol s'y pose sans le traverser.
 #[test]
@@ -226,4 +203,58 @@ fn a_quadratic_block_rests_on_the_ground() {
         .fold(0.0, f64::max);
     assert!((-1e-6..=1e-4).contains(&lowest), "plus bas {lowest}");
     assert!(fastest <= 1e-3, "vitesse {fastest}");
+}
+
+/// Mesure (ignorée) : pourquoi le quadratique est-il bien plus lent ? Coût d'une
+/// évaluation des forces (proxy du produit `K δ`), d'un pas d'Euler implicite et d'une
+/// résolution statique, linéaire contre quadratique, sur le même maillage.
+#[test]
+#[ignore = "sonde"]
+fn probe_quadratic_cost() {
+    use std::time::Instant;
+    let div: usize = std::env::var("DIV").map_or(12, |v| v.parse().unwrap());
+    for quadratic in [false, true] {
+        let mesh = TetMesh::block(DVec3::new(0.12, 0.12, 0.06), (div, div, div / 2)).unwrap();
+        let material = Material::new(1e6, 0.3, 1000.0).unwrap();
+        let solid = if quadratic {
+            Solid::quadratic(mesh, material).unwrap()
+        } else {
+            Solid::new(mesh, material)
+        };
+        let n = solid.rest().len();
+        let x: Vec<DVec3> = solid
+            .rest()
+            .iter()
+            .enumerate()
+            .map(|(k, p)| *p + DVec3::new((k as f64).sin(), 0.0, 0.0) * 1e-4)
+            .collect();
+        let start = Instant::now();
+        for _ in 0..20 {
+            solid.forces(&x).unwrap();
+        }
+        let forces = start.elapsed().as_secs_f64() / 20.0;
+        let fixed: Vec<(usize, [bool; 3])> = (0..n)
+            .filter(|&i| solid.rest()[i].z < 1e-9)
+            .map(|i| (i, [true; 3]))
+            .collect();
+        let loads: Vec<DVec3> = solid
+            .masses()
+            .iter()
+            .map(|m| DVec3::new(0.0, 0.0, -9.81 * m))
+            .collect();
+        let start = Instant::now();
+        solid.solve_static(&loads, &fixed).unwrap();
+        let statics = start.elapsed().as_secs_f64();
+        let mut state = solid.rest_state();
+        let start = Instant::now();
+        solid
+            .step(&mut state, &loads, &fixed, 1e-2, Scheme::BackwardEuler)
+            .unwrap();
+        let step = start.elapsed().as_secs_f64();
+        eprintln!(
+            "COUT quadratique={quadratic} noeuds={n} forces={:.2e} s  statique={statics:.2e} s  pas={step:.2e} s  (statique/forces = {:.0})",
+            forces,
+            statics / forces
+        );
+    }
 }

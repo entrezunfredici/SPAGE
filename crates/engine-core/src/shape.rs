@@ -219,16 +219,28 @@ fn positive(name: &'static str, value: f64) -> Result<f64, SimulationError> {
 }
 
 /// Points qui avancent le plus dans la direction, à 2 % de leur étendue près.
+///
+/// Sur une forme large et mince, ces 2 % dépassent l'épaisseur : un point
+/// derrière un autre (plus en retrait que décalé de côté) appartient à la face
+/// opposée et n'est pas retenu.
 fn foremost(points: &[DVec3], direction: DVec3) -> Vec<DVec3> {
     let best = points
         .iter()
         .map(|p| p.dot(direction))
         .fold(f64::NEG_INFINITY, f64::max);
     let size = points.iter().map(|p| p.length()).fold(0.0, f64::max);
-    points
+    let near: Vec<DVec3> = points
         .iter()
         .copied()
         .filter(|p| p.dot(direction) >= best - 0.02 * size * direction.length())
+        .collect();
+    let behind = |p: DVec3, q: DVec3| {
+        let ahead = (q - p).dot(direction);
+        ahead > 0.0 && 2.0 * ahead * ahead > (q - p).length_squared() * direction.length_squared()
+    };
+    near.iter()
+        .copied()
+        .filter(|&p| !near.iter().any(|&q| behind(p, q)))
         .collect()
 }
 
@@ -726,6 +738,37 @@ impl Shape for Plane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thin_plate_shows_only_the_face_that_is_asked() {
+        for half in [
+            DVec3::new(50.0, 50.0, 0.1),
+            DVec3::new(0.5, 0.5, 0.0025),
+            DVec3::splat(0.2),
+        ] {
+            let plate = Cuboid::new(half).unwrap();
+            let hull = ConvexHull::new(
+                plate
+                    .feature(DVec3::Z)
+                    .into_iter()
+                    .chain(plate.feature(-DVec3::Z))
+                    .collect(),
+            )
+            .unwrap();
+            // Droite, puis un peu penchée.
+            for lean in [0.0, 1e-6, 1e-4] {
+                let up = DVec3::new(lean, 0.0, 1.0).normalize();
+                for shape in [&plate as &dyn Shape, &hull] {
+                    let top = shape.feature(up);
+                    assert_eq!(top.len(), 4, "{half} {lean}");
+                    assert!(top.iter().all(|p| p.z > 0.0), "{half} {lean}");
+                    assert_eq!(shape.feature(-up).len(), 4, "{half} {lean}");
+                }
+            }
+            // La tranche garde ses quatre coins.
+            assert_eq!(plate.feature(DVec3::X).len(), 4, "{half}");
+        }
+    }
 
     #[test]
     fn simple_shapes_give_their_signed_distance() {

@@ -52,7 +52,7 @@ impl Camera {
         let eye: Vec3 = self.eye.as_vec3();
         let view = view::look_to_mat4(eye, self.forward().as_vec3(), Vec3::Z);
         // Convention WebGPU : `y` vers le haut, profondeur de 0 à 1.
-        let projection = proj::directx::perspective(60_f32.to_radians(), aspect, 0.05, 200.0);
+        let projection = proj::directx::perspective(60_f32.to_radians(), aspect, 0.05, 800.0);
         projection * view
     }
 }

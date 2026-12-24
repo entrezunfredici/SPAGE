@@ -138,7 +138,7 @@ pub fn polyhedron(triangles: &[[engine_core::DVec3; 3]]) -> Vec<Vertex> {
 
 /// Grand carré horizontal servant de sol.
 pub fn ground() -> Vec<Vertex> {
-    const HALF: f32 = 50.0;
+    const HALF: f32 = 300.0;
     let corners = [
         Vec3::new(-HALF, -HALF, 0.0),
         Vec3::new(HALF, -HALF, 0.0),

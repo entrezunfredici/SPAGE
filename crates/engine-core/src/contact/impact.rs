@@ -79,7 +79,7 @@ pub(super) fn collide(
         solids,
         &mut constraints,
         tolerance,
-        ITERATIONS,
+        (ITERATIONS, ITERATIONS),
     );
     for body in [a, b] {
         let later = forced[body] * (1.0 - now);

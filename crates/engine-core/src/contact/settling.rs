@@ -193,14 +193,18 @@ pub(super) fn settle(
             resting: (1e-8, gained, most),
             limit: iterations,
         };
-        iterate_from(
+        crate::tmp_prof::add(
+            15,
+            constraints.iter().filter(|c| c.restitution > 0.0).count() as u64,
+        );
+        crate::tmp_prof::time(12, || iterate_from(
             gaps.compute(),
             solids,
             &mut constraints,
             tolerance,
             ITERATIONS,
             old,
-        );
+        ));
         // Position : chaque point finit au contact. Vitesse : un choc arrête
         // toute l'approche, puis rend la part élastique.
         let stopped: Vec<(DVec3, DVec3)> = solids.iter().map(|s| (s.velocity, s.angular)).collect();
@@ -211,22 +215,22 @@ pub(super) fn settle(
             {
                 c.target = 0.0;
             }
-            iterate_from(
+            crate::tmp_prof::time(12, || iterate_from(
                 gaps.compute(),
                 solids,
                 &mut constraints,
-                Tolerance::ElasticOnly(&elastic),
+                Tolerance::ElasticOnly(&elastic, iterations),
                 ITERATIONS,
                 old,
-            );
+            ));
         }
-        rebound(
+        crate::tmp_prof::time(12, || rebound(
             gaps.compute(),
             solids,
             &mut constraints[old..],
             elastic,
-            ITERATIONS,
-        );
+            (ITERATIONS, iterations),
+        ));
         for ((total, s), (velocity, angular)) in bounced.iter_mut().zip(solids.iter()).zip(stopped)
         {
             total.0 += s.velocity - velocity;

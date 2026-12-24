@@ -256,3 +256,64 @@ fn the_cantilever_converges_at_better_than_first_order() {
     assert!(order >= 1.4, "ordre mesuré {order}");
     assert!(ratio(80, 8) >= 0.92);
 }
+
+/// Mesure (ignorée) : un bloc posé sur un sol sans frottement (base libre en `x` et `y`,
+/// bloquée en `z` seulement ; un point bloqué en `x` et `y` contre les mouvements rigides)
+/// et chargé uniformément par le haut dérive-t-il sur le côté ? Par symétrie du bloc et de la
+/// charge, le centre de la face du haut ne doit pas bouger en `x` et `y`.
+#[test]
+#[ignore = "sonde"]
+fn probe_lateral_drift() {
+    for divisions in [2usize, 4, 6, 8] {
+        let size = DVec3::new(0.2, 0.2, 0.1);
+        let mesh = TetMesh::block(size, (divisions, divisions, divisions / 2)).unwrap();
+        let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap());
+        let rest = solid.rest().to_vec();
+        let mut fixed: Vec<(usize, [bool; 3])> = (0..rest.len())
+            .filter(|&i| rest[i].z < 1e-12)
+            .map(|i| (i, [false, false, true]))
+            .collect();
+        // Contre le mouvement rigide horizontal : le sommet central de la base est
+        // aussi bloqué en x et y (position symétrique, aucun effet par symétrie).
+        let centre = (0..rest.len())
+            .filter(|&i| rest[i].z < 1e-12)
+            .min_by(|&a, &b| {
+                let d = |i: usize| (rest[i].x - 0.1).hypot(rest[i].y - 0.1);
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap();
+        // Rotation autour de la verticale : un sommet de l'axe `y = 0,1` au bord `x = 0,2`
+        // est bloqué en `y` (par symétrie son déplacement en `y` est nul).
+        let edge = (0..rest.len())
+            .find(|&i| {
+                rest[i].z < 1e-12
+                    && (rest[i].x - 0.2).abs() < 1e-12
+                    && (rest[i].y - 0.1).abs() < 1e-12
+            })
+            .unwrap();
+        for entry in &mut fixed {
+            if entry.0 == centre {
+                entry.1 = [true, true, true];
+            }
+            if entry.0 == edge {
+                entry.1 = [false, true, true];
+            }
+        }
+        let top: Vec<usize> = (0..rest.len())
+            .filter(|&i| (rest[i].z - 0.1).abs() < 1e-12)
+            .collect();
+        let mut loads = vec![DVec3::ZERO; rest.len()];
+        for &i in &top {
+            loads[i].z = -100.0 / top.len() as f64;
+        }
+        let x = solid.solve_static(&loads, &fixed).unwrap();
+        let mean =
+            |f: &dyn Fn(usize) -> f64| top.iter().map(|&i| f(i)).sum::<f64>() / top.len() as f64;
+        let (dx, dy) = (mean(&|i| x[i].x - rest[i].x), mean(&|i| x[i].y - rest[i].y));
+        let dz = mean(&|i| x[i].z - rest[i].z);
+        eprintln!(
+            "LATERAL div={divisions} dx={dx:.3e} dy={dy:.3e} dz={dz:.3e} rapport {:.2e}",
+            dx.hypot(dy) / dz.abs()
+        );
+    }
+}

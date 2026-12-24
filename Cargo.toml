@@ -7,6 +7,7 @@ members = [
     "crates/physics-deformable",
     "crates/physics-coupling",
     "crates/physics-waves",
+    "crates/physics-optics",
     "apps/simulation-cli",
     "apps/sandbox",
     "benchmarks",

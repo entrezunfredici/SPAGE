@@ -23,6 +23,7 @@ use crate::camera::Camera;
 use crate::hud;
 use crate::menu::{Menu, Outcome, Page};
 use crate::mesh::Vertex;
+use crate::outline::Drawing;
 use crate::physics::{Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
@@ -135,6 +136,7 @@ impl Graphics {
         camera: &Camera,
         ghost: Option<Drawn>,
         (lines, crosshair): (&[String], bool),
+        drawing: Option<&Drawing>,
     ) {
         use wgpu::CurrentSurfaceTexture as Current;
         let frame = match self.surface.get_current_texture() {
@@ -154,7 +156,8 @@ impl Graphics {
         self.renderer.sync(&self.device, &self.queue, fragments);
         let size = (self.config.width, self.config.height);
         let (width, height) = (size.0 as f32, size.1 as f32);
-        let quads = hud::layout(lines, width, height, crosshair);
+        let mut quads = hud::layout(lines, width, height, crosshair);
+        quads.extend(drawing.into_iter().flat_map(|d| d.quads(width, height)));
         let content = Frame {
             view_projection: camera.view_projection(width / height),
             bodies,
@@ -184,6 +187,8 @@ struct App {
     placing: Option<Pending>,
     /// Dimensions en cours de saisie.
     sizes: Option<Sizes>,
+    /// Contour en cours de dessin : la souris est libre.
+    drawing: Option<Drawing>,
     /// Dernière fixation choisie, proposée d'abord.
     last_fixing: Fixing,
     /// Dernier refus ou dernière rupture.
@@ -192,7 +197,7 @@ struct App {
     /// Menu ouvert : la simulation attend et les commandes de jeu sont coupées.
     menu: Option<Menu>,
     /// Position de la souris, en pixels de la fenêtre.
-    cursor: f64,
+    cursor: (f64, f64),
     /// Un mode a été choisi depuis le dernier passage à l'accueil.
     entered: bool,
     /// Images calculées au laboratoire depuis le chargement de la scène.
@@ -651,6 +656,10 @@ impl App {
             self.sizes_key(key);
             return;
         }
+        if self.drawing.is_some() {
+            self.drawing_key(key);
+            return;
+        }
         match key {
             KeyCode::Escape if self.placing.is_some() => self.placing = None,
             KeyCode::Tab => {
@@ -679,14 +688,13 @@ impl App {
             KeyCode::Digit5 => self.actions.push(Action::Load(Kind::Soft)),
             // Touches à la même place en AZERTY et en QWERTY.
             KeyCode::KeyG => self.brush.snap = !self.brush.snap,
-            // La pose en cours garde ses dimensions.
-            KeyCode::KeyT
-                if self.placing.is_none()
-                    && !self
-                        .actions
-                        .iter()
-                        .any(|a| matches!(a, Action::Place { .. })) =>
-            {
+            // La pose en cours garde sa forme et ses dimensions.
+            KeyCode::KeyC if !self.is_placing() => {
+                self.message.clear();
+                self.drawing = Some(Drawing::new(&self.brush));
+                self.capture(false);
+            }
+            KeyCode::KeyT if !self.is_placing() => {
                 self.message.clear();
                 self.sizes = Some(Sizes::new(&self.brush));
             }
@@ -707,6 +715,34 @@ impl App {
                 self.actions.push(Action::Throw { eye, forward });
             }
             _ => {}
+        }
+    }
+
+    /// Une pose attend son choix de fixation, ou d'être préparée.
+    fn is_placing(&self) -> bool {
+        let mut actions = self.actions.iter();
+        self.placing.is_some() || actions.any(|a| matches!(a, Action::Place { .. }))
+    }
+
+    fn drawing_key(&mut self, key: KeyCode) {
+        match (key, &mut self.drawing) {
+            (KeyCode::Enter | KeyCode::NumpadEnter, _) => self.finish_drawing(),
+            (KeyCode::Backspace, Some(drawing)) => drawing.clear(),
+            (KeyCode::Escape, _) => {
+                self.drawing = None;
+                self.capture(true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Donne le contour au pinceau et reprend le jeu, s'il est valable.
+    fn finish_drawing(&mut self) {
+        if let Some(drawing) = &mut self.drawing
+            && drawing.finish(&mut self.brush)
+        {
+            self.drawing = None;
+            self.capture(true);
         }
     }
 
@@ -813,6 +849,8 @@ impl App {
             pending.turn(-notches);
         } else if let Some(sizes) = &mut self.sizes {
             sizes.turn(notches, &mut self.brush);
+        } else if self.drawing.is_some() {
+            // Rien à régler pendant le dessin.
         } else if self.keys.contains(&KeyCode::Tab) {
             self.mode = self.mode.step(-notches);
         } else {
@@ -822,13 +860,21 @@ impl App {
 
     fn click(&mut self, event_loop: &ActiveEventLoop, button: MouseButton) {
         if let Some(menu) = &mut self.menu {
-            if menu.point(hud::line_at(self.cursor as f32)) {
+            if menu.point(hud::line_at(self.cursor.1 as f32)) {
                 let outcome = match button {
                     MouseButton::Left => menu.activate(&mut self.settings),
                     MouseButton::Right => menu.adjust(-1, &mut self.settings),
                     _ => Outcome::Stay,
                 };
                 self.obey(event_loop, outcome);
+            }
+            return;
+        }
+        if let Some(drawing) = &mut self.drawing {
+            match button {
+                MouseButton::Left => drawing.click(),
+                MouseButton::Right => self.finish_drawing(),
+                _ => {}
             }
             return;
         }
@@ -938,7 +984,11 @@ impl ApplicationHandler for App {
                 ..
             } => self.click(event_loop, button),
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = position.y;
+                self.cursor = (position.x, position.y);
+                if let (Some(drawing), Some(graphics)) = (&mut self.drawing, &self.graphics) {
+                    let size = (graphics.config.width as f32, graphics.config.height as f32);
+                    drawing.point(self.cursor, size);
+                }
                 // Le survol sélectionne.
                 if let Some(menu) = &mut self.menu {
                     menu.point(hud::line_at(position.y as f32));
@@ -961,7 +1011,12 @@ impl ApplicationHandler for App {
                 }
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
                 let ghost = match &self.placing {
-                    _ if self.menu.is_some() || self.playback.is_some() => None,
+                    _ if self.menu.is_some()
+                        || self.playback.is_some()
+                        || self.drawing.is_some() =>
+                    {
+                        None
+                    }
                     Some(pending) => Some(pending.drawn()),
                     None => self.view.preview(&self.brush, eye, forward),
                 };
@@ -979,7 +1034,10 @@ impl ApplicationHandler for App {
                 let lines = match (&self.menu, &self.playback) {
                     (Some(menu), _) => menu.lines(&self.settings),
                     (None, Some(playback)) => playback.lines(recording, !self.paused),
-                    (None, None) => hud::lines(&self.view, &status),
+                    (None, None) => match &self.drawing {
+                        Some(drawing) => drawing.lines(),
+                        None => hud::lines(&self.view, &status),
+                    },
                 };
                 let (mut bodies, fragments): (Vec<_>, _) = match &self.playback {
                     Some(playback) => (recording.at(playback.time), recording.meshes()),
@@ -992,8 +1050,11 @@ impl ApplicationHandler for App {
                     bodies.extend(self.placing.as_ref().and_then(Pending::highlight));
                 }
                 if let Some(graphics) = &mut self.graphics {
-                    let aiming = self.menu.is_none() && self.playback.is_none();
-                    graphics.draw(&bodies, fragments, &self.camera, ghost, (&lines, aiming));
+                    let drawing = self.drawing.as_ref().filter(|_| self.menu.is_none());
+                    let aiming =
+                        self.menu.is_none() && self.playback.is_none() && drawing.is_none();
+                    let text = (&lines[..], aiming);
+                    graphics.draw(&bodies, fragments, &self.camera, ghost, text, drawing);
                     graphics.window.request_redraw();
                 }
                 self.frames += 1;
@@ -1032,11 +1093,12 @@ pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
         mode: Mode::Form,
         placing: None,
         sizes: None,
+        drawing: None,
         last_fixing: Fixing::Resting,
         message: String::new(),
         settings: Settings::default(),
         menu: Some(Menu::new(Page::Home)),
-        cursor: 0.0,
+        cursor: (0.0, 0.0),
         recording: Recording::default(),
         playback: None,
         opened: None,

@@ -355,3 +355,29 @@ Voir la [fiche](../knowledge/physics/waves/linear-waves.md). Dans `crates/physic
 | 1, 2 et 8 fils | Mêmes bits | Exact | Respecté |
 
 Refusés : milieu ou grille invalides, pas au-delà de la limite de stabilité, état initial non fini, source hors de la grille, sur un nœud tenu ou non finie (état inchangé).
+
+## Lumière
+
+Voir la [fiche](../knowledge/physics/waves/geometrical-optics.md). Dans `crates/physics-optics` (`tests/light.rs` et tests des modules). Les parts de puissance `p` sont mesurées sur 200 000 paquets, à graine fixe, et comparées à 5 écarts types `√(p (1 − p) / N)`.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Verre `n = 1,5`, incidence normale et angle de Brewster | `R = 4 %` ; `Rp = 0` | `1e-14` | Respecté |
+| Réflexion totale, à `1e-3 rad` de l'angle limite | Totale au-delà seulement | Exact | Respecté |
+| Prisme équilatéral N-BK7, 450, 550 et 650 nm | `D = 2 asin(n/2) − 60°` | `1e-9 rad` | Respecté, bleu le plus dévié |
+| Goutte d'eau, une réflexion interne, 550 nm | Déviation minimale analytique | `1e-6 rad` | `41,83°` |
+| Lentille boule, rayon à `1e-3 R` de l'axe | `f = n R / (2 (n − 1))` | `1e-5 R` | Respecté |
+| Lame de verre, `α d = 0` et `0,6` | Somme des échos internes | 5 σ | `0,9227` pour `0,9231` transmis (`α = 0`) |
+| Source ponctuelle et boule, à 2 et 4 rayons | Angle solide | 5 σ | `0,0680` pour `0,0670` ; `0,0163` pour `0,0159` |
+| Boule chaude au-dessus d'un plan noir | Moitié de `ε σ T⁴ S` | 5 σ | `0,49998` |
+| Plan mat, part réfléchie `0,3` | `0,3` ; `⟨cos θ⟩ = 2/3` | 5 σ | `0,2984` |
+| Argent, incidence normale | `1 − R = 4 n / ((n + 1)² + k²)` | 5 σ | `0,0168` pour `0,0172` |
+| Ombre de chaque forme du moteur | Section géométrique | 5 σ | Respecté |
+| Verre en deux morceaux collés, superposés ou assemblés | Bloc unique | 5 √2 σ | Respecté |
+| Tout à `1500 K`, ciel compris | Luminance `B(λ, T)` partout | `1e-12` | Respecté |
+| Lampe sphérique vue sur un sol mat | `ρ B (R/d)²` | 5 σ | `0,1249` pour `0,1250` |
+| Spectre du corps noir à `5772 K`, sous 0,4, 0,7 et 2 µm | Intégrale de Planck | 5 σ | `0,1219`, `0,4882`, `0,9392` |
+| Bilan de puissance de chaque éclairement | Puissance émise | `1e-12` relatif | Respecté |
+| 1, 2 et 8 fils | Mêmes valeurs | Exact | Respecté |
+
+Refusés : indice nul, absorption négative, part réfléchie hors de `[0, 1]`, pose non finie, forme plate, source sans puissance ou sans direction, aucun paquet.

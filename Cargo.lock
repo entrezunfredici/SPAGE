@@ -1335,6 +1335,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "physics-optics"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+]
+
+[[package]]
 name = "physics-structures"
 version = "0.1.0"
 dependencies = [

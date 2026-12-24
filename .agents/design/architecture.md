@@ -8,6 +8,7 @@ Un scénario avance à pas fixe et produit une série d'états exportables.
 | `crates/physics-dynamics` | Lois de translation (gravité uniforme, ressort linéaire, traînées, poussée, flottaison, masse ajoutée) et leurs grandeurs propres |
 | `crates/physics-structures` | Matériaux, fixations, efforts et rupture ([ADR 0019](adr/0019-structures.md)) |
 | `crates/physics-waves` | Ondes linéaires scalaires sur grille, indépendantes des corps ([ADR 0025](adr/0025-scalar-waves.md)) |
+| `crates/physics-optics` | Lumière en rayons : puissances absorbées et luminance vue, sans rendu ([ADR 0027](adr/0027-geometrical-optics.md)) |
 | `apps/simulation-cli` | Choix du scénario, paramètres, déclenchement des pas et export |
 | `apps/sandbox` | Fenêtre, caméra, entrées, rendu `wgpu` et scènes interactives ([ADR 0018](adr/0018-engine-then-game.md)) |
 

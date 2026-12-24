@@ -142,7 +142,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         shape += &format!(" {} COTES", brush.sides);
     }
     shape += &match brush.form {
-        Form::Block => format!(
+        Form::Block | Form::Custom => format!(
             "   X {}  Y {}  Z {} M",
             metres(size.x),
             metres(size.y),
@@ -220,7 +220,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
             [
                 "CLIC DROIT: POSER   CLIC GAUCHE: RETIRER   CLIC MOLETTE: PIPETTE",
                 "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
-                "T: ECRIRE LES DIMENSIONS",
+                "T: ECRIRE LES DIMENSIONS   C: DESSINER UNE FORME",
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
                 "1 2 3 4 5: SCENES",
@@ -269,6 +269,7 @@ mod tests {
     use physics_structures::{Fixing, MATERIALS};
 
     use super::*;
+    use crate::build::FORMS;
     use crate::menu::{Menu, Page};
     use crate::replay::{Playback, Recording};
     use crate::scene::{Kind, Scene};
@@ -351,7 +352,13 @@ mod tests {
                 }
             }
         };
-        for _ in 0..5 {
+        for line in crate::outline::Drawing::new(&brush).lines() {
+            assert!(
+                line.chars().all(|c| c == ' ' || glyph(c) != [0; 7]),
+                "{line}"
+            );
+        }
+        for _ in 0..FORMS.len() {
             check(&brush, None, false);
             check(&brush, None, true);
             check(&brush, Some(&pending), false);

@@ -6,6 +6,7 @@ mod camera;
 mod hud;
 mod menu;
 mod mesh;
+mod outline;
 mod physics;
 mod player;
 mod ray;
@@ -42,6 +43,7 @@ Commandes dans la fenêtre :
   molette         régler ; Tab maintenu : choisir le réglage
   T               écrire les dimensions (Tab : suivante, Entrée : valider,
                   Échap : annuler)
+  C               dessiner le contour d'une forme sur mesure
   X G F           efforts en couleur, grille, lancer une boule
   Ctrl gauche     courir, pour percuter
   V               corps physique (pousse) ou caméra libre (traverse)

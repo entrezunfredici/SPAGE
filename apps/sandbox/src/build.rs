@@ -3,9 +3,12 @@
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-use engine_core::{ConvexHull, Cuboid, Cylinder, DQuat, DVec3, Shape, SimulationError, Sphere};
+use engine_core::{
+    ConvexHull, Cuboid, Cylinder, DQuat, DVec3, Shape, SimulationError, Sphere, convex_triangles,
+};
 use physics_structures::{Family, MATERIALS, Material};
 
+use crate::outline::Outline;
 use crate::ray::Hitbox;
 
 /// Maillage employé pour dessiner un corps. Le nombre de côtés va de 3 à 8.
@@ -16,7 +19,9 @@ pub enum Mesh {
     Cylinder,
     Prism(u32),
     Pyramid(u32),
-    /// Morceau d'une pièce cassée, repéré par son numéro.
+    /// Aperçu d'un contour sur mesure ; une fois posé, c'est un `Fragment`.
+    Custom(Outline),
+    /// Morceau d'une pièce cassée ou pièce sur mesure, repéré par son numéro.
     Fragment(u64),
 }
 
@@ -30,6 +35,8 @@ pub enum Form {
     Cylinder,
     Prism,
     Pyramid,
+    /// Contour dessiné, épaissi selon `z`.
+    Custom,
 }
 
 impl Form {
@@ -40,6 +47,7 @@ impl Form {
             Self::Cylinder => "CYLINDRE",
             Self::Prism => "PRISME",
             Self::Pyramid => "PYRAMIDE",
+            Self::Custom => "SUR MESURE",
         }
     }
 
@@ -47,6 +55,7 @@ impl Form {
     pub fn dimensions(self) -> &'static [(&'static str, usize)] {
         match self {
             Self::Block => &[("LARGEUR X", 0), ("PROFONDEUR Y", 1), ("HAUTEUR Z", 2)],
+            Self::Custom => &[("LARGEUR X", 0), ("PROFONDEUR Y", 1), ("EPAISSEUR Z", 2)],
             Self::Sphere => &[("DIAMETRE", 0)],
             Self::Cylinder | Self::Prism | Self::Pyramid => &[("DIAMETRE", 0), ("HAUTEUR", 2)],
         }
@@ -54,12 +63,13 @@ impl Form {
 }
 
 /// Formes standard, dans l'ordre de la molette.
-pub const FORMS: [Form; 5] = [
+pub const FORMS: [Form; 6] = [
     Form::Block,
     Form::Sphere,
     Form::Cylinder,
     Form::Prism,
     Form::Pyramid,
+    Form::Custom,
 ];
 
 /// Ce que règle la molette.
@@ -138,7 +148,26 @@ fn ring(sides: u32, radius: f64, z: f64) -> impl Iterator<Item = DVec3> {
     })
 }
 
-/// Construit un modèle. Les dimensions sont en mètres : côtés d'un pavé, sinon
+/// Modèle d'un contour épaissi, de dimensions hors tout `size`.
+fn extruded(outline: Outline, size: DVec3) -> Result<Model, SimulationError> {
+    let mut vertices = outline.points(size);
+    let shape = ConvexHull::new(vertices.clone())?;
+    // La forme est recentrée sur son centre de masse.
+    for vertex in &mut vertices {
+        *vertex -= shape.center_offset();
+    }
+    Ok(Model {
+        mesh: Mesh::Custom(outline),
+        scale: size,
+        hitbox: Hitbox::triangles(&convex_triangles(&vertices)),
+        volume: shape.volume().unwrap_or(0.0),
+        shape: Arc::new(shape),
+        vertices,
+    })
+}
+
+/// Construit un modèle ; pour la forme sur mesure, avec le contour par défaut
+/// (voir [`Brush::model`]). Les dimensions sont en mètres : côtés d'un pavé, sinon
 /// diamètre (`size.x`) et hauteur (`size.z`).
 pub fn model(form: Form, size: DVec3, sides: u32) -> Result<Model, SimulationError> {
     let half = size * 0.5;
@@ -189,6 +218,7 @@ pub fn model(form: Form, size: DVec3, sides: u32) -> Result<Model, SimulationErr
                 hitbox,
             )
         }
+        Form::Custom => return extruded(Outline::default(), size),
     };
     let volume = shape.volume().unwrap_or(0.0);
     let vertices = match form {
@@ -199,6 +229,7 @@ pub fn model(form: Form, size: DVec3, sides: u32) -> Result<Model, SimulationErr
             })
             .collect(),
         Form::Sphere => Vec::new(),
+        Form::Custom => unreachable!("rendu plus haut"),
         // Douze côtés suffisent pour fendre un cylindre.
         Form::Cylinder => ring(12, radius, -half.z)
             .chain(ring(12, radius, half.z))
@@ -252,6 +283,8 @@ pub struct Brush {
     /// Côtés d'un pavé ; sinon diamètre (`x`) et hauteur (`z`), en mètres.
     pub size: DVec3,
     pub sides: u32,
+    /// Contour de la forme sur mesure.
+    pub outline: Outline,
     pub material: &'static Material,
     /// Rotations autour des axes fixes de la scène, en radians, appliquées dans
     /// l'ordre `x`, `y`, puis `z` (la verticale).
@@ -265,6 +298,7 @@ impl Default for Brush {
             form: Form::Block,
             size: DVec3::splat(0.4),
             sides: 6,
+            outline: Outline::default(),
             material: &MATERIALS[0],
             angles: DVec3::ZERO,
             snap: true,
@@ -345,7 +379,10 @@ impl Brush {
     }
 
     pub fn model(&self) -> Result<Model, SimulationError> {
-        model(self.form, self.size, self.sides)
+        match self.form {
+            Form::Custom => extruded(self.outline, self.size),
+            form => model(form, self.size, self.sides),
+        }
     }
 
     pub fn mass(&self, volume: f64) -> f64 {
@@ -392,6 +429,27 @@ mod tests {
     }
 
     #[test]
+    fn a_drawn_outline_has_its_exact_volume_and_center() {
+        // Triangle rectangle : aire `ab/2`, centre au tiers.
+        let brush = Brush {
+            form: Form::Custom,
+            outline: Outline::new(&[(3, 2), (9, 2), (3, 14)]).unwrap(),
+            size: DVec3::new(0.6, 1.2, 0.05),
+            ..Brush::default()
+        };
+        let model = brush.model().unwrap();
+        assert!((model.volume - 0.6 * 1.2 / 2.0 * 0.05).abs() <= 1e-12);
+        let low = (model.vertices.iter()).fold(DVec3::INFINITY, |low, &v| low.min(v));
+        assert!(
+            (low - DVec3::new(-0.2, -0.4, -0.025)).length() <= 1e-12,
+            "{low}"
+        );
+        // Visée : la face du dessus est à la bonne hauteur.
+        let (distance, normal) = model.hitbox.hit(DVec3::Z, -DVec3::Z).unwrap();
+        assert!((distance - 0.975).abs() <= 1e-12 && (normal - DVec3::Z).length() <= 1e-12);
+    }
+
+    #[test]
     fn the_wheel_adjusts_the_selected_setting() {
         let mut brush = Brush::default();
         brush.adjust(Mode::X, 50);
@@ -401,7 +459,7 @@ mod tests {
         brush.adjust(Mode::Y, 3);
         assert!((brush.size.y - 0.7).abs() <= 1e-12);
         brush.adjust(Mode::Form, -1);
-        assert_eq!(brush.form, Form::Pyramid);
+        assert_eq!(brush.form, Form::Custom);
         brush.adjust(Mode::Family, 1);
         assert_eq!(brush.material.family, Family::Stone);
         brush.adjust(Mode::Material, -1);

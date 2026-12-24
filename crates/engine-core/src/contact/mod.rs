@@ -354,7 +354,7 @@ impl Default for Effort {
 pub(crate) fn solve(
     solids: &mut [Solid],
     time_step: f64,
-    iterations: usize,
+    effort: Effort,
     cache: &Cache,
     gaps: &mut Gaps,
     report: &mut ContactReport,
@@ -375,18 +375,16 @@ pub(crate) fn solve(
             (s.velocity - s.previous).length() + (s.angular - s.previous_angular).length() * r
         })
         .collect();
-    let (resting, supported, resting_converged, fast) = crate::tmp_prof::time(0, || {
-        rest(
-            &items,
-            solids,
-            (&radii, &reach),
-            &gained,
-            (time_step, iterations),
-            &cache.resting,
-            gaps,
-            log,
-        )
-    });
+    let (resting, supported, resting_converged, fast) = rest(
+        &items,
+        solids,
+        (&radii, &reach),
+        &gained,
+        (time_step, effort.iterations),
+        &cache.resting,
+        gaps,
+        log,
+    );
 
     // Part de la vitesse due aux forces du pas ; un appui l'a annulée.
     let before: Vec<(DVec3, DVec3)> = solids.iter().map(|s| (s.velocity, s.angular)).collect();
@@ -401,31 +399,27 @@ pub(crate) fn solve(
             }
         })
         .collect();
-    let jam = crate::tmp_prof::time(1, || {
-        sweep(
-            &items,
-            solids,
-            &reach,
-            (&gained, &fast),
-            &forced,
-            time_step,
-            gaps,
-            report,
-            log,
-        )
-    });
-    let (jammed, jam_converged, restarted) = crate::tmp_prof::time(2, || {
-        unjam(
-            &items,
-            solids,
-            &jam,
-            &before,
-            time_step,
-            &cache.jammed,
-            gaps,
-            log,
-        )
-    });
+    let jam = sweep(
+        &items,
+        solids,
+        &reach,
+        (&gained, &fast),
+        &forced,
+        time_step,
+        gaps,
+        report,
+        log,
+    );
+    let (jammed, jam_converged, restarted) = unjam(
+        &items,
+        solids,
+        &jam,
+        &before,
+        time_step,
+        &cache.jammed,
+        gaps,
+        log,
+    );
     // Un corps repris par `unjam` repart du début du pas.
     let last: Vec<Option<f64>> = jam
         .last
@@ -440,17 +434,15 @@ pub(crate) fn solve(
         .zip(solids.iter())
         .map(|((&turned, &again), s)| if again { s.orientation } else { turned })
         .collect();
-    crate::tmp_prof::time(3, || {
-        settle(
-            &items,
-            solids,
-            (&last, &oriented),
-            (&radii, &gained),
-            (time_step, iterations),
-            gaps,
-            log,
-        )
-    });
+    settle(
+        &items,
+        solids,
+        (&last, &oriented),
+        (&radii, &gained),
+        (time_step, effort),
+        gaps,
+        log,
+    );
     if !(resting_converged && jam_converged) {
         report.unconverged_steps += 1;
     }

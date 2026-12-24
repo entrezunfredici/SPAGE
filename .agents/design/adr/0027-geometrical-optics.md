@@ -1,0 +1,35 @@
+# ADR 0027 — La lumière par l'optique géométrique
+
+- **Statut** — chantier demandé par le responsable ; choix techniques proposés, à valider
+- **Date** — 24 décembre 2026
+
+## Contexte
+
+Après les ondes ([ADR 0025](0025-scalar-waves.md)), le responsable demande la lumière : émission, propagation, réflexion, réfraction. Il envisage qu'elle remplace un jour le rendu actuel. L'[ADR 0005](0005-rendering-and-light.md) prévoit un solveur de lumière physique, indépendant du renderer, et un « path tracing » de qualité à côté de la rastérisation.
+
+## Options examinées
+
+- **Réutiliser le solveur d'ondes** — exact, mais il faudrait plusieurs nœuds par `0,5 µm` : impossible à l'échelle d'un objet.
+- **Radiosité** — bien pour les surfaces mates, pas pour le verre et les miroirs.
+- **Suivi de rayons Monte-Carlo** — toutes les surfaces, énergie conservée, erreur statistique connue ; bruité.
+
+## Décision proposée
+
+1. Une crate headless `physics-optics`, qui dépend seulement d'`engine-core`. Aucun GPU, aucune caméra, aucune image dans la crate ; l'image de contrôle est un exemple.
+2. **Un seul parcours de la lumière, utilisé dans les deux sens** : vers les corps (`illuminate`) et vers l'observateur (`radiance`). Un rendu et un échauffement ne peuvent donc pas se contredire.
+3. Les propriétés optiques sont physiques (indice, extinction, absorption, part réfléchie, selon `λ`), distinctes des couleurs de présentation du bac à sable.
+
+## Remplacer le rendu actuel ?
+
+Mesure (processeur, 16 fils, 6 corps, 640 × 400, trois couleurs) : 0,03 s pour 1 parcours par pixel, 0,51 s pour 16, 3,35 s pour 100, avec un bruit encore visible à 100 (une mesure chacun). Le processeur peut donc suivre en temps réel une petite image très bruitée, pas une image propre ; et le coût croît avec le nombre de corps.
+
+Étapes possibles, à décider :
+
+1. **Mode photo** dans le bac à sable : la scène figée se précise image après image, calculée sur le processeur. Le rendu actuel reste pour jouer.
+2. Structure d'accélération et tirage direct des lampes, à mesurer.
+3. **Portage du parcours sur la carte graphique** (`wgpu`), validé contre `physics-optics`, puis comparaison avec le rendu actuel avant de le remplacer.
+
+## Conséquences
+
+- La géométrie des rayons vit dans `physics-optics`. Elle sera extraite quand un second usage existera (ADR 0005).
+- `apps/sandbox/src/ray.rs` garde son propre lancer de rayon pour la souris.

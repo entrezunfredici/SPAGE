@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use engine_core::DVec3;
 use physics_structures::{Fixing, Material};
 
-use crate::build::{Brush, FORMS, MAX_SIDES, MIN_SIDES};
+use crate::build::{Brush, FORMS, Form, MAX_SIDES, MIN_SIDES};
+use crate::outline::Outline;
 use crate::replay::Recording;
 use crate::scene::Kind;
 use crate::settings::Precision;
@@ -89,6 +90,25 @@ fn numbers(values: &[f64]) -> String {
         .join("\t")
 }
 
+/// `PAVE`, ou `SUR MESURE=0,0;8,0;6,4;2,4`.
+fn form_text(brush: &Brush) -> String {
+    let name = brush.form.name();
+    match brush.form {
+        Form::Custom => format!("{name}={}", brush.outline.text()),
+        _ => name.into(),
+    }
+}
+
+fn form_of(text: &str) -> Option<(Form, Outline)> {
+    let (name, outline) = match text.split_once('=') {
+        Some((name, outline)) => (name, Some(Outline::parse(outline)?)),
+        None => (text, None),
+    };
+    let form = FORMS.into_iter().find(|f| f.name() == name)?;
+    // Un contour pour la forme sur mesure, et pour elle seule.
+    ((form == Form::Custom) == outline.is_some()).then(|| (form, outline.unwrap_or_default()))
+}
+
 impl Scenario {
     pub fn text(&self) -> String {
         let mut text = format!(
@@ -104,7 +124,7 @@ impl Scenario {
                     fixings,
                 } => format!(
                     "pose\t{}\t{}\t{}\t{}\t{}\n",
-                    brush.form.name(),
+                    form_text(brush),
                     brush.material.name,
                     fixings.text(),
                     brush.sides,
@@ -172,12 +192,10 @@ impl Scenario {
                 }
                 "pose" => {
                     let v = values(5, 9)?;
-                    let name = word(1)?;
+                    let (form, outline) = form_of(word(1)?).ok_or_else(bad)?;
                     let brush = Brush {
-                        form: FORMS
-                            .into_iter()
-                            .find(|f| f.name() == name)
-                            .ok_or_else(bad)?,
+                        form,
+                        outline,
                         material: Material::named(word(2)?).ok_or_else(bad)?,
                         sides: word(4)?
                             .parse()
@@ -331,7 +349,12 @@ mod tests {
             snap: false,
             ..Brush::default()
         };
-        for (x, fixing) in [(-2.0, Fixing::Anchor), (2.0, Fixing::Resting)] {
+        let drawn = Brush {
+            form: Form::Custom,
+            outline: Outline::new(&[(0, 0), (9, 1), (3, 7)]).unwrap(),
+            ..brush
+        };
+        for (brush, x, fixing) in [(drawn, -2.0, Fixing::Anchor), (brush, 2.0, Fixing::Resting)] {
             let eye = DVec3::new(x, -2.0, 2.0);
             let direction = (DVec3::new(x, 0.0, 0.0) - eye).normalize();
             let mut pending = scene.prepare(&brush, eye, direction).unwrap().unwrap();
@@ -392,6 +415,21 @@ mod tests {
         assert_eq!(Fixings::parse(&mixed.text()), Some(mixed));
         for bad in ["", "COLLE;", "COLLE;3", "COLLE;x=COLLE", "COLLE;3=RIEN"] {
             assert!(Fixings::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_drawn_shape_reads_back_and_needs_its_outline() {
+        let brush = Brush {
+            form: Form::Custom,
+            outline: Outline::new(&[(0, 0), (9, 1), (3, 7)]).unwrap(),
+            ..Brush::default()
+        };
+        let read = form_of(&form_text(&brush));
+        assert_eq!(read, Some((Form::Custom, brush.outline)));
+        assert_eq!(form_of("PAVE"), Some((Form::Block, Outline::default())));
+        for bad in ["SUR MESURE", "SUR MESURE=0,0;1,1", "PAVE=0,0;9,1;3,7"] {
+            assert!(form_of(bad).is_none(), "{bad}");
         }
     }
 

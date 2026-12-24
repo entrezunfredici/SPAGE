@@ -1,0 +1,13 @@
+[package]
+name = "physics-optics"
+description = "Lumière : émission, propagation en rayons, réflexion, réfraction, absorption"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+
+[lints]
+workspace = true

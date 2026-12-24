@@ -1168,3 +1168,57 @@ fn probe_friction_vs_density() {
         );
     }
 }
+
+/// Cible du chantier du frottement ([ADR 0026](../../../.agents/design/adr/0026-friction-in-the-solve.md)) :
+/// un pavé lourd sur une colonne raide et ancrée ralentit à `μ g = 2,94 m/s²` (10 %), quelle
+/// que soit la densité de la colonne. Mesuré aujourd'hui : `0,171 / 1,618 / 2,474 m/s²` pour
+/// `ρ = 1e3 / 1e4 / 1e5` (`probe_friction_vs_density`).
+#[test]
+#[ignore = "chantier du contact : frottement dans la résolution (ADR 0026)"]
+fn a_heavy_box_on_a_stiff_anchored_column_slides_at_mu_g() {
+    use physics_deformable::Thermal;
+    let expected = 0.3 * G;
+    for density in [1e3, 1e4, 1e5] {
+        let mesh = TetMesh::block(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6)).unwrap();
+        let material = Material::new(1e10, 0.3, density)
+            .unwrap()
+            .with_thermal(Thermal::new(50.0, 500.0, 1.2e-5).unwrap());
+        let solid = Solid::new(mesh, material);
+        let state = solid.rest_state();
+        let mut coupling = Coupling::new(solid, state, H);
+        coupling.loads = coupling
+            .solid
+            .masses()
+            .iter()
+            .map(|m| DVec3::new(0.0, 0.0, -m * G))
+            .collect();
+        coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+        coupling.friction = 0.3;
+        let (mut simulation, id) = simulation(
+            2000.0,
+            DVec3::new(0.1, 0.1, 1.1),
+            DVec3::new(1.0, 0.0, 0.0),
+            G,
+        );
+        simulation
+            .set_collider(
+                id,
+                Collider::new(
+                    Arc::new(Cuboid::new(DVec3::new(0.15, 0.15, 0.1)).unwrap()),
+                    0.0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        coupling.attach(id, DVec3::new(0.0, 0.0, -2000.0 * G));
+        for _ in 0..40 {
+            coupling.advance(&mut simulation).unwrap();
+        }
+        let speed = simulation.body(id).unwrap().velocity().0.x;
+        let deceleration = (1.0 - speed) / (40.0 * H);
+        assert!(
+            (deceleration - expected).abs() <= 0.1 * expected,
+            "ρ = {density} : {deceleration} m/s² contre {expected} m/s²"
+        );
+    }
+}

@@ -148,6 +148,8 @@ fn mesh_code(mesh: Mesh) -> (u64, u64) {
         Mesh::Prism(sides) => (3, u64::from(sides)),
         Mesh::Pyramid(sides) => (4, u64::from(sides)),
         Mesh::Fragment(number) => (5, number),
+        // Seul l'aperçu en a, et il n'est pas enregistré.
+        Mesh::Custom(_) => (0, 0),
     }
 }
 

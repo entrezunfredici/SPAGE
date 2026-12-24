@@ -1,0 +1,444 @@
+//! Corps éclairés et parcours de la lumière.
+
+use engine_core::{Compute, DQuat, DVec3, Shape};
+
+use crate::{
+    OpticsError, Source, Spectral, blackbody_radiance,
+    fresnel::{reflect, reflectance, refract},
+    geometry::{Piece, Span},
+    random::Random,
+};
+
+/// Rencontres après lesquelles un rayon est abandonné (lumière piégée dans un
+/// corps transparent) ; sa puissance est comptée dans [`Report::trapped`].
+const MAX_EVENTS: usize = 1000;
+
+/// Paquets suivis d'un bloc par un fil.
+const BLOCK: usize = 1024;
+
+/// Ce qu'un corps fait de la lumière.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Surface {
+    /// Corps transparent à surface polie : verre, eau.
+    Transparent {
+        /// Indice de réfraction.
+        index: Spectral,
+        /// Coefficient d'absorption `α` (1/m) : il reste `exp(−α d)` après `d`.
+        absorption: Spectral,
+    },
+    /// Métal poli, d'indice complexe `n + i k`. Ce qui n'est pas réfléchi est
+    /// absorbé en surface.
+    Metal {
+        /// Partie réelle `n`.
+        index: Spectral,
+        /// Partie imaginaire `k`.
+        extinction: Spectral,
+    },
+    /// Surface mate opaque : renvoie la part `albedo` également dans toutes les
+    /// directions (loi de Lambert), absorbe le reste.
+    Matte {
+        /// Part réfléchie, entre 0 et 1.
+        albedo: Spectral,
+    },
+}
+
+impl Surface {
+    fn check(&self) -> Result<(), OpticsError> {
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        let not_negative = |x: f64| x.is_finite() && x >= 0.0;
+        let (valid, why) = match self {
+            Self::Transparent { index, absorption } => (
+                index.all(positive) && absorption.all(not_negative),
+                "indice positif et absorption positive ou nulle",
+            ),
+            Self::Metal { index, extinction } => (
+                index.all(positive) && extinction.all(not_negative),
+                "indice positif et extinction positive ou nulle",
+            ),
+            Self::Matte { albedo } => (
+                albedo.all(|x| (0.0..=1.0).contains(&x)),
+                "part réfléchie entre 0 et 1",
+            ),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(OpticsError::InvalidProperty(why))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Body {
+    surface: Surface,
+    temperature: f64,
+}
+
+/// Corps plongés dans un milieu ambiant transparent et sans absorption.
+///
+/// Deux corps qui se recouvrent : le premier ajouté l'emporte. Deux corps en
+/// contact sont collés optiquement (pas de film d'air entre eux).
+#[derive(Debug, Clone)]
+pub struct Scene {
+    ambient: f64,
+    bodies: Vec<Body>,
+    pieces: Vec<(usize, Piece)>,
+}
+
+/// Rencontre d'un rayon avec une surface polie ou mate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crossing {
+    /// Point de rencontre.
+    pub point: DVec3,
+    /// Distance parcourue depuis l'origine, en m.
+    pub distance: f64,
+    /// Normale unitaire, du côté d'où vient le rayon.
+    pub normal: DVec3,
+    /// Corps quitté ; `None` pour le milieu ambiant.
+    pub from: Option<usize>,
+    /// Corps rencontré ; `None` pour le milieu ambiant.
+    pub to: Option<usize>,
+}
+
+/// Fin du parcours d'un rayon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Outcome {
+    /// Absorbé par ce corps.
+    Absorbed(usize),
+    /// Parti à l'infini dans cette direction.
+    Escaped(DVec3),
+    /// Encore en route après 1000 rencontres.
+    Trapped,
+}
+
+/// Bilan d'un éclairement, en W. La somme est la puissance de la source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    /// Puissance absorbée par chaque corps, dans l'ordre d'ajout.
+    pub absorbed: Vec<f64>,
+    /// Puissance partie à l'infini.
+    pub escaped: f64,
+    /// Puissance abandonnée en route.
+    pub trapped: f64,
+}
+
+impl Scene {
+    /// Scène vide dans un milieu d'indice `ambient` (1 pour le vide ; l'air en
+    /// est proche).
+    pub fn new(ambient: f64) -> Result<Self, OpticsError> {
+        if !(ambient.is_finite() && ambient > 0.0) {
+            return Err(OpticsError::InvalidProperty("indice ambiant positif"));
+        }
+        Ok(Self {
+            ambient,
+            bodies: Vec::new(),
+            pieces: Vec::new(),
+        })
+    }
+
+    /// Ajoute un corps, à `0 K` (il n'émet rien), et rend son numéro. La forme est
+    /// centrée sur `position`, comme dans la simulation.
+    pub fn add(
+        &mut self,
+        shape: &dyn Shape,
+        position: DVec3,
+        orientation: DQuat,
+        surface: Surface,
+    ) -> Result<usize, OpticsError> {
+        surface.check()?;
+        if !(position.is_finite() && orientation.is_finite() && orientation.length() > 0.0) {
+            return Err(OpticsError::InvalidBody("pose finie"));
+        }
+        let pieces = Piece::from_shape(shape, position, orientation.normalize())
+            .ok_or(OpticsError::InvalidBody("forme sans surface calculable"))?;
+        let body = self.bodies.len();
+        self.bodies.push(Body {
+            surface,
+            temperature: 0.0,
+        });
+        self.pieces
+            .extend(pieces.into_iter().map(|piece| (body, piece)));
+        Ok(body)
+    }
+
+    /// Température du corps (K), qui le fait briller dans [`Self::radiance`] selon
+    /// Planck et Kirchhoff : il émet la part qu'il absorberait.
+    pub fn set_temperature(&mut self, body: usize, temperature: f64) -> Result<(), OpticsError> {
+        if !(temperature.is_finite() && temperature >= 0.0) {
+            return Err(OpticsError::InvalidInput("température positive ou nulle"));
+        }
+        self.bodies
+            .get_mut(body)
+            .ok_or(OpticsError::InvalidInput("corps inconnu"))?
+            .temperature = temperature;
+        Ok(())
+    }
+
+    /// Première surface rencontrée. `direction` est normalisée ; `None` si le
+    /// rayon ne rencontre rien.
+    pub fn crossing(&self, origin: DVec3, direction: DVec3) -> Option<Crossing> {
+        let direction = direction.try_normalize()?;
+        self.next(origin, direction, &mut Vec::new()).1
+    }
+
+    /// Directions `(réfléchie, réfractée)` à une surface polie entre deux milieux
+    /// transparents ; la seconde manque en réflexion totale. `None` si le corps
+    /// rencontré est opaque.
+    pub fn split(
+        &self,
+        crossing: &Crossing,
+        direction: DVec3,
+        wavelength: f64,
+    ) -> Option<(DVec3, Option<DVec3>)> {
+        let from = self.index(crossing.from, wavelength)?;
+        let to = self.index(crossing.to, wavelength)?;
+        let direction = direction.try_normalize()?;
+        Some((
+            reflect(direction, crossing.normal),
+            refract(direction, crossing.normal, from, to),
+        ))
+    }
+
+    /// Indice d'un milieu transparent.
+    fn index(&self, medium: Option<usize>, wavelength: f64) -> Option<f64> {
+        match medium.map(|body| &self.bodies[body].surface) {
+            None => Some(self.ambient),
+            Some(Surface::Transparent { index, .. }) => Some(index.at(wavelength)),
+            Some(_) => None,
+        }
+    }
+
+    /// Milieu de départ et prochain changement de milieu. `spans` est un tampon.
+    fn next(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        spans: &mut Vec<(usize, Span)>,
+    ) -> (Option<usize>, Option<Crossing>) {
+        // Écart sous lequel deux surfaces sont confondues : bien au-dessus des
+        // arrondis sur les positions, bien en dessous des objets.
+        let skin = 1e-10 * (1.0 + origin.abs().max_element());
+        spans.clear();
+        spans.extend(self.pieces.iter().filter_map(|(body, piece)| {
+            let span = piece.span(origin, direction)?;
+            (span.exit.t > skin).then_some((*body, span))
+        }));
+        let medium_after = |t: f64| {
+            spans
+                .iter()
+                .filter(|(_, span)| span.enter.t <= t + skin && span.exit.t > t + skin)
+                .map(|(body, _)| *body)
+                .min()
+        };
+        let from = medium_after(0.0);
+        let mut t = skin;
+        loop {
+            let ahead = spans
+                .iter()
+                .flat_map(|(_, span)| [span.enter.t, span.exit.t])
+                .filter(|&side| side > t && side.is_finite())
+                .fold(f64::INFINITY, f64::min);
+            if ahead.is_infinite() {
+                return (from, None);
+            }
+            let to = medium_after(ahead);
+            if to != from {
+                // Surface du corps où l'on entre, sinon de celui que l'on quitte.
+                let near = |side: f64| (side - ahead).abs() <= skin;
+                let normal = spans
+                    .iter()
+                    .find(|(body, span)| Some(*body) == to && near(span.enter.t))
+                    .map(|(_, span)| span.enter.normal)
+                    .or_else(|| {
+                        spans
+                            .iter()
+                            .find(|(body, span)| Some(*body) == from && near(span.exit.t))
+                            .map(|(_, span)| span.exit.normal)
+                    });
+                if let Some(normal) = normal {
+                    let facing = if normal.dot(direction) > 0.0 {
+                        -normal
+                    } else {
+                        normal
+                    };
+                    let crossing = Crossing {
+                        point: origin + ahead * direction,
+                        distance: ahead,
+                        normal: facing,
+                        from,
+                        to,
+                    };
+                    return (from, Some(crossing));
+                }
+            }
+            t = ahead;
+        }
+    }
+
+    /// Suit un rayon jusqu'à sa fin. À chaque surface, le hasard choisit entre
+    /// réflexion et passage selon leurs parts de puissance.
+    fn walk(
+        &self,
+        (mut origin, mut direction, wavelength): (DVec3, DVec3, f64),
+        random: &mut Random,
+        mut visit: impl FnMut(DVec3),
+    ) -> Outcome {
+        let mut spans = Vec::with_capacity(self.pieces.len());
+        for _ in 0..MAX_EVENTS {
+            let (here, crossing) = self.next(origin, direction, &mut spans);
+            let inside = match here.map(|body| (body, &self.bodies[body].surface)) {
+                None => self.ambient,
+                Some((body, Surface::Transparent { index, absorption })) => {
+                    let free_path = -random.uniform().ln() / absorption.at(wavelength);
+                    if free_path < crossing.map_or(f64::INFINITY, |c| c.distance) {
+                        visit(origin + free_path * direction);
+                        return Outcome::Absorbed(body);
+                    }
+                    index.at(wavelength)
+                }
+                // Départ à l'intérieur d'un corps opaque.
+                Some((body, _)) => return Outcome::Absorbed(body),
+            };
+            let Some(crossing) = crossing else {
+                return Outcome::Escaped(direction);
+            };
+            origin = crossing.point;
+            visit(origin);
+            let normal = crossing.normal;
+            let cosine = (-direction.dot(normal)).clamp(0.0, 1.0);
+            let mirror = |index: f64, extinction: f64| {
+                let (s, p) = reflectance(cosine, inside, index, extinction);
+                0.5 * (s + p)
+            };
+            let draw = random.uniform();
+            direction = match crossing.to.map(|body| (body, &self.bodies[body].surface)) {
+                Some((body, Surface::Matte { albedo })) => {
+                    if draw >= albedo.at(wavelength) {
+                        return Outcome::Absorbed(body);
+                    }
+                    random.lambert(normal)
+                }
+                Some((body, Surface::Metal { index, extinction })) => {
+                    if draw >= mirror(index.at(wavelength), extinction.at(wavelength)) {
+                        return Outcome::Absorbed(body);
+                    }
+                    reflect(direction, normal)
+                }
+                other => {
+                    let beyond = match other {
+                        Some((_, Surface::Transparent { index, .. })) => index.at(wavelength),
+                        _ => self.ambient,
+                    };
+                    refract(direction, normal, inside, beyond)
+                        .filter(|_| draw >= mirror(beyond, 0.0))
+                        .unwrap_or_else(|| reflect(direction, normal))
+                }
+            };
+        }
+        Outcome::Trapped
+    }
+
+    /// Parcours d'un rayon tiré avec `seed` : points de passage, départ compris, et
+    /// fin du trajet. Pour l'affichage et les contrôles.
+    pub fn path(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        wavelength: f64,
+        seed: u64,
+    ) -> Result<(Vec<DVec3>, Outcome), OpticsError> {
+        let ray = Self::check_ray(origin, direction, wavelength)?;
+        let mut points = vec![origin];
+        let outcome = self.walk(ray, &mut Random::new(seed, 0), |p| points.push(p));
+        Ok((points, outcome))
+    }
+
+    fn check_ray(
+        origin: DVec3,
+        direction: DVec3,
+        wavelength: f64,
+    ) -> Result<(DVec3, DVec3, f64), OpticsError> {
+        match direction.try_normalize() {
+            Some(direction) if origin.is_finite() && wavelength.is_finite() && wavelength > 0.0 => {
+                Ok((origin, direction, wavelength))
+            }
+            _ => Err(OpticsError::InvalidInput("rayon")),
+        }
+    }
+
+    /// Répartit la puissance d'une source entre les corps, par `packets` paquets
+    /// d'énergie égale. L'erreur statistique sur une part `p` est
+    /// `√(p (1 − p) / packets)`. Même `seed`, même résultat, quel que soit le
+    /// nombre de fils.
+    pub fn illuminate(
+        &self,
+        source: &Source,
+        packets: usize,
+        seed: u64,
+        compute: &Compute,
+    ) -> Result<Report, OpticsError> {
+        if packets == 0 {
+            return Err(OpticsError::InvalidInput("au moins un paquet"));
+        }
+        let bodies = self.bodies.len();
+        // Compte par corps, puis partis et abandonnés.
+        let blocks = compute.map_from(2, packets.div_ceil(BLOCK), |block| {
+            let mut counts = vec![0u64; bodies + 2];
+            for packet in block * BLOCK..((block + 1) * BLOCK).min(packets) {
+                let mut random = Random::new(seed, packet as u64);
+                let ray = source.emit(&mut random);
+                let slot = match self.walk(ray, &mut random, |_| {}) {
+                    Outcome::Absorbed(body) => body,
+                    Outcome::Escaped(_) => bodies,
+                    Outcome::Trapped => bodies + 1,
+                };
+                counts[slot] += 1;
+            }
+            counts
+        });
+        let power = |slot: usize| {
+            let count: u64 = blocks.iter().map(|counts| counts[slot]).sum();
+            source.power() * count as f64 / packets as f64
+        };
+        Ok(Report {
+            absorbed: (0..bodies).map(power).collect(),
+            escaped: power(bodies),
+            trapped: power(bodies + 1),
+        })
+    }
+
+    /// Luminance spectrale, en W/(m²·sr·m), que reçoit un observateur placé en
+    /// `origin` (dans le milieu ambiant) et regardant vers `direction` : moyenne
+    /// sur `samples` parcours. `sky(direction, longueur d'onde)` est la luminance
+    /// venant de l'infini.
+    ///
+    /// Le trajet est suivi à l'envers : par réciprocité, un rayon absorbé par un
+    /// corps ramène la luminance du corps noir à la température de ce corps.
+    pub fn radiance(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        wavelength: f64,
+        samples: usize,
+        seed: u64,
+        sky: impl Fn(DVec3, f64) -> f64,
+    ) -> Result<f64, OpticsError> {
+        let ray = Self::check_ray(origin, direction, wavelength)?;
+        if samples == 0 {
+            return Err(OpticsError::InvalidInput("au moins un parcours"));
+        }
+        let total: f64 = (0..samples)
+            .map(|sample| {
+                let mut random = Random::new(seed, sample as u64);
+                match self.walk(ray, &mut random, |_| {}) {
+                    Outcome::Absorbed(body) => {
+                        blackbody_radiance(wavelength, self.bodies[body].temperature)
+                    }
+                    Outcome::Escaped(direction) => sky(direction, wavelength),
+                    Outcome::Trapped => 0.0,
+                }
+            })
+            .sum();
+        Ok(total / samples as f64)
+    }
+}

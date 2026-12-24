@@ -9,6 +9,7 @@ use glam::{Mat4, Quat, Vec3};
 use crate::build::{MAX_SIDES, MIN_SIDES, Mesh};
 use crate::hud::Quad;
 use crate::mesh::{self, Vertex};
+use crate::outline::Outline;
 use crate::scene::Drawn;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -88,6 +89,8 @@ pub struct Renderer {
     /// Maillage affiché et sa géométrie : un maillage qui change (même numéro,
     /// autre `Arc`) est renvoyé à la carte.
     fragments: BTreeMap<u64, (Arc<[Vertex]>, Geometry)>,
+    /// Dernier contour sur mesure montré en aperçu.
+    custom: Option<(Outline, Geometry)>,
     instances: wgpu::Buffer,
     /// Projection et instances du texte à l'écran.
     screen: wgpu::Buffer,
@@ -271,7 +274,7 @@ impl Renderer {
                 Mesh::Prism(sides) => mesh::prism(sides),
                 Mesh::Pyramid(sides) => mesh::pyramid(sides),
                 // Jamais parmi les formes standard : voir `sync`.
-                Mesh::Fragment(_) => Vec::new(),
+                Mesh::Fragment(_) | Mesh::Custom(_) => Vec::new(),
             })
             .chain([mesh::ground()])
             .map(|vertices| Geometry {
@@ -292,6 +295,7 @@ impl Renderer {
             bind,
             meshes,
             fragments: BTreeMap::new(),
+            custom: None,
             instances,
             screen,
             screen_bind,
@@ -348,6 +352,25 @@ impl Renderer {
             0,
             bytemuck::cast_slice(&frame.view_projection.to_cols_array()),
         );
+        if let Some(ghost) = frame.ghost
+            && let Mesh::Custom(outline) = ghost.visual.mesh
+            && self
+                .custom
+                .as_ref()
+                .is_none_or(|(known, _)| *known != outline)
+        {
+            let vertices = mesh::custom(&outline);
+            let geometry = Geometry {
+                buffer: buffer(
+                    device,
+                    queue,
+                    bytemuck::cast_slice(&vertices),
+                    wgpu::BufferUsages::VERTEX,
+                ),
+                count: vertices.len() as u32,
+            };
+            self.custom = Some((outline, geometry));
+        }
         let mut instances: Vec<Instance> = Vec::new();
         // Un intervalle d'instances par maillage, le sol en dernier.
         let mut ranges = Vec::new();
@@ -375,6 +398,13 @@ impl Renderer {
                 pieces.push((geometry, instances.len() as u32));
                 instances.push(instance(model(body), body.visual.color, LIT));
             }
+        }
+        if let Some(ghost) = &frame.ghost
+            && let Mesh::Custom(_) = ghost.visual.mesh
+            && let Some((_, geometry)) = &self.custom
+        {
+            pieces.push((geometry, instances.len() as u32));
+            instances.push(instance(model(ghost), ghost.visual.color, GHOST));
         }
         let ground = instances.len() as u32;
         instances.push(instance(Mat4::IDENTITY, [0.42, 0.47, 0.36], CHECKER));

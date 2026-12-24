@@ -1,0 +1,68 @@
+# Lumière : optique géométrique
+
+**Objectif.** Émission, propagation, réflexion, réfraction, dispersion et absorption de la lumière à l'échelle des objets. Le solveur donne la puissance reçue par chaque corps (échauffement) et la luminance vue par un observateur (image).
+
+**Lien avec les ondes.** C'est la limite de l'équation d'onde quand les objets sont grands devant la longueur d'onde (`≈ 0,5 µm`). Le [solveur d'ondes](linear-waves.md) reste l'outil des phénomènes ondulatoires.
+
+## Équations et unités
+
+| Symbole | Grandeur | Unité |
+| --- | --- | --- |
+| `λ` | Longueur d'onde dans le vide | m |
+| `n`, `k` | Indice et extinction ; `N = n + i k` | — |
+| `α` | Coefficient d'absorption | 1/m |
+| `T` | Température | K |
+| `B(λ, T)` | Luminance spectrale du corps noir | W/(m²·sr·m) |
+| `Rs`, `Rp` | Parts réfléchies, polarisations perpendiculaire et parallèle | — |
+
+```text
+Snell-Descartes   n₁ sin θ₁ = n₂ sin θ₂ ; réflexion totale si n₁ sin θ₁ > n₂
+Fresnel           Rs = |(n₁ cos θ₁ − N₂ cos θ₂) / (n₁ cos θ₁ + N₂ cos θ₂)|²
+                  Rp = |(N₂ cos θ₁ − n₁ cos θ₂) / (N₂ cos θ₁ + n₁ cos θ₂)|²
+Beer-Lambert      P(d) = P₀ exp(−α d)
+Lambert           intensité renvoyée ∝ cos θ
+Sellmeier         n² = 1 + Σ B λ² / (λ² − C)
+Planck            B(λ, T) = 2 h c² / (λ⁵ (exp(h c / (λ k T)) − 1))
+Stefan-Boltzmann  M = ε σ T⁴
+Kirchhoff         un corps émet la part de B qu'il absorberait
+```
+
+## Hypothèses et limites
+
+- **Pas d'effet ondulatoire** — ni diffraction, ni interférences (bulles de savon, couches minces).
+- **Lumière non polarisée** à chaque surface : `R = (Rs + Rp) / 2`. La polarisation acquise à une surface est oubliée à la suivante : faux pour une pile de vitres vues en biais ou des filtres polariseurs. Exact en incidence normale.
+- **Propagation instantanée** : le temps de trajet n'est pas compté.
+- **Surfaces parfaitement polies ou parfaitement mates.** Ni rugosité, ni satiné, ni diffusion dans la masse (brouillard, lait, peau). Pas de fluorescence.
+- **Fresnel sans absorption pour les corps transparents** : valable tant que `α λ ≪ 1`.
+- Milieu ambiant uniforme et sans absorption : ni atmosphère, ni mirage.
+- Deux corps en contact sont **collés optiquement**, sans film d'air ; s'ils se recouvrent, le premier ajouté l'emporte. L'écart sous lequel deux surfaces sont confondues est `1e-10 × (1 + plus grande coordonnée)` m.
+- Un rayon qui tombe **exactement** sur une arête, ou à moins de cet écart, peut sortir sans être réfracté. Probabilité négligeable pour un tirage, pas pour un rayon posé à la main sur des cotes rondes.
+- Propriétés hors de leur table : valeur du bord. Un corps noir à basse température émet surtout dans l'infrarouge lointain, où ces valeurs ne sont pas des mesures.
+- Les indices de l'eau (par rapport au vide) et du N-BK7 (par rapport à l'air) n'ont pas la même référence : écart de `3e-4`.
+- `Scene::set_temperature` ne sert qu'à `radiance`. Pour chauffer d'autres corps, une source explicite est nécessaire (`Source::hot_sphere`).
+
+## Méthode numérique
+
+Suivi de rayons par tirage aléatoire (Monte-Carlo). Intersections exactes avec les formes du moteur (boule, pavé, cylindre, capsule, polyèdre convexe, plan, assemblages).
+
+- À chaque surface, un tirage choisit entre réflexion et passage selon `R`. L'absorption en volume tire une distance `−ln(u) / α`.
+- `Scene::illuminate` : des sources vers les corps, par paquets d'énergie égale. La puissance est conservée aux arrondis près : absorbée + partie + abandonnée = émise. Erreur statistique `√(p (1 − p) / N)` sur une part `p`.
+- `Scene::radiance` : de l'observateur vers les sources, avec les mêmes tirages. Par réciprocité, un rayon absorbé par un corps ramène `B(λ, T)` de ce corps ; un rayon sorti ramène la luminance du ciel. Une petite lampe est rarement touchée au hasard : image bruitée.
+- Un rayon est abandonné après 1000 rencontres, et sa puissance comptée à part.
+- Le spectre du corps noir est tiré exactement par `x³/(eˣ − 1) = Σ x³ e^(−j x)`.
+- Une suite aléatoire par paquet : mêmes bits quel que soit le nombre de fils.
+- Coût proportionnel au nombre de corps : pas de structure d'accélération.
+
+**Cas de référence** — « Lumière » dans les [cas de référence](../../../validation/reference-cases.md).
+
+**Module** — `crates/physics-optics` ([ADR 0027](../../../design/adr/0027-geometrical-optics.md)). Implémenté et vérifié. Ni couplage thermique, ni affichage dans le bac à sable. `examples/image.rs` produit une image de contrôle.
+
+## Sources
+
+Consultées le 24 décembre 2026 :
+
+- M. Pharr, W. Jakob et G. Humphreys, *Physically Based Rendering*, 4ᵉ éd. : [réflexion, réfraction et Fresnel, métaux compris](https://pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission.html) (§ 9.3.3 à 9.3.6, éq. 9.2 à 9.7) ; [émission](https://pbr-book.org/4ed/Radiometry,_Spectra,_and_Color/Light_Emission.html) (Planck éq. 4.17, Kirchhoff 4.18, Stefan-Boltzmann 4.19, Wien 4.20).
+- NIST, [constante de Stefan-Boltzmann](https://physics.nist.gov/cgi-bin/cuu/Value?sigma).
+- M. N. Polyanskiy, [base refractiveindex.info](https://github.com/polyanskiy/refractiveindex.info-database), fichiers N-BK7 (catalogue SCHOTT 2017), eau à 20 °C (Daimon et Masumura 2007), argent (Johnson et Christy 1972). Les articles et le catalogue d'origine n'ont pas été ouverts.
+
+Sans source ouverte, contrôlés par les tests : arc-en-ciel, prisme, lentille boule, tirage du corps noir, valeurs usuelles du N-BK7 (`n_d`, nombre d'Abbe) et de l'eau.

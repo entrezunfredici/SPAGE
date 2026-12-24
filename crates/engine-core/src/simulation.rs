@@ -1218,15 +1218,7 @@ impl Simulation {
             .map(|s| (s.velocity - s.previous).normalize_or_zero())
             .collect();
         if !solids.is_empty() {
-            cache = contact::solve(
-                &mut solids,
-                h,
-                self.effort.iterations,
-                warm,
-                gaps,
-                report,
-                log,
-            );
+            cache = contact::solve(&mut solids, h, self.effort, warm, gaps, report, log);
         }
         for ((solid, &index), angular) in solids.iter().zip(&owners).zip(&before) {
             if let Some(spin) = &mut next[index].spin
@@ -1266,9 +1258,7 @@ impl Simulation {
             self.close_pins(&mut solids, next, &owners);
             let rounds = if self.pins.is_empty() { 1 } else { PIN_ROUNDS };
             for round in 0..rounds {
-                if !crate::tmp_prof::time(4, || {
-                    contact::separate(&mut solids, &pulls, self.effort, gaps)
-                }) && round + 1 == rounds
+                if !contact::separate(&mut solids, &pulls, self.effort, gaps) && round + 1 == rounds
                 {
                     report.unconverged_steps += 1;
                 }

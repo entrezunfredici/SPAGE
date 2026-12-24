@@ -442,7 +442,7 @@ fn converge(
     let mut refined = 0;
     while change > tolerance && spent < limit {
         // La résolution exacte coûte cher : on s'en sert tant qu'elle avance.
-        if refined == REFINES || !crate::tmp_prof::time(14, || refine(solids, constraints, dense)) {
+        if refined == REFINES || !refine(solids, constraints, dense) {
             return passes(solids, constraints, prepared, tolerance, limit - spent);
         }
         refined += 1;
@@ -760,7 +760,6 @@ impl Factor {
                 }
             }
         }
-        crate::tmp_prof::add(11, 1);
         if !lower.factorize() {
             return None;
         }
@@ -1278,11 +1277,6 @@ fn useful(
                 }
             }
             if (lack <= accuracy && excess <= accuracy) || pass == limit {
-                crate::tmp_prof::add(8, pass as u64);
-                crate::tmp_prof::add(9, (pass * order.len()) as u64);
-                if pass == limit {
-                    crate::tmp_prof::add(10, 1);
-                }
                 return lack;
             }
             if kept != active {
@@ -1354,6 +1348,45 @@ mod tests {
 
     use super::*;
     use crate::Sphere;
+
+    /// Le rangement en profil redonne la matrice : `L Lᵀ = A`, et refuse une
+    /// matrice qui n'est pas définie positive.
+    #[test]
+    fn a_profile_factor_gives_the_matrix_back() {
+        let start = vec![0, 0, 2, 1, 2, 0];
+        let entry = |i: usize, j: usize| match i == j {
+            true => 10.0 + i as f64,
+            false => 1.0 / (1 + i + 2 * j) as f64,
+        };
+        let filled = |diagonal: f64| {
+            let mut profile = Profile::zeros(start.clone());
+            for (i, &first) in start.iter().enumerate() {
+                for j in first..=i {
+                    let value = if i == j {
+                        diagonal * entry(i, j)
+                    } else {
+                        entry(i, j)
+                    };
+                    profile.values[profile.offsets[i] + j - first] = value;
+                }
+            }
+            profile
+        };
+        let mut factor = filled(1.0);
+        assert!(factor.factorize());
+        let l = |i: usize, j: usize| match j >= start[i] && j <= i {
+            true => factor.row(i)[j - start[i]],
+            false => 0.0,
+        };
+        for (i, &first) in start.iter().enumerate() {
+            for j in 0..=i {
+                let product: f64 = (0..=j).map(|k| l(i, k) * l(j, k)).sum();
+                let expected = if j >= first { entry(i, j) } else { 0.0 };
+                assert!((product - expected).abs() <= 1e-7, "{i} {j} : {product}");
+            }
+        }
+        assert!(!filled(-1.0).factorize());
+    }
 
     /// Piles indépendantes de corps tombant sur un même sol fixe, de masses très
     /// différentes et avec frottement : assez longues à résoudre pour être

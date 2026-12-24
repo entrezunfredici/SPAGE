@@ -830,8 +830,8 @@ impl Structures {
     /// Avance la simulation d'un pas, calcule les efforts, rompt les liaisons
     /// et fend les pièces dépassées.
     pub fn step(&mut self, simulation: &mut Simulation) -> Result<Report, SimulationError> {
-        engine_core::tmp_prof::time(5, || simulation.advance())?;
-        engine_core::tmp_prof::time(6, || self.evaluate(simulation));
+        simulation.advance()?;
+        self.evaluate(simulation);
 
         let broken: Vec<Broken> = self
             .joints
@@ -886,9 +886,7 @@ impl Structures {
             self.assemblies.remove(&body);
         }
         for (id, cut, value) in cracked {
-            if let Some(fracture) =
-                engine_core::tmp_prof::time(7, || self.split(id, cut, value, &mut states))?
-            {
+            if let Some(fracture) = self.split(id, cut, value, &mut states)? {
                 report.fractures.push(fracture);
             }
         }

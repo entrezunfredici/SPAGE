@@ -49,22 +49,3 @@ pub use shape::{
 };
 pub use simulation::{Checkpoint, Simulation, Snapshot};
 pub use world::BodyId;
-
-#[doc(hidden)]
-#[allow(missing_docs)]
-pub mod tmp_prof {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    pub static T: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-    pub fn time<R>(k: usize, f: impl FnOnce() -> R) -> R {
-        let t = std::time::Instant::now();
-        let r = f();
-        T[k].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-        r
-    }
-    pub fn add(k: usize, n: u64) {
-        T[k].fetch_add(n, Relaxed);
-    }
-    pub fn take() -> [u64; 16] {
-        std::array::from_fn(|k| T[k].swap(0, Relaxed))
-    }
-}

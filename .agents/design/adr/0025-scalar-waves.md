@@ -1,6 +1,6 @@
 # ADR 0025 — Un solveur d'ondes commun
 
-- **Statut** — proposée, à valider par le responsable
+- **Statut** — acceptée (validée par le responsable le 24 décembre 2026)
 - **Date** — 24 décembre 2026
 
 ## Contexte
@@ -13,7 +13,7 @@ Le responsable demande les ondes, comme base de la lumière, des ondes électrom
 - **Équations de Maxwell d'abord** — polarisation et 3D exactes, mais inutilisables pour le son et les vagues.
 - **Une équation scalaire commune**, à inertie et raideur variables — couvre la propagation, la réflexion et la réfraction des quatre domaines, dans des limites connues.
 
-## Décision proposée
+## Décision
 
 1. Une crate `physics-waves`, qui dépend de `engine-core` pour `Compute` et les vecteurs. Le cœur n'est pas modifié.
 2. L'équation `a (∂²u/∂t² + γ ∂u/∂t) = ∇·(b ∇u) + s` sur grille régulière, schéma explicite d'ordre 2 ([fiche](../../knowledge/physics/waves/linear-waves.md)).

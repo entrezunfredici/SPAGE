@@ -19,7 +19,7 @@ pub(super) fn settle(
     solids: &mut [Solid],
     (last, oriented): (&[Option<f64>], &[DQuat]),
     (radii, gained): (&[f64], &[f64]),
-    (time_step, iterations): (f64, usize),
+    (time_step, effort): (f64, Effort),
     gaps: &mut Gaps,
     log: &mut Log,
 ) {
@@ -139,10 +139,13 @@ pub(super) fn settle(
                 q.at(at_end[b].0, at_end[b].1),
             );
             let touching = 1e-6 * geometry::scale(p.size, q.size);
+            // Un recouvrement que [`separate`] a toléré au pas précédent n'est pas
+            // un choc : repris ici à chaque pas, il tenait éveillés pour toujours
+            // des corps immobiles.
             let limit = if struck[a] || struck[b] {
                 touching
             } else {
-                -touching
+                -touching.max(2.0 * effort.slop * geometry::scale(p.size, q.size))
             };
             let Some(found) = geometry::gap(on_a, on_b)
                 .filter(|gap| gap.distance <= limit)
@@ -191,20 +194,16 @@ pub(super) fn settle(
         let tolerance = Tolerance::Settling {
             elastic: 1e-13,
             resting: (1e-8, gained, most),
-            limit: iterations,
+            limit: effort.iterations,
         };
-        crate::tmp_prof::add(
-            15,
-            constraints.iter().filter(|c| c.restitution > 0.0).count() as u64,
-        );
-        crate::tmp_prof::time(12, || iterate_from(
+        iterate_from(
             gaps.compute(),
             solids,
             &mut constraints,
             tolerance,
             ITERATIONS,
             old,
-        ));
+        );
         // Position : chaque point finit au contact. Vitesse : un choc arrête
         // toute l'approche, puis rend la part élastique.
         let stopped: Vec<(DVec3, DVec3)> = solids.iter().map(|s| (s.velocity, s.angular)).collect();
@@ -215,22 +214,22 @@ pub(super) fn settle(
             {
                 c.target = 0.0;
             }
-            crate::tmp_prof::time(12, || iterate_from(
+            iterate_from(
                 gaps.compute(),
                 solids,
                 &mut constraints,
-                Tolerance::ElasticOnly(&elastic, iterations),
+                Tolerance::ElasticOnly(&elastic, effort.iterations),
                 ITERATIONS,
                 old,
-            ));
+            );
         }
-        crate::tmp_prof::time(12, || rebound(
+        rebound(
             gaps.compute(),
             solids,
             &mut constraints[old..],
             elastic,
-            (ITERATIONS, iterations),
-        ));
+            (ITERATIONS, effort.iterations),
+        );
         for ((total, s), (velocity, angular)) in bounced.iter_mut().zip(solids.iter()).zip(stopped)
         {
             total.0 += s.velocity - velocity;

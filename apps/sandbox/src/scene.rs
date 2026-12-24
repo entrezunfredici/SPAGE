@@ -694,9 +694,15 @@ impl Scene {
             mass: spawn.mass,
             vertices,
         };
+        // Un contour sur mesure a son propre maillage, en mètres.
+        let custom = matches!(mesh, Mesh::Custom(_)).then(|| convex_triangles(&placed.vertices));
         let id = self
             .structures
             .add_each(&mut self.simulation, placed, contacts)?;
+        let (mesh, scale) = match custom {
+            Some(triangles) => (self.keep_mesh(&triangles), DVec3::ONE),
+            None => (mesh, scale),
+        };
         self.objects.insert(
             id,
             Object {
@@ -1079,15 +1085,12 @@ impl Scene {
         self.forget(whole.visual.mesh);
         for fragment in fracture.fragments {
             let triangles = convex_triangles(&fragment.vertices);
-            let number = self.next_fragment;
-            self.next_fragment += 1;
-            self.fragments
-                .insert(number, mesh::polyhedron(&triangles).into());
+            let mesh = self.keep_mesh(&triangles);
             self.objects.insert(
                 fragment.id,
                 Object {
                     visual: Visual {
-                        mesh: Mesh::Fragment(number),
+                        mesh,
                         scale: DVec3::ONE,
                         color: whole.visual.color,
                         opacity: whole.visual.opacity,
@@ -1107,6 +1110,15 @@ impl Scene {
             );
         }
         Ok(())
+    }
+
+    /// Garde un maillage propre à une pièce, jusqu'à [`Self::forget`].
+    fn keep_mesh(&mut self, triangles: &[[DVec3; 3]]) -> Mesh {
+        let number = self.next_fragment;
+        self.next_fragment += 1;
+        self.fragments
+            .insert(number, mesh::polyhedron(triangles).into());
+        Mesh::Fragment(number)
     }
 
     fn forget(&mut self, mesh: Mesh) {
@@ -1330,6 +1342,7 @@ impl View {
 mod tests {
     use super::*;
     use crate::build::Mode;
+    use crate::outline::Outline;
 
     fn run(scene: &mut Scene, steps: u32) {
         for _ in 0..steps {
@@ -1796,105 +1809,89 @@ mod tests {
         assert_eq!(found.unwrap().err(), Some(Refusal::Occupied));
     }
 
-    fn tmp_run(name: &str, size: DVec3, limit: f64) {
+    /// Mesure, pas un test : coût par pas quand des dalles se fendent.
+    /// Une dalle au contour dessiné, en porte-à-faux sur un plot, se pose à plat
+    /// puis se brise comme les autres : la matière est conservée.
+    #[test]
+    fn a_drawn_slab_is_placed_and_breaks_without_losing_matter() {
         let mut scene = Scene::new(Kind::Site).unwrap();
-        let x = -size.x / 2.0 - 2.0;
-        let b = |size, mat| Brush {
-            material: Material::named(mat).unwrap(),
+        let x = -7.0;
+        let peg = Brush {
+            material: Material::named("ACIER").unwrap(),
+            snap: false,
+            ..Brush::default()
+        };
+        let slab = Brush {
+            form: Form::Custom,
+            outline: Outline::new(&[(0, 0), (12, 0), (20, 6), (14, 12), (2, 10)]).unwrap(),
+            material: Material::named("BETON").unwrap(),
+            size: DVec3::new(8.0, 5.0, 0.15),
+            ..peg
+        };
+        place(&mut scene, &peg, DVec3::new(x, 0.0, 0.0), Fixing::Anchor);
+        place(
+            &mut scene,
+            &slab,
+            DVec3::new(x, 0.0, 0.401),
+            Fixing::Resting,
+        );
+        let before = scene.len();
+        let volume = |scene: &Scene| scene.objects.values().map(|o| o.volume).sum::<f64>();
+        let whole = volume(&scene);
+        assert!(
+            scene
+                .objects
+                .values()
+                .any(|o| matches!(o.visual.mesh, Mesh::Fragment(_)))
+        );
+        for _ in 0..360 {
+            scene.step().unwrap();
+        }
+        assert!(scene.len() > before, "{} objets", scene.len());
+        assert!((volume(&scene) - whole).abs() <= 1e-9 * whole);
+        // Chaque maillage gardé est celui d'une pièce présente.
+        let drawn = scene.objects.values().filter_map(|o| match o.visual.mesh {
+            Mesh::Fragment(number) => Some(number),
+            _ => None,
+        });
+        let drawn: std::collections::BTreeSet<u64> = drawn.collect();
+        assert!(drawn.iter().eq(scene.fragments.keys()));
+        assert_eq!(scene.view().asleep(), scene.len());
+    }
+
+    /// Les morceaux d'une très grande pièce s'endorment une fois tombés : avant,
+    /// un recouvrement toléré était repris à chaque pas comme un choc et les
+    /// tenait éveillés pour toujours.
+    #[test]
+    fn the_pieces_of_a_broken_long_beam_fall_asleep() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let x = -52.0;
+        let brush = |size, name| Brush {
+            material: Material::named(name).unwrap(),
             size,
             snap: false,
             ..Brush::default()
         };
         place(
             &mut scene,
-            &b(DVec3::splat(0.4), "ACIER"),
+            &brush(DVec3::splat(0.4), "ACIER"),
             DVec3::new(x, 0.0, 0.0),
             Fixing::Anchor,
         );
         place(
             &mut scene,
-            &b(size, "BETON"),
+            &brush(DVec3::new(100.0, 0.4, 0.4), "BETON"),
             DVec3::new(x, 0.0, 0.401),
             Fixing::Resting,
         );
-        if std::env::var("PARTIEL").is_ok() {
-            scene.simulation.use_partial_sleeping();
-        }
-        engine_core::tmp_prof::take();
-        let all = std::time::Instant::now();
-        let (mut worst, mut n, mut sum) = (0.0_f64, 0, 0.0);
-        println!(
-            "TMP {name} pas | total rest sweep unjam settle separe | advance evalue fend | passes contraintes*passes plafond | objets contacts endormis non-conv"
-        );
-        while n < 480 && all.elapsed().as_secs_f64() < limit {
-            let t = std::time::Instant::now();
+        let before = scene.len();
+        for _ in 0..360 {
             scene.step().unwrap();
-            let ms = 1e3 * t.elapsed().as_secs_f64();
-            worst = worst.max(ms);
-            sum += ms;
-            n += 1;
-            if n % 20 == 0 {
-                let p = engine_core::tmp_prof::take();
-                let m = |k: usize| p[k] as f64 / 2e4;
-                println!(
-                    "TMP {name} {n} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} | {:.1} {:.1} {:.1} | {} {}k {} | {} {} {} {:?} || refine {:.1} ms facto {} resout-settle {} ms*20 {} elast {}",
-                    sum / 20.0,
-                    m(0),
-                    m(1),
-                    m(2),
-                    m(3),
-                    m(4),
-                    m(5),
-                    m(6),
-                    m(7),
-                    p[8] / 20,
-                    p[9] / 20000,
-                    p[10],
-                    scene.len(),
-                    scene.simulation.contact_impulses().len(),
-                    scene.view().asleep(),
-                    scene.simulation.contact_report().unconverged_steps,
-                    m(14),
-                    p[11],
-                    p[12] / 1000,
-                    p[13] / 1000,
-                    p[15]
-                );
-                sum = 0.0;
-            }
         }
-        let mut fast: Vec<(f64, bool)> = scene
-            .objects
-            .iter()
-            .filter_map(|(&id, o)| {
-                let b = scene.structures.body(id)?;
-                let v = scene.simulation.body(b)?.velocity().0.length();
-                let w = scene.simulation.rotation(b).map_or(0.0, |r| r.angular_velocity.length());
-                let (low, high) = bounds(o.shape.as_ref(), DVec3::ZERO, DQuat::IDENTITY);
-                Some((v + w * low.length().max(high.length()), scene.simulation.is_asleep(b)))
-            })
-            .collect();
-        fast.sort_by(|a, b| b.0.total_cmp(&a.0));
-        println!("TMP {name} vitesses {:.4?} rapides {} mediane {:.5}", &fast[..fast.len().min(5)], fast.iter().filter(|f| f.0 > 0.02).count(), fast[fast.len() / 2].0);
-        println!(
-            "TMP {name} FIN {n} pas pire {worst:.0} total {:.1} s",
-            all.elapsed().as_secs_f64()
-        );
-    }
-    #[test]
-    fn tmp_a10() {
-        tmp_run("a10", DVec3::new(10.0, 10.0, 0.2), 14.0);
-    }
-    #[test]
-    fn tmp_c30() { tmp_run("c30", DVec3::new(30.0, 30.0, 0.2), 14.0); }
-    #[test]
-    fn tmp_d100() { tmp_run("d100", DVec3::new(100.0, 0.4, 0.4), 10.0); }
-    #[test]
-    fn tmp_b100() {
-        tmp_run("b100", DVec3::new(100.0, 100.0, 0.2), 20.0);
+        assert!(scene.len() > before + 5, "{} objets", scene.len());
+        assert_eq!(scene.view().asleep(), scene.len());
     }
 
-    /// Mesure, pas un test : coût par pas quand des dalles se fendent.
     /// `cargo test --release -p sandbox breaking_cost -- --ignored --nocapture`
     #[test]
     #[ignore = "mesure de performance"]

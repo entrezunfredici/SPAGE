@@ -199,9 +199,11 @@ Voir la [fiche](../knowledge/physics/mechanics/structures.md). Dans `crates/phys
 - **Coupes** — les morceaux d'une poutre partagent son volume et gardent huit sommets.
 - **Console sous son poids** — `V = m g x / L`, `M = V x / 2` à `1e-9`.
 - **Poutre sur deux appuis** — contrainte à mi-portée à `15 %` de la statique.
-- **Poutre chargée** — le granite se fend au milieu, l'acier tient.
+- **Poutre chargée** — le granite et le sel gemme se fendent au milieu ; l'acier, le verre et le rubis tiennent.
+- **Clivage** — angles entre plans à `1e-9°` ; barreau de diamant et de calcite tiré : contrainte normale `σ cos²θ` à `1e-9` relatif, cission moyenne `σ sinθ cosθ` à `1e-3 Pa` ; une dalle de fluorite frappée se fend de biais.
+- **Verre trempé** — 32 éclats de verre ordinaire, volume total à `1e-9 m³`, centre de masse conservé à `1e-9 m`, fixations rompues.
 - **Dalle à plat** — un poids ne la casse pas.
-- **Chute** — rien en chute libre ; la dalle se brise sur une cale.
+- **Chute** — rien en chute libre ; la dalle (calcaire, verre) se brise sur une cale.
 - **Aucune fausse casse** — les quatre scènes et une colonne de huit blocs, plusieurs secondes.
 - **Régression** — un objet simplement posé en déséquilibre ou contre une face tombe jusqu'en bas.
 

@@ -105,7 +105,9 @@ impl Recording {
 }
 
 /// En-tête d'un fichier de relecture, version comprise.
-const MAGIC: &[u8] = b"SPAGE REPLAY 1\n";
+const MAGIC: &[u8] = b"SPAGE REPLAY 2\n";
+/// Version 1 : sans opacité, encore lisible.
+const OPAQUE: &[u8; MAGIC.len()] = b"SPAGE REPLAY 1\n";
 
 fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
     out.write_all(&value.to_le_bytes())
@@ -178,6 +180,7 @@ impl Recording {
             }
             put_floats(out, &visual.scale.as_vec3().to_array())?;
             put_floats(out, &visual.color)?;
+            put_floats(out, &[visual.opacity])?;
         }
         put_u64(out, self.meshes.len() as u64)?;
         for (&number, mesh) in &self.meshes {
@@ -202,7 +205,8 @@ impl Recording {
     pub fn read(input: &mut impl Read) -> io::Result<Self> {
         let mut magic = [0; MAGIC.len()];
         input.read_exact(&mut magic)?;
-        if magic != MAGIC {
+        let opaque = magic == *OPAQUE;
+        if magic != MAGIC && !opaque {
             return Err(unknown());
         }
         let mut recording = Self::default();
@@ -211,8 +215,15 @@ impl Recording {
             let mesh = mesh_of((get_u64(input)?, get_u64(input)?))?;
             let [x, y, z] = get_floats::<3>(input)?.map(f64::from);
             let color = get_floats(input)?;
+            let [opacity] = if opaque { [1.0] } else { get_floats(input)? };
             let scale = DVec3::new(x, y, z);
-            recording.looks.insert(part, Visual { mesh, scale, color });
+            let visual = Visual {
+                mesh,
+                scale,
+                color,
+                opacity,
+            };
+            recording.looks.insert(part, visual);
         }
         for _ in 0..get_u64(input)? {
             let number = get_u64(input)?;
@@ -356,6 +367,32 @@ mod tests {
         }
         // La boule a bougé entre le début et la fin.
         assert!(start.iter().zip(&end).any(|(a, b)| a.distance(*b) > 0.5));
+    }
+
+    #[test]
+    fn opacity_is_kept_and_files_without_it_are_opaque() {
+        let mut recording = Recording::default();
+        let look = Visual {
+            mesh: Mesh::Cube,
+            scale: DVec3::ONE,
+            color: [0.1, 0.2, 0.3],
+            opacity: 0.35,
+        };
+        recording.looks.insert(PartId::from_index(7), look);
+        let mut bytes = Vec::new();
+        recording.write(&mut bytes).unwrap();
+        let read = |bytes: &[u8]| {
+            let recording = Recording::read(&mut &bytes[..]).unwrap();
+            recording.looks[&PartId::from_index(7)]
+        };
+        assert_eq!(read(&bytes).opacity, 0.35);
+        // Le même en version 1 : l'opacité suit en-tête, nombre, trois entiers,
+        // échelle et couleur.
+        bytes[..MAGIC.len()].copy_from_slice(OPAQUE);
+        let at = MAGIC.len() + 8 + 3 * 8 + 6 * 4;
+        bytes.drain(at..at + 4);
+        let old = read(&bytes);
+        assert_eq!((old.opacity, old.color), (1.0, look.color));
     }
 
     #[test]

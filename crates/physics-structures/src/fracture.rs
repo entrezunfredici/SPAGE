@@ -169,8 +169,22 @@ fn half(points: Vec<DVec3>) -> Option<(ConvexHull, Vec<DVec3>)> {
 
 /// Normales des plans, avec leurs deux directions. Les axes d'abord ; puis,
 /// avec `oblique`, les six diagonales entre deux axes.
-fn directions(oblique: bool) -> Vec<(DVec3, [DVec3; 2])> {
+///
+/// Un cristal à clivage parfait ne se fend que sur ses plans de `cleavage`.
+fn directions(oblique: bool, cleavage: &[DVec3]) -> Vec<(DVec3, [DVec3; 2])> {
     let axes = [DVec3::X, DVec3::Y, DVec3::Z];
+    if !cleavage.is_empty() {
+        return cleavage
+            .iter()
+            .map(|&normal| match axes.iter().position(|&a| a == normal) {
+                Some(k) => (normal, [axes[(k + 1) % 3], axes[(k + 2) % 3]]),
+                None => {
+                    let first = normal.any_orthonormal_vector();
+                    (normal, [first, normal.cross(first)])
+                }
+            })
+            .collect();
+    }
     let mut found: Vec<(DVec3, [DVec3; 2])> = (0..3)
         .map(|k| (axes[k], [axes[(k + 1) % 3], axes[(k + 2) % 3]]))
         .collect();
@@ -187,8 +201,8 @@ fn directions(oblique: bool) -> Vec<(DVec3, [DVec3; 2])> {
 }
 
 /// Plans de coupe d'un polyèdre convexe donné par ses sommets, relatifs à son
-/// centre de masse.
-pub(crate) fn cuts(vertices: &[DVec3], detail: Detail) -> Vec<Cut> {
+/// centre de masse. `cleavage` : voir [`crate::Material::cleavage`].
+pub(crate) fn cuts(vertices: &[DVec3], detail: Detail, cleavage: &[DVec3]) -> Vec<Cut> {
     if vertices.len() < 4 {
         return Vec::new();
     }
@@ -213,14 +227,14 @@ pub(crate) fn cuts(vertices: &[DVec3], detail: Detail) -> Vec<Cut> {
 
     // Un plan en biais près d'un coin ne détache qu'un éclat : les morceaux
     // fins doivent aussi avoir le volume d'un cube de côté `thinnest`.
-    let smallest = if detail == Detail::STANDARD {
+    let smallest = if detail == Detail::STANDARD && cleavage.is_empty() {
         0.0
     } else {
         detail.thinnest.powi(3) / volume
     };
     let thinnest = detail.thinnest;
     let mut found = Vec::new();
-    for (normal, basis) in directions(detail.oblique) {
+    for (normal, basis) in directions(detail.oblique, cleavage) {
         let heights = vertices.iter().map(|v| v.dot(normal));
         let low = heights.clone().fold(f64::INFINITY, f64::min);
         let high = heights.fold(f64::NEG_INFINITY, f64::max);
@@ -298,6 +312,49 @@ pub(crate) fn cuts(vertices: &[DVec3], detail: Detail) -> Vec<Cut> {
         }
     }
     found
+}
+
+/// Nombre d'éclats d'une pièce qui éclate : compromis de coût, un vrai verre
+/// trempé en donne des milliers.
+const SHARDS: usize = 32;
+/// Plus mince éclat, en m.
+const SHARD: f64 = 0.02;
+
+/// Partage encore les morceaux, toujours le plus gros en travers de sa plus
+/// grande longueur, jusqu'à [`SHARDS`] éclats.
+pub(crate) fn shatter(halves: &[Half]) -> Vec<Half> {
+    let middle = Detail {
+        positions: 2,
+        thinnest: SHARD,
+        oblique: false,
+    };
+    let mut open = halves.to_vec();
+    let mut done = Vec::new();
+    while open.len() + done.len() < SHARDS {
+        let Some(index) = (0..open.len()).max_by(|&a, &b| open[a].share.total_cmp(&open[b].share))
+        else {
+            break;
+        };
+        let whole = open.swap_remove(index);
+        let length = |normal: DVec3| {
+            let heights = whole.vertices.iter().map(|v| v.dot(normal));
+            heights.clone().fold(f64::NEG_INFINITY, f64::max)
+                - heights.fold(f64::INFINITY, f64::min)
+        };
+        let best = cuts(&whole.vertices, middle, &[])
+            .into_iter()
+            .max_by(|a, b| length(a.normal).total_cmp(&length(b.normal)));
+        match best {
+            Some(cut) => open.extend(cut.sides.map(|side| Half {
+                center: whole.center + side.center,
+                share: whole.share * side.share,
+                ..side
+            })),
+            None => done.push(whole),
+        }
+    }
+    done.extend(open);
+    done
 }
 
 /// Étendue d'une boîte le long de `normal`.
@@ -427,7 +484,7 @@ mod tests {
     #[test]
     fn cuts_of_a_beam_split_its_volume() {
         // Poutre de 1,6 × 0,2 × 0,1 m.
-        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), Detail::STANDARD);
+        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), Detail::STANDARD, &[]);
         let along: Vec<&Cut> = cuts.iter().filter(|c| c.normal == DVec3::X).collect();
         assert_eq!(along.len(), 7);
         for cut in along {
@@ -461,6 +518,7 @@ mod tests {
             let cuts = cuts(
                 &block(DVec3::new(length / 2.0, 0.1, 0.05)),
                 Detail::STANDARD,
+                &[],
             );
             let middle = cuts
                 .iter()
@@ -475,7 +533,7 @@ mod tests {
     fn a_cantilever_under_its_own_weight_matches_statics() {
         // Encastrée en x = -0,8 : à la section x, M = ρ A g (0,8 - x)² / 2.
         let (mass, length) = (80.0, 1.6);
-        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), Detail::STANDARD);
+        let cuts = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), Detail::STANDARD, &[]);
         let motion = Motion {
             field: DVec3::new(0.0, 0.0, -G),
             angular: DVec3::ZERO,
@@ -501,7 +559,7 @@ mod tests {
     #[test]
     fn fine_cuts_add_slanted_planes_that_split_the_volume() {
         // Cube de 20 cm.
-        let found = cuts(&block(DVec3::splat(0.1)), FINE);
+        let found = cuts(&block(DVec3::splat(0.1)), FINE, &[]);
         let slanted: Vec<&Cut> = found
             .iter()
             .filter(|c| c.normal.abs().max_element() < 0.9)
@@ -517,7 +575,87 @@ mod tests {
         let diagonal = slanted.iter().find(|c| c.at.abs() <= 1e-9).unwrap();
         let area = 4.0 * diagonal.half[0] * diagonal.half[1];
         assert!((area - 0.04 * 2.0_f64.sqrt()).abs() <= 1e-9, "{area}");
-        assert!(cuts(&block(DVec3::splat(0.1)), Detail::STANDARD).len() < found.len());
+        assert!(cuts(&block(DVec3::splat(0.1)), Detail::STANDARD, &[]).len() < found.len());
+    }
+
+    #[test]
+    fn a_cleavage_plane_feels_the_normal_stress_of_statics() {
+        // Barreau tiré selon x par 1 MPa : sur un plan de normale n, la
+        // contrainte normale est σ cos²θ (loi de Sohncke), le cisaillement
+        // moyen σ sinθ cosθ.
+        let (area, stress) = (0.2 * 0.1, 1e6);
+        let end = |x: f64, force: f64| Spread {
+            force: DVec3::X * force,
+            couple: DVec3::ZERO,
+            point: DVec3::X * x,
+            low: DVec3::X * x,
+            high: DVec3::X * x,
+            foundation: false,
+        };
+        let pull = [end(-0.8, -stress * area), end(0.8, stress * area)];
+        let still = Motion {
+            field: DVec3::ZERO,
+            angular: DVec3::ZERO,
+            spin: DVec3::ZERO,
+        };
+        for name in ["DIAMANT", "CALCITE"] {
+            let planes = crate::Material::named(name).unwrap().cleavage();
+            let found = cuts(
+                &block(DVec3::new(0.8, 0.1, 0.05)),
+                Detail::STANDARD,
+                &planes,
+            );
+            let mut checked = 0;
+            for cut in &found {
+                assert!(planes.contains(&cut.normal));
+                let [below, above] = &cut.sides;
+                assert!((below.share + above.share - 1.0).abs() <= 1e-9);
+                let section_area = 4.0 * cut.half[0] * cut.half[1];
+                let cos = cut.normal.x.abs();
+                // Seulement les plans qui traversent tout le barreau.
+                if (section_area - area / cos).abs() > 1e-9 {
+                    continue;
+                }
+                let effort = section(cut, 1.0, &still, &pull);
+                let normal = effort.normal / section_area;
+                assert!((normal / (stress * cos * cos) - 1.0).abs() <= 1e-9);
+                let shear = effort.shear / section_area;
+                let sin = (1.0 - cos * cos).sqrt();
+                assert!((shear - stress * sin * cos).abs() <= 1e-3);
+                checked += 1;
+            }
+            assert!(checked >= 3, "{name} : {checked}");
+        }
+    }
+
+    #[test]
+    fn shards_share_the_whole_volume_and_mass_center() {
+        let half = DVec3::new(0.9, 0.2, 0.05);
+        let start = cuts(&block(half), Detail::STANDARD, &[]).remove(0);
+        let shards = shatter(&start.sides);
+        assert_eq!(shards.len(), SHARDS);
+        let total: f64 = shards.iter().map(|s| s.share).sum();
+        assert!((total - 1.0).abs() <= 1e-9);
+        let center: DVec3 = shards.iter().map(|s| s.center * s.share).sum();
+        assert!(center.length() <= 1e-9, "{center}");
+        for shard in &shards {
+            for vertex in &shard.vertices {
+                let at = (shard.center + *vertex).abs();
+                assert!((at - half).max_element() <= 1e-9);
+            }
+        }
+        // Trop petit pour être partagé : rien de plus.
+        let small = cuts(
+            &block(DVec3::splat(0.02)),
+            Detail {
+                positions: 2,
+                thinnest: SHARD,
+                oblique: false,
+            },
+            &[],
+        )
+        .remove(0);
+        assert!(shatter(&small.sides).len() <= 8);
     }
 
     #[test]
@@ -526,7 +664,7 @@ mod tests {
         // section est le poids du morceau au-delà, réparti entre traction et
         // cisaillement.
         let mass = 80.0;
-        let found = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), FINE);
+        let found = cuts(&block(DVec3::new(0.8, 0.1, 0.05)), FINE, &[]);
         let motion = Motion {
             field: DVec3::new(0.0, 0.0, -G),
             angular: DVec3::ZERO,

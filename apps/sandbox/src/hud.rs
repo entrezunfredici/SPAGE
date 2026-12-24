@@ -175,8 +175,13 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
             material.density,
             brush.mass(volume)
         ),
-        format!("POSE EN M3 : {}", consumed.join("  ")),
     ];
+    // Trois familles par ligne, pour tenir dans une petite fenêtre.
+    lines.extend(
+        consumed
+            .chunks(3)
+            .map(|some| format!("POSE EN M3 : {}", some.join("  "))),
+    );
     if status.stress {
         lines.push("EFFORTS: VERT = FAIBLE, ROUGE = PRES DE CEDER".into());
     }

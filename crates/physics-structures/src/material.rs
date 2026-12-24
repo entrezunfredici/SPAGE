@@ -2,6 +2,8 @@
 //! Sources et réserves : `.agents/knowledge/physics/mechanics/structures.md`.
 //! Table générée : modifier le générateur ou la table avec la fiche.
 
+use engine_core::DVec3;
+
 use crate::Strength;
 
 /// Famille, qui décide des fixations possibles.
@@ -15,11 +17,22 @@ pub enum Family {
     Alloy,
     /// Métal pur du tableau périodique.
     Metal,
+    /// Verre : solide amorphe fragile.
+    Glass,
+    /// Minéral en monocristal, gemmes comprises.
+    Mineral,
 }
 
 impl Family {
     /// Toutes les familles, dans l'ordre d'affichage.
-    pub const ALL: [Self; 4] = [Self::Wood, Self::Stone, Self::Alloy, Self::Metal];
+    pub const ALL: [Self; 6] = [
+        Self::Wood,
+        Self::Stone,
+        Self::Alloy,
+        Self::Metal,
+        Self::Glass,
+        Self::Mineral,
+    ];
 
     /// Nom affiché, sans accents.
     pub fn name(self) -> &'static str {
@@ -28,6 +41,8 @@ impl Family {
             Self::Stone => "PIERRES",
             Self::Alloy => "ALLIAGES",
             Self::Metal => "METAUX",
+            Self::Glass => "VERRES",
+            Self::Mineral => "MINERAUX",
         }
     }
 
@@ -64,6 +79,12 @@ impl Material {
             "ACIER" => (50.0, false),
             "ALUMINIUM" => (21.0, false),
             "ALLIAGE TITANE" => (95.0, false),
+            "VERRE" => (0.75, false),
+            "QUARTZ" | "AMETHYSTE" => (1.5, false),
+            "GRENAT" => (1.4, false),
+            // Plan le plus faible du saphir, même cristal que le rubis.
+            "RUBIS" | "SAPHIR" => (2.38, false),
+            "DIAMANT" => (2.0, false),
             "ALU 6061" | "ALU 2014" => (27.0, true),
             _ => match self.family {
                 // Rupture en travers des fibres.
@@ -71,6 +92,9 @@ impl Material {
                 Family::Stone => (1.0, true),
                 Family::Alloy => (40.0, true),
                 Family::Metal => (30.0, true),
+                Family::Glass => (0.75, true),
+                // Bas de l'intervalle 1 à 1,8 mesuré sur des silicates.
+                Family::Mineral => (1.0, true),
             },
         };
         (megapascals * 1e6, estimated)
@@ -81,6 +105,56 @@ impl Material {
     /// résistance.
     pub fn characteristic_length(&self) -> f64 {
         (self.fracture_toughness().0 / self.strength.tension).powi(2)
+    }
+
+    /// Normales unités des plans de clivage parfait, dans le repère de la pièce
+    /// (axes du cristal confondus avec ceux de la pièce). Vide : la matière n'a
+    /// pas assez de clivages pour se fendre seulement ainsi, elle suit les plans
+    /// ordinaires. Voir la fiche.
+    pub fn cleavage(&self) -> Vec<DVec3> {
+        match self.name {
+            // Cubique {001}.
+            "SEL GEMME" => vec![DVec3::X, DVec3::Y, DVec3::Z],
+            // Octaédrique {111}.
+            "DIAMANT" | "FLUORITE" => [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]]
+                .map(|[x, y]| DVec3::new(x, y, 1.0).normalize())
+                .to_vec(),
+            // Rhomboédrique : trois normales à 74° 55' l'une de l'autre, à égale
+            // distance de l'axe `z`, soit cos(74° 55') = (3 c² - 1) / 2.
+            "CALCITE" => {
+                let between = (74.0_f64 + 55.0 / 60.0).to_radians().cos();
+                let height = ((2.0 * between + 1.0) / 3.0).sqrt();
+                let radius = (1.0 - height * height).sqrt();
+                [0.0_f64, 120.0, 240.0]
+                    .map(|angle| {
+                        let (sin, cos) = angle.to_radians().sin_cos();
+                        DVec3::new(radius * cos, radius * sin, height)
+                    })
+                    .to_vec()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Matière des éclats si la pièce entière éclate à la première fissure :
+    /// le verre trempé perd alors ses contraintes internes.
+    pub fn shards(&self) -> Option<&'static Material> {
+        (self.name == "VERRE TREMPE")
+            .then(|| Self::named("VERRE"))
+            .flatten()
+    }
+
+    /// Opacité d'affichage, de 0 à 1 : choix visuel, sans modèle d'absorption.
+    pub fn opacity(&self) -> f32 {
+        match self.name {
+            "VERRE" | "VERRE TREMPE" | "BOROSILICATE" | "SILICE FONDUE" | "DIAMANT" => 0.35,
+            "QUARTZ" | "TOPAZE" | "SEL GEMME" => 0.5,
+            "AMETHYSTE" | "FLUORITE" | "CALCITE" => 0.6,
+            "RUBIS" | "SAPHIR" | "EMERAUDE" => 0.65,
+            "GRENAT" => 0.8,
+            "OBSIDIENNE" => 0.95,
+            _ => 1.0,
+        }
     }
 
     /// Matériau de ce nom.
@@ -106,6 +180,20 @@ const fn m(
         estimated,
         color,
     }
+}
+
+/// Matériau fragile dont seule la traction (MPa) est donnée : compression 8 fois
+/// plus grande (critère de Griffith) et cisaillement égal à la traction (rupture
+/// à la contrainte principale maximale). Toujours marqué estimé.
+const fn brittle(
+    name: &'static str,
+    family: Family,
+    density: f64,
+    tension: f64,
+    color: [f32; 3],
+) -> Material {
+    let strengths = [tension, 8.0 * tension, tension];
+    m(name, family, density, strengths, true, color)
 }
 
 /// Tous les matériaux, groupés par famille.
@@ -203,4 +291,68 @@ pub const MATERIALS: &[Material] = &[
     m("BERKELIUM", Family::Metal, 14780.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("CALIFORNIUM", Family::Metal, 15100.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("EINSTEINIUM", Family::Metal, 8840.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
+    brittle("VERRE", Family::Glass, 2530.0, 41.0, [0.66, 0.84, 0.80]),
+    brittle("VERRE TREMPE", Family::Glass, 2530.0, 164.0, [0.56, 0.80, 0.78]),
+    brittle("BOROSILICATE", Family::Glass, 2230.0, 41.0, [0.78, 0.88, 0.90]),
+    m("SILICE FONDUE", Family::Glass, 2203.0, [48.3, 1100.0, 48.3], true, [0.86, 0.92, 0.96]),
+    brittle("OBSIDIENNE", Family::Glass, 2400.0, 41.0, [0.10, 0.09, 0.12]),
+    brittle("QUARTZ", Family::Mineral, 2650.0, 41.0, [0.90, 0.90, 0.92]),
+    brittle("AMETHYSTE", Family::Mineral, 2650.0, 41.0, [0.56, 0.34, 0.74]),
+    brittle("RUBIS", Family::Mineral, 4010.0, 300.0, [0.78, 0.06, 0.20]),
+    brittle("SAPHIR", Family::Mineral, 4020.0, 300.0, [0.10, 0.22, 0.68]),
+    brittle("EMERAUDE", Family::Mineral, 2760.0, 41.0, [0.08, 0.62, 0.36]),
+    brittle("DIAMANT", Family::Mineral, 3520.0, 1600.0, [0.88, 0.96, 1.00]),
+    brittle("TOPAZE", Family::Mineral, 3530.0, 41.0, [0.92, 0.68, 0.30]),
+    brittle("GRENAT", Family::Mineral, 4050.0, 41.0, [0.48, 0.08, 0.12]),
+    brittle("FLUORITE", Family::Mineral, 3180.0, 36.54, [0.46, 0.70, 0.62]),
+    brittle("CALCITE", Family::Mineral, 2710.0, 4.83, [0.92, 0.88, 0.76]),
+    brittle("SEL GEMME", Family::Mineral, 2170.0, 3.9, [0.94, 0.84, 0.82]),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleavage_planes_have_the_angles_of_their_crystal() {
+        for (name, count, degrees) in [
+            ("SEL GEMME", 3, 90.0),
+            // Entre faces de l'octaèdre : arccos(1/3).
+            ("DIAMANT", 4, (1.0_f64 / 3.0).acos().to_degrees()),
+            ("CALCITE", 3, 74.0 + 55.0 / 60.0),
+        ] {
+            let planes = Material::named(name).unwrap().cleavage();
+            assert_eq!(planes.len(), count);
+            for (i, a) in planes.iter().enumerate() {
+                assert!((a.length() - 1.0).abs() <= 1e-12);
+                for b in &planes[..i] {
+                    let found = a.dot(*b).abs().acos().to_degrees();
+                    assert!((found - degrees).abs() <= 1e-9, "{name} : {found}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_table_is_grouped_by_family_with_unique_names_and_valid_values() {
+        for (i, material) in MATERIALS.iter().enumerate() {
+            let same = MATERIALS.iter().filter(|m| m.name == material.name);
+            assert_eq!(same.count(), 1, "{}", material.name);
+            let Strength {
+                tension,
+                compression,
+                shear,
+            } = material.strength;
+            for value in [material.density, tension, compression, shear] {
+                assert!(value.is_finite() && value > 0.0, "{}", material.name);
+            }
+            // Une famille forme un seul bloc.
+            if i > 0 && MATERIALS[i - 1].family != material.family {
+                assert!(MATERIALS[..i].iter().all(|m| m.family != material.family));
+            }
+        }
+        for family in Family::ALL {
+            assert!(MATERIALS.iter().any(|m| m.family == family));
+        }
+    }
+}

@@ -330,10 +330,26 @@ fn indentation_force(side: f64, thickness: f64, divisions: usize, depth: f64) ->
 /// Même cas sur un maillage donné (bloc `side × side × thickness`, boule posée au
 /// milieu de la face du haut).
 fn indentation_force_on(mesh: TetMesh, side: f64, thickness: f64, depth: f64) -> f64 {
+    indentation_force_with(mesh, false, side, thickness, depth)
+}
+
+/// Comme `indentation_force_on`, en tétraèdres linéaires ou quadratiques.
+fn indentation_force_with(
+    mesh: TetMesh,
+    quadratic: bool,
+    side: f64,
+    thickness: f64,
+    depth: f64,
+) -> f64 {
     let radius = 0.1;
-    let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap())
-        .with_damping(100.0, 0.0)
-        .unwrap();
+    let material = Material::new(1e6, 0.3, 1000.0).unwrap();
+    let solid = if quadratic {
+        Solid::quadratic(mesh, material).unwrap()
+    } else {
+        Solid::new(mesh, material)
+    }
+    .with_damping(100.0, 0.0)
+    .unwrap();
     let mut state = solid.rest_state();
     let fixed: Vec<(usize, [bool; 3])> = (0..state.positions.len())
         .filter(|&i| state.positions[i].z < 1e-9)
@@ -456,4 +472,28 @@ fn hertz_force_on_a_graded_mesh() {
     let ratio = force / hertz;
     eprintln!("FINE {fine} : rapport {ratio}");
     assert!((1.0..=1.25).contains(&ratio), "rapport {ratio}");
+}
+
+/// Mesure (ignorée) : Hertz, tétraèdres linéaires contre quadratiques sur le même
+/// maillage uniforme (bloc `0,12 × 0,12 × 0,06 m`, `δ = 2 mm`), pour `DIV` divisions.
+#[test]
+#[ignore = "sonde"]
+fn probe_hertz_quadratic() {
+    let div: usize = std::env::var("DIV").map_or(6, |v| v.parse().unwrap());
+    let (side, thickness, depth): (f64, f64, f64) = (0.12, 0.06, 2e-3);
+    let hertz = 4.0 / 3.0 * (1e6 / (1.0 - 0.09)) * 0.1_f64.sqrt() * depth.powf(1.5);
+    for quadratic in [false, true] {
+        let mesh = TetMesh::block(
+            DVec3::new(side, side, thickness),
+            (div, div, (div / 2).max(1)),
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let force = indentation_force_with(mesh, quadratic, side, thickness, depth);
+        eprintln!(
+            "HERTZQ div={div} quadratique={quadratic} rapport {:.4} ({:.1} s)",
+            force / hertz,
+            start.elapsed().as_secs_f64()
+        );
+    }
 }

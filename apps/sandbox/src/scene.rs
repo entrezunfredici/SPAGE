@@ -58,6 +58,8 @@ pub struct Visual {
     /// Échelle appliquée au maillage unité.
     pub scale: DVec3,
     pub color: [f32; 3],
+    /// 1 : opaque.
+    pub opacity: f32,
 }
 
 /// Pièce placée, prête à dessiner.
@@ -144,6 +146,7 @@ impl Pending {
                 mesh: self.model.mesh,
                 scale: self.model.scale,
                 color: self.brush.material.color,
+                opacity: self.brush.material.opacity(),
             },
         }
     }
@@ -573,6 +576,7 @@ impl Scene {
                     mesh,
                     scale,
                     color: spawn.color,
+                    opacity: spawn.material.opacity(),
                 },
                 shape,
                 hitbox: Arc::new(hitbox),
@@ -899,7 +903,7 @@ impl Scene {
         tape.chunk.images.push(image);
     }
 
-    /// Remplace l'apparence d'une pièce fendue par celles de ses deux morceaux.
+    /// Remplace l'apparence d'une pièce fendue par celles de ses morceaux.
     fn shatter(&mut self, fracture: Fracture) -> Result<(), SimulationError> {
         let Some(whole) = self.objects.remove(&fracture.part) else {
             return Ok(());
@@ -918,11 +922,19 @@ impl Scene {
                         mesh: Mesh::Fragment(number),
                         scale: DVec3::ONE,
                         color: whole.visual.color,
+                        opacity: whole.visual.opacity,
                     },
                     shape: Arc::new(ConvexHull::new(fragment.vertices)?),
                     hitbox: Arc::new(Hitbox::triangles(&triangles)),
                     volume: fragment.volume,
-                    brush: whole.brush,
+                    // Les éclats peuvent changer de matière.
+                    brush: whole.brush.map(|brush| Brush {
+                        material: self
+                            .structures
+                            .material(fragment.id)
+                            .unwrap_or(brush.material),
+                        ..brush
+                    }),
                 },
             );
         }
@@ -982,6 +994,7 @@ impl Scene {
                     mesh: Mesh::Fragment(SOFT_MESH),
                     scale: DVec3::ONE,
                     color: soft.color,
+                    opacity: 1.0,
                 },
             }
         });
@@ -1108,6 +1121,7 @@ impl View {
                 mesh: model.mesh,
                 scale: model.scale,
                 color: brush.material.color,
+                opacity: 1.0,
             },
         })
     }
@@ -1120,6 +1134,7 @@ impl View {
                 let mut drawn = part.drawn;
                 if stress && let Some(value) = part.stress {
                     drawn.visual.color = stress_color(value);
+                    drawn.visual.opacity = 1.0;
                 }
                 drawn
             })

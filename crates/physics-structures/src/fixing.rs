@@ -101,10 +101,12 @@ impl Fixing {
         let (x, y) = (a.family, b.family);
         let wood = |f: Family| f == Family::Wood;
         let stone = |f: Family| f == Family::Stone;
+        // Ni clou ni boulon : la matière éclaterait.
+        let brittle = |f: Family| matches!(f, Family::Stone | Family::Glass | Family::Mineral);
         match self {
             Self::Resting | Self::Glue => true,
-            Self::Nails => (wood(x) && !stone(y)) || (wood(y) && !stone(x)),
-            Self::Bolts => !stone(x) && !stone(y),
+            Self::Nails => (wood(x) && !brittle(y)) || (wood(y) && !brittle(x)),
+            Self::Bolts => !brittle(x) && !brittle(y),
             Self::Mortar => stone(x) && stone(y),
             Self::Cement => (stone(x) && (stone(y) || y.metallic())) || (stone(y) && x.metallic()),
             Self::Weld => x.metallic() && y.metallic() && weld_group(a) == weld_group(b),
@@ -173,6 +175,13 @@ mod tests {
         assert_eq!(possible(wood, stone), [Resting, Glue]);
         assert_eq!(possible(wood, steel), [Resting, Glue, Nails, Bolts]);
         assert_eq!(possible(stone, steel), [Resting, Glue, Cement]);
+        // Verres et minéraux : seulement posés ou collés.
+        for fragile in [named("VERRE"), named("RUBIS")] {
+            for other in [wood, stone, steel, fragile] {
+                assert_eq!(possible(fragile, other), [Resting, Glue]);
+                assert_eq!(possible(other, fragile), [Resting, Glue]);
+            }
+        }
         // Soudure : même groupe seulement.
         assert!(!Weld.joins(steel, Some(copper)));
         assert!(Weld.joins(steel, Some(named("FER"))));

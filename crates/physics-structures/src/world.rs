@@ -12,7 +12,7 @@ use engine_core::{
 };
 
 use crate::analysis::{Factors, solve_kept};
-use crate::fracture::{Cut, Detail, Motion, STRESSED, Spread, cuts, ratios};
+use crate::fracture::{Cut, Detail, Motion, STRESSED, Spread, cuts, ratios, shatter};
 use crate::{Effort, Fixing, Link, Load, Material, utilization};
 
 /// Identifiant d'une pièce, jamais réutilisé.
@@ -102,13 +102,13 @@ pub struct Fragment {
     pub volume: f64,
 }
 
-/// Pièce qui vient de se fendre en deux.
+/// Pièce qui vient de se fendre.
 #[derive(Debug, Clone)]
 pub struct Fracture {
     /// Pièce disparue.
     pub part: PartId,
-    /// Les deux morceaux.
-    pub fragments: [Fragment; 2],
+    /// Les morceaux : deux, ou davantage si la matière éclate.
+    pub fragments: Vec<Fragment>,
     /// Matière.
     pub material: &'static Material,
     /// Taux de travail atteint dans la section (au-delà de 1).
@@ -645,7 +645,11 @@ impl Structures {
                 resting: BTreeMap::new(),
                 current: BTreeMap::new(),
                 impacts: BTreeMap::new(),
-                cuts: cuts(&placed.vertices, Detail::STANDARD),
+                cuts: cuts(
+                    &placed.vertices,
+                    Detail::STANDARD,
+                    &placed.material.cleavage(),
+                ),
                 fine: OnceLock::new(),
                 vertices: placed.vertices,
                 section: None,
@@ -920,7 +924,8 @@ impl Structures {
     }
 
     /// Remplace une pièce par ses deux morceaux ; les liaisons suivent le morceau
-    /// qui contient leur centre.
+    /// qui contient leur centre. Une matière qui éclate donne plus de morceaux,
+    /// d'une autre matière, et perd ses liaisons.
     fn split(
         &mut self,
         id: PartId,
@@ -934,10 +939,17 @@ impl Structures {
         let Some(cut) = piece.cut(cut) else {
             return Ok(None);
         };
-        let ids = [PartId(self.next), PartId(self.next + 1)];
-        self.next += 2;
+        let shards = piece.material.shards();
+        let sides = match shards {
+            Some(_) => shatter(&cut.sides),
+            None => cut.sides.to_vec(),
+        };
+        let material = shards.unwrap_or(piece.material);
+        let cleavage = material.cleavage();
+        let ids: Vec<PartId> = (self.next..).take(sides.len()).map(PartId).collect();
+        self.next += ids.len() as u64;
         let mut fragments = Vec::new();
-        for (side, &new) in cut.sides.iter().zip(&ids) {
+        for (side, &new) in sides.iter().zip(&ids) {
             let shape = Arc::new(ConvexHull::new(side.vertices.clone())?);
             let volume = shape.volume().unwrap_or(0.0);
             let arm = state.orientation * side.center;
@@ -958,7 +970,7 @@ impl Structures {
                 new,
                 Piece {
                     shape,
-                    material: piece.material,
+                    material,
                     mass: piece.mass * side.share,
                     offset: DVec3::ZERO,
                     rotation: DQuat::IDENTITY,
@@ -966,7 +978,7 @@ impl Structures {
                     resting: BTreeMap::new(),
                     current: BTreeMap::new(),
                     impacts: BTreeMap::new(),
-                    cuts: cuts(&side.vertices, Detail::STANDARD),
+                    cuts: cuts(&side.vertices, Detail::STANDARD, &cleavage),
                     fine: OnceLock::new(),
                     vertices: side.vertices.clone(),
                     section: None,
@@ -974,6 +986,10 @@ impl Structures {
             );
         }
 
+        if shards.is_some() {
+            self.joints
+                .retain(|joint| joint.part != id && joint.support != Support::Part(id));
+        }
         for joint in &mut self.joints {
             if joint.part == id {
                 let index = usize::from(joint.center.dot(cut.normal) > cut.at);
@@ -989,12 +1005,9 @@ impl Structures {
                 joint.support = Support::Part(ids[usize::from(local.dot(cut.normal) > cut.at)]);
             }
         }
-        let [Some(first), Some(second)] = [0, 1].map(|i| fragments.get(i).cloned()) else {
-            return Ok(None);
-        };
         Ok(Some(Fracture {
             part: id,
-            fragments: [first, second],
+            fragments,
             material: piece.material,
             utilization: value,
         }))
@@ -1312,7 +1325,7 @@ impl Structures {
         if self.detail != Detail::STANDARD && (stressed || piece.fine.get().is_some()) {
             let fine = piece
                 .fine
-                .get_or_init(|| cuts(&piece.vertices, self.detail));
+                .get_or_init(|| cuts(&piece.vertices, self.detail, &piece.material.cleavage()));
             values.extend(of(fine));
         }
         values

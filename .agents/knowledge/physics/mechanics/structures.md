@@ -17,7 +17,7 @@
 - appuis, répartis sur leur étendue, un appui distinct par face et par objet touché ;
 - efforts des fixations, répartis sur leur section.
 
-Le taux de travail est celui des formules ci-dessous, avec la **résistance du matériau** et une section rectangulaire de même aire que la coupe. Quand il dépasse le **seuil d'énergie** (ci-après, 1 pour une grande pièce), la pièce **se fend sur ce plan** en deux morceaux qui conservent masse et mouvement ; les fixations suivent le morceau qui les contient. Une section posée à plat sur le sol de part et d'autre ne fléchit pas.
+Le taux de travail est celui des formules ci-dessous, avec la **résistance du matériau** et une section rectangulaire de même aire que la coupe. Quand il dépasse le **seuil d'énergie** (ci-après, 1 pour une grande pièce), la pièce **se fend sur ce plan** en deux morceaux (davantage pour le verre trempé) qui conservent masse et mouvement ; les fixations suivent le morceau qui les contient. Une section posée à plat sur le sol de part et d'autre ne fléchit pas.
 
 **Confirmation sur le pas courant.** Les appuis sont lissés pour ne pas casser sur un tremblement du solveur, mais ce lissage retient quelques pas des forces disparues, et les replace là où la face touche maintenant : un gravat qui n'était plus pincé se fendait sous son propre poids. Une coupe n'est donc dépassée que si les appuis lissés **et** les contacts du seul pas courant la dépassent (le plus faible des deux taux, coupe par coupe ; les chocs comptent dans les deux). Choix propre au projet. Les liaisons n'ont pas cette confirmation.
 
@@ -55,7 +55,7 @@ seuil de rupture                max(1, √(6 l A / V))
 
 `V/A` est la longueur de la pièce en travers de la coupe. Le seuil dépasse 1 sous `6 l` : environ `0,49 m` pour le béton, `1,4 m` pour le calcaire, `26 cm` pour le granite, `9 cm` pour le pin et l'acier. **Les petits morceaux résistent donc davantage**, dans le sens de l'effet d'échelle.
 
-Ténacités lues : béton `0,2 à 1,4` (milieu retenu), acier `50` (nuance 4340), aluminium `14 à 28`, alliage de titane `84 à 107` MPa·√m. **Toutes les autres sont estimées** : pierres et brique `1`, bois en travers du fil `5`, alliages d'aluminium `27`, autres alliages `40`, autres métaux `30`.
+Ténacités lues : béton `0,2 à 1,4` (milieu retenu), acier `50` (nuance 4340), aluminium `14 à 28`, alliage de titane `84 à 107` MPa·√m. Verres et minéraux : verre sodocalcique `0,75` (interpolée dans la source), quartz et améthyste `1,5 ± 0,3`, grenat almandin-pyrope `1,4 ± 0,3`, rubis et saphir `2,38` (plan le plus faible, `2,38` à `4,54` selon le plan), diamant naturel `2,0`. **Toutes les autres sont estimées** : autres verres `0,75`, autres minéraux `1` (bas de l'intervalle `1` à `1,8` mesuré sur des silicates), pierres et brique `1`, bois en travers du fil `5`, alliages d'aluminium `27`, autres alliages `40`, autres métaux `30`.
 
 Limites : la répartition réelle de la contrainte n'est pas toujours une flexion uniforme (le facteur `6` varie) ; l'énergie n'est pas retirée du mouvement, la découpe n'en créant pas ; les métaux très mous (plomb, étain) deviennent presque incassables faute de modèle de pliage.
 
@@ -89,6 +89,41 @@ cisaillement 1,5 V/A + |T| / (0,208 a² c)  ≤ f_s     (a : petit côté, c : g
 | Densités des métaux | Wikipédia, densités des éléments | |
 | Fer, cuivre, aluminium, nickel, zinc, plomb, étain, argent, or, titane, tantale, tungstène, béryllium | Wikipédia, métaux recuits | |
 | **Tous les autres métaux, chêne, bronze, alliage de titane** | — | **résistance estimée** (50 MPa pour les métaux), signalée à l'écran |
+
+### Verres et minéraux
+
+Matières fragiles : **toutes sont marquées estimées**, car au mieux la traction `f_t` vient d'une source (et la compression pour la silice fondue). Le reste suit une règle : `f_c = 8 f_t` (critère de Griffith en compression) et `f_s = f_t` (rupture à la contrainte principale maximale, égale à la cission en cisaillement pur). Ces deux règles sont classiques mais **appliquées sans source consultée**.
+
+| Matière | `ρ` (kg/m³) | `f_t` (MPa) | Origine de `f_t` |
+| --- | --- | --- | --- |
+| Verre (sodocalcique, recuit) | 2530 | 41 | Wikipédia, résistance à la traction |
+| Verre trempé | 2530 | 164 | « environ quatre fois plus résistant » que le recuit (Wikipédia) |
+| Borosilicate | 2230 | 41 | **estimée**, comme le verre recuit |
+| Silice fondue | 2203 | 48,3 | Wikipédia ; compression 1100 (Wikipédia et Tydex) au lieu de la règle |
+| Obsidienne | 2400 | 41 | **estimée**, comme le verre recuit |
+| Quartz, améthyste | 2650 | 41 | module de rupture du quartz synthétique : 41 (OptoCity) ou 80 (Tydex), le plus bas retenu |
+| Rubis, saphir | 4010, 4020 | 300 | limite élastique apparente du saphir (Crystran) ; Wikipédia donne 400 à 1900 |
+| Émeraude, topaze, grenat | 2760, 3530, 4050 | 41 | **estimée**, comme le quartz : aucune mesure trouvée |
+| Diamant | 3520 | 1600 | plus basse des deux valeurs de Wikipédia (1600 et 2800) |
+| Fluorite, calcite, sel gemme | 3180, 2710, 2170 | 36,54 ; 4,83 ; 3,9 | limites élastiques apparentes (Crystran) |
+
+Densités : Wikipédia (milieu de l'intervalle pour le rubis, le saphir et la topaze ; almandin pour le grenat), Crystran pour la fluorite, la calcite et le sel.
+
+**Clivage.** Les cristaux à clivage parfait dans au moins trois directions ne se fendent que sur ces plans, à la place des plans ordinaires :
+
+| Cristal | Plans | Normales |
+| --- | --- | --- |
+| Sel gemme | cubique {001} | les 3 axes de la pièce |
+| Diamant, fluorite | octaédrique {111} | `(±1, ±1, 1)/√3`, 4 directions |
+| Calcite | rhomboédrique | 3 directions à 74° 55' l'une de l'autre, à égale distance de `z` |
+
+Les axes du cristal sont ceux de la pièce (hypothèse), et les morceaux les gardent. Le plan cède selon le taux de travail habituel, calculé sur sa section inclinée : sous une traction `σ` à l'angle `θ` de la normale, la contrainte normale est `σ cos²θ` et la cission moyenne `σ sinθ cosθ`. C'est la contrainte normale critique de la loi de Sohncke, à laquelle s'ajoute ici la limite en cisaillement ; Bradt (1997) lui préfère un critère de ténacité, que le seuil d'énergie ne reprend qu'en partie. Une poutre de fluorite ou de diamant résiste donc mieux en flexion que `f_t` seul ne le dirait (`cos²θ = 1/3`). Le quartz, le corindon et le grenat n'ont pas de clivage net. La topaze (un seul plan parfait, {001}) et l'émeraude (un plan imparfait) gardent les plans ordinaires, dont celui-là fait partie, **sans qu'il soit plus faible** : aucun rapport de résistance n'a été trouvé.
+
+**Verre trempé.** À la première fissure, la pièce entière éclate en 32 éclats au plus (chacun d'au moins 2 cm d'épaisseur), par partages successifs du plus gros morceau en travers de sa longueur. Les éclats sont en verre ordinaire, la trempe étant perdue, et les fixations de la pièce cèdent. Nombre et taille sont un compromis de coût propre au projet : un vrai vitrage donne des milliers de morceaux de la taille d'un ongle. L'énergie des contraintes internes n'est pas libérée en mouvement.
+
+**Affichage.** Opacité par matière, choisie à l'œil : ni réfraction, ni reflet, ni absorption selon l'épaisseur.
+
+Limites propres : hors clivage, cristaux traités comme **isotropes** ; section inclinée assimilée à un rectangle de même aire, donc flexion approchée sur un plan de clivage (erreur non mesurée) ; résistance d'un petit échantillon appliquée à des blocs de toute taille, alors qu'elle baisse avec les défauts. Fixations : posé ou collé seulement (choix du projet : pas de scellement ni de monture).
 
 Mercure, francium et astate sont absents (liquide ou données incertaines). Gallium et césium fondent près de la température ambiante : l'effet de la température n'existe pas encore. Les densités des pierres autres que le marbre et le béton sont des valeurs usuelles non sourcées.
 
@@ -128,6 +163,7 @@ Consultées le 28 novembre 2026.
 
 - [Engineering ToolBox — compression et traction](https://www.engineeringtoolbox.com/compression-tension-strength-d_1352.html), [pierres](https://www.engineeringtoolbox.com/stone-masonry-strength-d_1833.html), [bois](https://www.engineeringtoolbox.com/timber-mechanical-properties-d_1789.html).
 - Wikipédia : [résistance à la traction](https://en.wikipedia.org/wiki/Ultimate_tensile_strength), [densités des éléments](https://en.wikipedia.org/wiki/Densities_of_the_elements_(data_page)), [cisaillement](https://en.wikipedia.org/wiki/Shear_strength), [boulons et vis](https://en.wikipedia.org/wiki/Screw#Mechanical_classifications), [mortier](https://en.wikipedia.org/wiki/Mortar_(masonry)), [soudage à l'électrode](https://en.wikipedia.org/wiki/Shielded_metal_arc_welding), [colle à bois](https://en.wikipedia.org/wiki/Wood_glue).
+- Verres et minéraux, consultées le 24 décembre 2026 : Whitney, Broz et Cook (2007), [*Hardness, toughness, and modulus of some common metamorphic minerals*](https://robertfcook.org/wp-content/uploads/2023/06/whitney_p281-288_07-1.pdf), American Mineralogist 92, 281-288, tableau 1 (quartz, grenat) ; NIST, [ténacité du saphir](https://srdata.nist.gov/CeramicDataPortal/Tough/Ftgsaph) (Iwasa et Ueno 1981, repris de seconde main) ; Crystran, [saphir](https://www.crystran.com/optical-materials/sapphire-al2o3), [fluorite](https://www.crystran.com/optical-materials/calcium-fluoride-caf2), [calcite](https://www.crystran.com/optical-materials/calcite-caco3), [sel](https://www.crystran.com/optical-materials/sodium-chloride-nacl) ; Wikipédia : [diamant](https://en.wikipedia.org/wiki/Material_properties_of_diamond), [silice fondue](https://en.wikipedia.org/wiki/Fused_quartz), [verre trempé](https://en.wikipedia.org/wiki/Tempered_glass), [verre sodocalcique](https://en.wikipedia.org/wiki/Soda%E2%80%93lime_glass), [borosilicate](https://en.wikipedia.org/wiki/Borosilicate_glass) et l'article de chaque minéral ; [clivage](https://en.wikipedia.org/wiki/Cleavage_(crystal)) ; quartz : [Tydex](https://www.tydexoptics.com/materials1/for_transmission_optics/crystal_quartz/), [OptoCity](http://www.optocity.com/Quartz.htm) ; silice : [Tydex](https://www.tydexoptics.com/materials1/for_transmission_optics/fused_silica/) ; Bradt (1997), [*Cleavage of ceramic and mineral single crystals*](https://www.osti.gov/biblio/293153-cleavage-ceramic-mineral-single-crystals), résumé seulement. Loi de Sohncke : énoncé vu dans un résumé de recherche ([Nature, 1956](https://www.nature.com/articles/178536a0)), article **non ouvert** (accès refusé). Broz, Cook et Whitney (2006), sur l'échelle de Mohs, n'a pas pu être ouvert : il donnerait la topaze, la fluorite et la calcite.
 - [Annexe nationale chypriote de l'EN 1996-1-1](https://moi.gov.cy/MOI/moiup/moi.nsf/All/05FE06BB537676ACC22585A100430DF8/$file/Cyprus_National_Annex_To_CYS_EN_1996-1-1_2005A1_2012_.pdf), non lue directement.
 
 - Wikipédia : [ténacité](https://en.wikipedia.org/wiki/Fracture_toughness) (tableau des `K_Ic`), [mécanique de la rupture](https://en.wikipedia.org/wiki/Fracture_mechanics) (`G = K²/E` en contrainte plane).

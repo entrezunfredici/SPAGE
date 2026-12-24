@@ -402,11 +402,18 @@ fn a_beam_on_two_supports_carries_its_own_weight_as_in_statics() {
 
 #[test]
 fn a_loaded_stone_beam_snaps_in_the_middle_and_a_steel_one_holds() {
-    for (material, snaps) in [("GRANITE", true), ("ACIER", false)] {
+    for (material, snaps) in [
+        ("GRANITE", true),
+        ("ACIER", false),
+        ("SEL GEMME", true),
+        ("VERRE", false),
+        ("RUBIS", false),
+    ] {
         let (mut world, beam) = bridge(material);
         world.run(120);
         // Bloc d'acier de 500 kg au milieu : environ 7 MPa en traction, pour
-        // 4,8 MPa de granite et 400 MPa d'acier.
+        // 4,8 MPa de granite, 3,9 de sel, 41 de verre, 300 de rubis et
+        // 400 d'acier.
         world.block(
             DVec3::new(0.0, 0.0, 0.503),
             DVec3::splat(0.2),
@@ -418,7 +425,9 @@ fn a_loaded_stone_beam_snaps_in_the_middle_and_a_steel_one_holds() {
         assert_eq!(fracture.is_some(), snaps, "{material}");
         if let Some(fracture) = fracture {
             // Au milieu, en deux moitiés.
-            let [a, b] = &fracture.fragments;
+            let [a, b] = fracture.fragments.as_slice() else {
+                panic!("{} morceaux", fracture.fragments.len());
+            };
             assert!((a.volume - b.volume).abs() <= 0.3 * (a.volume + b.volume));
             assert!((a.volume + b.volume - 1.8 * 0.2 * 0.1).abs() <= 1e-9);
             assert!(world.structures.pose(&world.simulation, beam).is_none());
@@ -452,9 +461,15 @@ fn a_slab_lying_flat_is_not_broken_by_a_weight() {
 }
 
 #[test]
-fn a_dropped_stone_slab_breaks() {
+fn a_dropped_stone_or_glass_slab_breaks() {
+    for material in ["CALCAIRE", "VERRE"] {
+        a_dropped_slab_breaks(material);
+    }
+}
+
+fn a_dropped_slab_breaks(material: &str) {
     let mut world = World::new();
-    // Dalle de calcaire lâchée de 8 m sur une cale placée en son milieu.
+    // Dalle lâchée de 8 m sur une cale placée en son milieu.
     world.block(
         DVec3::new(0.0, 0.0, 0.101),
         DVec3::new(0.1, 0.3, 0.1),
@@ -464,7 +479,7 @@ fn a_dropped_stone_slab_breaks() {
     let slab = world.block(
         DVec3::new(0.0, 0.0, 8.0),
         DVec3::new(0.9, 0.2, 0.05),
-        "CALCAIRE",
+        material,
         Fixing::Resting,
     );
     world.run(60);
@@ -474,8 +489,86 @@ fn a_dropped_stone_slab_breaks() {
     world.run(240);
     assert!(
         world.fractures.iter().any(|f| f.part == slab),
-        "la dalle n'a pas cassé"
+        "la dalle n'a pas cassé : {material}"
     );
+}
+
+#[test]
+fn a_broken_tempered_pane_shatters_into_annealed_shards() {
+    // Vitre sur deux cales, avec un bloc de bois collé près d'un bout.
+    let (mut world, pane) = bridge("VERRE TREMPE");
+    world.block(
+        DVec3::new(0.7, 0.0, 0.353),
+        DVec3::splat(0.05),
+        "PIN",
+        Fixing::Glue,
+    );
+    world.run(60);
+    assert!(world.fractures.is_empty(), "{:?}", world.fractures);
+    assert_eq!(world.structures.joints(), 1);
+    throw_down(&mut world, DVec3::new(0.0, 0.0, 1.0), 80.0);
+    world.run(10);
+    let fracture = world
+        .fractures
+        .iter()
+        .find(|f| f.part == pane)
+        .expect("la vitre devait éclater");
+    assert_eq!(fracture.fragments.len(), 32);
+    let volume: f64 = fracture.fragments.iter().map(|f| f.volume).sum();
+    assert!((volume - 1.8 * 0.2 * 0.1).abs() <= 1e-9);
+    for shard in &fracture.fragments {
+        // Un éclat a pu se refendre depuis.
+        if let Some(material) = world.structures.material(shard.id) {
+            assert_eq!(material.name, "VERRE");
+        }
+    }
+    assert_eq!(world.structures.joints(), 0);
+}
+
+/// Bille d'acier de 20 cm de diamètre lancée vers le bas.
+fn throw_down(world: &mut World, from: DVec3, speed: f64) {
+    let ball = Sphere::new(0.1).unwrap();
+    let steel = Material::named("ACIER").unwrap();
+    let mass = steel.density * ball.volume().unwrap();
+    world
+        .structures
+        .add(
+            &mut world.simulation,
+            Placed {
+                shape: Arc::new(ball),
+                position: from,
+                orientation: DQuat::IDENTITY,
+                velocity: DVec3::NEG_Z * speed,
+                material: steel,
+                mass,
+                vertices: Vec::new(),
+            },
+            &[],
+            Fixing::Resting,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_struck_fluorite_slab_breaks_on_its_octahedral_planes() {
+    let (mut world, slab) = bridge("FLUORITE");
+    world.run(60);
+    throw_down(&mut world, DVec3::new(0.0, 0.0, 1.0), 80.0);
+    world.run(10);
+    let fracture = world
+        .fractures
+        .iter()
+        .find(|f| f.part == slab)
+        .expect("la dalle devait se cliver");
+    // La face créée n'est parallèle à aucune face du pavé : les sommets d'un
+    // morceau n'ont plus seulement deux hauteurs selon chaque axe.
+    let [piece, _] = fracture.fragments.as_slice() else {
+        panic!("deux morceaux attendus");
+    };
+    let mut xs: Vec<f64> = piece.vertices.iter().map(|v| v.x).collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    assert!(xs.len() > 2, "{xs:?}");
 }
 
 // ---- Mur frappé (V0.5) ----

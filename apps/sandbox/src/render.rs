@@ -54,6 +54,10 @@ const CHECKER: f32 = 1.0;
 const FLAT: f32 = 2.0;
 const GHOST: f32 = 3.0;
 
+fn opaque(body: &Drawn) -> bool {
+    body.visual.opacity >= 1.0
+}
+
 /// Maillages connus, dans l'ordre des tampons ; le sol vient après.
 fn kinds() -> Vec<Mesh> {
     let mut kinds = vec![Mesh::Cube, Mesh::Sphere, Mesh::Cylinder];
@@ -74,6 +78,8 @@ pub struct Frame<'a> {
 
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    /// Corps transparents : mélange, sans écrire la profondeur.
+    clear: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     bind: wgpu::BindGroup,
     /// Les formes de [`kinds`], puis le sol.
@@ -184,47 +190,56 @@ impl Renderer {
         let instance_attributes = wgpu::vertex_attr_array![
             2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scène"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &vertex_attributes,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<Instance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &instance_attributes,
-                    }),
-                ],
-            },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let plain = [Some(format.into())];
+        let blended = [Some(wgpu::ColorTargetState {
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            ..format.into()
+        })];
+        let build = |transparent: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scène"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &vertex_attributes,
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: size_of::<Instance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &instance_attributes,
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(!transparent),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fragment"),
+                    compilation_options: Default::default(),
+                    targets: if transparent { &blended } else { &plain },
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = build(false);
+        let clear = build(true);
 
         let screen = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("écran"),
@@ -272,6 +287,7 @@ impl Renderer {
         let instances = instance_buffer(device, FIRST_INSTANCES);
         Self {
             pipeline,
+            clear,
             globals,
             bind,
             meshes,
@@ -341,7 +357,7 @@ impl Renderer {
                 frame
                     .bodies
                     .iter()
-                    .filter(|body| body.visual.mesh == kind)
+                    .filter(|body| body.visual.mesh == kind && opaque(body))
                     .map(|body| instance(model(body), body.visual.color, LIT)),
             );
             if let Some(ghost) = frame.ghost.filter(|g| g.visual.mesh == kind) {
@@ -353,6 +369,7 @@ impl Renderer {
         let mut pieces = Vec::new();
         for body in frame.bodies {
             if let Mesh::Fragment(number) = body.visual.mesh
+                && opaque(body)
                 && let Some((_, geometry)) = self.fragments.get(&number)
             {
                 pieces.push((geometry, instances.len() as u32));
@@ -362,6 +379,35 @@ impl Renderer {
         let ground = instances.len() as u32;
         instances.push(instance(Mat4::IDENTITY, [0.42, 0.47, 0.36], CHECKER));
         ranges.push((ground, ground + 1));
+        // Les corps transparents en dernier, du plus loin au plus proche, pour que
+        // les couleurs se mélangent dans l'ordre. Le tri porte sur les centres :
+        // il peut se tromper entre deux grandes pièces qui s'imbriquent.
+        let mut through: Vec<(f32, &Drawn)> = frame
+            .bodies
+            .iter()
+            .filter(|body| !opaque(body))
+            .map(|body| {
+                let depth = (frame.view_projection * body.position.as_vec3().extend(1.0)).w;
+                (depth, body)
+            })
+            .collect();
+        through.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let kinds = kinds();
+        let mut glazed = Vec::new();
+        for (_, body) in through {
+            let geometry = match body.visual.mesh {
+                Mesh::Fragment(number) => self.fragments.get(&number).map(|(_, g)| g),
+                mesh => kinds
+                    .iter()
+                    .position(|&kind| kind == mesh)
+                    .map(|index| &self.meshes[index]),
+            };
+            if let Some(geometry) = geometry {
+                glazed.push((geometry, instances.len() as u32));
+                let look = body.visual;
+                instances.push(instance(model(body), look.color, -look.opacity));
+            }
+        }
         let needed = instances.len() as u64;
         if needed * size_of::<Instance>() as u64 > self.instances.size() {
             self.instances = instance_buffer(device, needed.next_power_of_two());
@@ -401,6 +447,11 @@ impl Renderer {
                 }
             }
             for (geometry, index) in pieces {
+                pass.set_vertex_buffer(0, geometry.buffer.slice(..));
+                pass.draw(0..geometry.count, index..index + 1);
+            }
+            pass.set_pipeline(&self.clear);
+            for (geometry, index) in glazed {
                 pass.set_vertex_buffer(0, geometry.buffer.slice(..));
                 pass.draw(0..geometry.count, index..index + 1);
             }

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use engine_core::{DQuat, DVec3};
-use physics_structures::PartId;
+use physics_structures::{Material, PartId};
 
 use crate::build::Mesh;
 use crate::mesh::Vertex;
@@ -105,8 +105,10 @@ impl Recording {
 }
 
 /// En-tête d'un fichier de relecture, version comprise.
-const MAGIC: &[u8] = b"SPAGE REPLAY 2\n";
-/// Version 1 : sans opacité, encore lisible.
+const MAGIC: &[u8] = b"SPAGE REPLAY 3\n";
+/// Version 2 : sans matière, encore lisible.
+const UNNAMED: &[u8; MAGIC.len()] = b"SPAGE REPLAY 2\n";
+/// Version 1 : sans matière ni opacité, encore lisible.
 const OPAQUE: &[u8; MAGIC.len()] = b"SPAGE REPLAY 1\n";
 
 fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
@@ -133,6 +135,19 @@ fn get_floats<const N: usize>(input: &mut impl Read) -> io::Result<[f32; N]> {
         *value = f32::from_le_bytes(bytes);
     }
     Ok(values)
+}
+
+/// Matière nommée ; aucune si le nom est vide ou absent de la table.
+fn get_material(input: &mut impl Read) -> io::Result<Option<&'static Material>> {
+    let mut name = Vec::new();
+    let length = get_u64(input)?;
+    // Une longueur aberrante lit au plus ce que contient le fichier.
+    if input.take(length).read_to_end(&mut name)? as u64 != length {
+        return Err(unknown());
+    }
+    Ok(Material::named(
+        std::str::from_utf8(&name).map_err(|_| unknown())?,
+    ))
 }
 
 fn unknown() -> io::Error {
@@ -183,6 +198,9 @@ impl Recording {
             put_floats(out, &visual.scale.as_vec3().to_array())?;
             put_floats(out, &visual.color)?;
             put_floats(out, &[visual.opacity])?;
+            let name = visual.material.map_or("", |material| material.name);
+            put_u64(out, name.len() as u64)?;
+            out.write_all(name.as_bytes())?;
         }
         put_u64(out, self.meshes.len() as u64)?;
         for (&number, mesh) in &self.meshes {
@@ -208,7 +226,8 @@ impl Recording {
         let mut magic = [0; MAGIC.len()];
         input.read_exact(&mut magic)?;
         let opaque = magic == *OPAQUE;
-        if magic != MAGIC && !opaque {
+        let unnamed = opaque || magic == *UNNAMED;
+        if magic != MAGIC && !unnamed {
             return Err(unknown());
         }
         let mut recording = Self::default();
@@ -218,12 +237,14 @@ impl Recording {
             let [x, y, z] = get_floats::<3>(input)?.map(f64::from);
             let color = get_floats(input)?;
             let [opacity] = if opaque { [1.0] } else { get_floats(input)? };
+            let material = if unnamed { None } else { get_material(input)? };
             let scale = DVec3::new(x, y, z);
             let visual = Visual {
                 mesh,
                 scale,
                 color,
                 opacity,
+                material,
             };
             recording.looks.insert(part, visual);
         }
@@ -372,13 +393,14 @@ mod tests {
     }
 
     #[test]
-    fn opacity_is_kept_and_files_without_it_are_opaque() {
+    fn looks_are_kept_and_older_files_are_still_read() {
         let mut recording = Recording::default();
         let look = Visual {
             mesh: Mesh::Cube,
             scale: DVec3::ONE,
             color: [0.1, 0.2, 0.3],
             opacity: 0.35,
+            material: Material::named("DIAMANT"),
         };
         recording.looks.insert(PartId::from_index(7), look);
         let mut bytes = Vec::new();
@@ -387,9 +409,16 @@ mod tests {
             let recording = Recording::read(&mut &bytes[..]).unwrap();
             recording.looks[&PartId::from_index(7)]
         };
+        let name = |look: Visual| look.material.map(|m| m.name);
         assert_eq!(read(&bytes).opacity, 0.35);
-        // Le même en version 1 : l'opacité suit en-tête, nombre, trois entiers,
-        // échelle et couleur.
+        assert_eq!(name(read(&bytes)), Some("DIAMANT"));
+        // Le même en version 2 : le nom suit en-tête, nombre, trois entiers, échelle,
+        // couleur et opacité.
+        bytes[..MAGIC.len()].copy_from_slice(UNNAMED);
+        let at = MAGIC.len() + 8 + 3 * 8 + 7 * 4;
+        bytes.drain(at..at + 8 + "DIAMANT".len());
+        assert_eq!((read(&bytes).opacity, name(read(&bytes))), (0.35, None));
+        // Et en version 1, sans l'opacité.
         bytes[..MAGIC.len()].copy_from_slice(OPAQUE);
         let at = MAGIC.len() + 8 + 3 * 8 + 6 * 4;
         bytes.drain(at..at + 4);

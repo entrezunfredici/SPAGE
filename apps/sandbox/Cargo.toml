@@ -11,6 +11,7 @@ engine-core.workspace = true
 physics-dynamics.workspace = true
 physics-structures = { path = "../../crates/physics-structures" }
 physics-deformable = { path = "../../crates/physics-deformable" }
+physics-optics = { path = "../../crates/physics-optics" }
 physics-coupling = { path = "../../crates/physics-coupling" }
 glam.workspace = true
 wgpu = "30"

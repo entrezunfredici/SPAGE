@@ -1,5 +1,7 @@
 struct Globals {
     view_projection: mat4x4<f32>,
+    // Direction unitaire vers le soleil.
+    sun: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -47,7 +49,7 @@ fn vertex(input: Input) -> Output {
 
 @fragment
 fn fragment(input: Output) -> @location(0) vec4<f32> {
-    let light = normalize(vec3<f32>(-0.4, -0.6, 0.7));
+    let light = globals.sun.xyz;
     let diffuse = max(dot(normalize(input.normal), light), 0.0);
     // Les couleurs sont données en sRVB ; l'éclairage se calcule en linéaire.
     var color = pow(input.color.rgb, vec3<f32>(2.2));

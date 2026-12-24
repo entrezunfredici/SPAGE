@@ -10,7 +10,7 @@ use engine_core::{
     Sphere,
 };
 use physics_optics::{
-    Emitter, OpticsError, Outcome, Report, Scene, Source, Spectral, Spectrum, Surface,
+    Emitter, OpticsError, Outcome, Report, Scene, Sky, Source, Spectral, Spectrum, Sun, Surface,
     blackbody_exitance, blackbody_radiance,
 };
 
@@ -393,10 +393,13 @@ fn everything_at_the_same_temperature_looks_the_same() {
     }
     let expected = blackbody_radiance(GREEN, temperature);
     for x in [0.0, 0.7, 2.5, 3.3, 5.0] {
-        let sky = |_, wavelength| blackbody_radiance(wavelength, temperature);
+        let sky = Sky {
+            glow: |_, wavelength| blackbody_radiance(wavelength, temperature),
+            sun: None,
+        };
         let origin = DVec3::new(x, 0.0, 5.0);
         let seen = scene
-            .radiance(origin, DVec3::new(0.01, 0.0, -1.0), GREEN, 500, 3, sky)
+            .radiance(origin, DVec3::new(0.01, 0.0, -1.0), GREEN, 500, 3, &sky)
             .unwrap();
         assert!((seen / expected - 1.0).abs() < 1e-12);
     }
@@ -416,13 +419,200 @@ fn a_lamp_seen_on_a_matte_ground_has_the_known_brightness() {
         .unwrap();
     scene.set_temperature(lamp, temperature).unwrap();
     let origin = DVec3::new(4.0, 0.0, 1.0);
+    let dark = Sky {
+        glow: |_, _| 0.0,
+        sun: None,
+    };
     let seen = scene
-        .radiance(origin, -origin, GREEN, PACKETS, 5, |_, _| 0.0)
+        .radiance(origin, -origin, GREEN, PACKETS, 5, &dark)
         .unwrap();
     same_share(
         "lampe sur sol mat",
         seen / blackbody_radiance(GREEN, temperature),
         albedo * (radius / height).powi(2),
+    );
+}
+
+#[test]
+fn the_sun_lights_a_matte_ground_by_its_height() {
+    // Disque de demi-angle a, entièrement au-dessus de l'horizon :
+    // E = π L sin² a cos θ, luminance renvoyée ρ E / π.
+    let mut scene = space();
+    let ground = Plane::new(DVec3::Z).unwrap();
+    scene
+        .add(&ground, DVec3::ZERO, UPRIGHT, matte(0.6))
+        .unwrap();
+    let toward = DVec3::new(0.6, 0.0, 0.8);
+    for half_angle in [4.65e-3, 0.3f64] {
+        let sky = Sky {
+            glow: |_, _| 0.0,
+            sun: Some(Sun::new(toward, half_angle, Spectral::constant(50.0)).unwrap()),
+        };
+        let seen = scene
+            .radiance(
+                DVec3::Z,
+                DVec3::new(1.0, 1.0, -1.0),
+                GREEN,
+                PACKETS,
+                9,
+                &sky,
+            )
+            .unwrap();
+        let expected = 0.6 * 50.0 * half_angle.sin().powi(2) * 0.8;
+        println!("soleil : {}", seen / expected);
+        assert!((seen / expected - 1.0).abs() < 2e-3);
+    }
+}
+
+#[test]
+fn aiming_at_the_sun_gives_the_same_light_as_finding_it_by_chance() {
+    // Boule de verre, boule mate et sol sous un large soleil : ombres, foyers et
+    // reflets compris. Référence : le même disque mis dans le ciel, sans visée.
+    let mut scene = space();
+    let ground = Plane::new(DVec3::Z).unwrap();
+    scene
+        .add(&ground, DVec3::ZERO, UPRIGHT, matte(0.7))
+        .unwrap();
+    scene
+        .add(&sphere(0.5), 0.6 * DVec3::Z, UPRIGHT, glass(1.5, 0.3))
+        .unwrap();
+    scene
+        .add(&sphere(0.4), DVec3::new(0.9, 0.3, 0.4), UPRIGHT, matte(0.8))
+        .unwrap();
+    let (toward, half_angle) = (DVec3::new(0.3, -0.2, 1.0).normalize(), 0.35f64);
+    let aimed = Sky {
+        glow: |_, _| 0.2,
+        sun: Some(Sun::new(toward, half_angle, Spectral::constant(5.0)).unwrap()),
+    };
+    let found = Sky {
+        glow: |d: DVec3, _| {
+            if d.dot(toward) >= half_angle.cos() {
+                5.2
+            } else {
+                0.2
+            }
+        },
+        sun: None,
+    };
+    let eye = DVec3::new(0.5, -4.0, 2.0);
+    // Sous le verre, à l'ombre de la boule mate, sur celle-ci, à travers le verre.
+    for target in [
+        DVec3::new(-0.1, -0.1, 0.0),
+        DVec3::new(0.7, 0.4, 0.0),
+        DVec3::new(0.9, 0.0, 0.4),
+        DVec3::new(0.1, 0.0, 0.6),
+    ] {
+        let look = |seed| {
+            let ray = (eye, target - eye);
+            (
+                scene
+                    .radiance(ray.0, ray.1, GREEN, 40_000, seed, &aimed)
+                    .unwrap(),
+                scene
+                    .radiance(ray.0, ray.1, GREEN, 40_000, seed + 100, &found)
+                    .unwrap(),
+            )
+        };
+        let runs = Compute::new().map_from(2, 8, |run| look(run as u64));
+        let mean = |pick: fn(&(f64, f64)) -> f64| runs.iter().map(pick).sum::<f64>() / 8.0;
+        let (a, b) = (mean(|r| r.0), mean(|r| r.1));
+        // Écart type de la moyenne des écarts, estimé sur les huit essais.
+        let spread = runs
+            .iter()
+            .map(|r| (r.0 - r.1 - (a - b)).powi(2))
+            .sum::<f64>();
+        let sigma = (spread / 7.0 / 8.0).sqrt();
+        println!("visé {a:.4}, au hasard {b:.4}, σ {sigma:.1e}");
+        assert!((a - b).abs() < 5.0 * sigma.max(1e-3 * b));
+    }
+}
+
+/// Triangles d'un pavé, sommets dans le sens direct vu de l'extérieur.
+fn box_mesh(half: DVec3, offset: DVec3) -> Vec<[DVec3; 3]> {
+    let points: Vec<DVec3> = (0..8)
+        .map(|i| {
+            let sign = |bit: i32| if i & bit == 0 { -1.0 } else { 1.0 };
+            half * DVec3::new(sign(1), sign(2), sign(4))
+        })
+        .collect();
+    engine_core::convex_triangles(&points)
+        .into_iter()
+        .map(|t| t.map(|p| p + offset))
+        .collect()
+}
+
+#[test]
+fn a_mesh_acts_like_the_shape_it_describes() {
+    let half = DVec3::new(0.5, 0.6, 0.2);
+    let source = Source::new(
+        Emitter::Beam {
+            origin: DVec3::new(-0.6, 0.1, 2.0),
+            direction: DVec3::new(0.3, 0.0, -1.0),
+            radius: 0.8,
+        },
+        1.0,
+        Spectrum::Monochromatic(GREEN),
+    )
+    .unwrap();
+    let turn = DQuat::from_rotation_y(0.2);
+    let mut solid = space();
+    solid
+        .add(
+            &block(half.x, half.y, half.z),
+            DVec3::ZERO,
+            turn,
+            glass(1.5, 2.0),
+        )
+        .unwrap();
+    let expected = light(&solid, &source).absorbed[0];
+    let mut convex = space();
+    convex
+        .add_mesh(
+            &box_mesh(half, DVec3::ZERO),
+            DVec3::ZERO,
+            turn,
+            glass(1.5, 2.0),
+        )
+        .unwrap();
+    same_share(
+        "pavé en triangles",
+        light(&convex, &source).absorbed[0],
+        expected,
+    );
+
+    // Non convexe : deux blocs séparés dans un seul maillage, un rayon les traverse.
+    let mut pair = box_mesh(half, DVec3::Z * 0.5);
+    pair.extend(box_mesh(half, -DVec3::Z * 0.5));
+    let mut apart = space();
+    apart
+        .add_mesh(&pair, DVec3::ZERO, UPRIGHT, glass(1.5, 1.0))
+        .unwrap();
+    let mut ray = (DVec3::new(0.1, 0.17, 3.0), -DVec3::Z);
+    let mut heights = Vec::new();
+    while let Some(crossing) = apart.crossing(ray.0, ray.1) {
+        ray.0 = crossing.point;
+        heights.push(crossing.point.z);
+    }
+    let expected = [0.7, 0.3, -0.3, -0.7];
+    assert_eq!(heights.len(), 4);
+    assert!(
+        heights
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 1e-12)
+    );
+
+    // Tourné vers l'intérieur, ou sans volume : refusé.
+    let inside_out: Vec<_> = pair.iter().map(|&[a, b, c]| [a, c, b]).collect();
+    assert!(
+        space()
+            .add_mesh(&inside_out, DVec3::ZERO, UPRIGHT, matte(0.5))
+            .is_err()
+    );
+    assert!(
+        space()
+            .add_mesh(&[], DVec3::ZERO, UPRIGHT, matte(0.5))
+            .is_err()
     );
 }
 

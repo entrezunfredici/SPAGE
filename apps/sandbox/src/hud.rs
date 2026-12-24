@@ -222,6 +222,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
                 "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
                 "T: ECRIRE LES DIMENSIONS   C: DESSINER UNE FORME",
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
+                "I: PHOTO, LA LUMIERE CALCULEE RAYON PAR RAYON",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
                 "1 2 3 4 5: SCENES",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
@@ -286,6 +287,18 @@ mod tests {
             }
             playback.playing = false;
             playback.faster(-3);
+        }
+    }
+
+    #[test]
+    fn every_character_of_the_photo_has_a_glyph() {
+        let scene = Scene::new(Kind::Site).unwrap().view();
+        let camera = crate::camera::Camera::new();
+        let compute = engine_core::Compute::serial();
+        let photo =
+            crate::photo::Photo::new(&[], scene.fragments(), &camera, (2, 2), compute).unwrap();
+        for c in photo.lines().join("").chars() {
+            assert!(c == ' ' || glyph(c) != [0; 7], "{c:?}");
         }
     }
 

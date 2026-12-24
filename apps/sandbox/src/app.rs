@@ -24,11 +24,12 @@ use crate::hud;
 use crate::menu::{Menu, Outcome, Page};
 use crate::mesh::Vertex;
 use crate::outline::Drawing;
+use crate::photo::Photo;
 use crate::physics::{Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
 use crate::replay::{Playback, Recording};
-use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View};
+use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View, compute};
 use crate::settings::{Play, Precision, Settings};
 use crate::sizes::Sizes;
 use crate::storage::{self, Saved, Scenario};
@@ -82,6 +83,8 @@ struct Graphics {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
+    /// Une photo remplace la scène.
+    photo: bool,
 }
 
 impl Graphics {
@@ -117,6 +120,7 @@ impl Graphics {
             queue,
             config,
             renderer,
+            photo: false,
         })
     }
 
@@ -126,6 +130,17 @@ impl Graphics {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
             self.renderer.resize(&self.device, width, height);
+        }
+    }
+
+    /// Montre cette photo à la place de la scène, ou la scène.
+    fn show(&mut self, photo: Option<&mut Photo>) {
+        self.photo = photo.is_some();
+        if let Some(photo) = photo
+            && let Some(pixels) = photo.take()
+        {
+            self.renderer
+                .set_photo(&self.device, &self.queue, &pixels, photo.size());
         }
     }
 
@@ -160,9 +175,11 @@ impl Graphics {
         quads.extend(drawing.into_iter().flat_map(|d| d.quads(width, height)));
         let content = Frame {
             view_projection: camera.view_projection(width / height),
+            eye: camera.eye,
             bodies,
             ghost,
             quads: &quads,
+            photo: self.photo,
             size,
         };
         self.renderer
@@ -206,6 +223,10 @@ struct App {
     playback: Option<Playback>,
     /// Relecture ouverte d'un fichier ; sinon on relit le calcul en cours.
     opened: Option<Recording>,
+    /// Photo affichée : la simulation attend, la caméra ne bouge pas.
+    photo: Option<Photo>,
+    /// Photo demandée, à commencer avec les corps de la prochaine image.
+    shoot: bool,
     /// Le joueur a un corps qui pousse ; sinon la caméra traverse tout.
     solid: bool,
     keys: HashSet<KeyCode>,
@@ -550,7 +571,7 @@ impl App {
 
         // Le laboratoire calcule aussi vite qu'il peut, sans suivre l'horloge.
         if self.settings.play == Play::Lab {
-            let steps = if self.paused || self.menu.is_some() {
+            let steps = if self.paused || self.menu.is_some() || self.photo.is_some() {
                 0
             } else {
                 LAB_STEPS
@@ -575,7 +596,7 @@ impl App {
         let elapsed = (now - self.last).as_secs_f64().min(0.1);
         self.last = now;
 
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.photo.is_some() {
             // Les demandes en attente (scène neuve, précision) s'exécutent ; le
             // temps ne s'écoule pas.
             self.pending = 0.0;
@@ -648,6 +669,10 @@ impl App {
             self.menu_key(event_loop, key);
             return;
         }
+        if self.photo.is_some() {
+            self.photo_key(key);
+            return;
+        }
         if self.playback.is_some() {
             self.replay_key(key);
             return;
@@ -698,6 +723,7 @@ impl App {
                 self.message.clear();
                 self.sizes = Some(Sizes::new(&self.brush));
             }
+            KeyCode::KeyI => self.shoot = true,
             KeyCode::KeyH => self.settings.help = !self.settings.help,
             KeyCode::KeyX => self.settings.stress = !self.settings.stress,
             KeyCode::KeyV => {
@@ -713,6 +739,26 @@ impl App {
             KeyCode::KeyF => {
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
                 self.actions.push(Action::Throw { eye, forward });
+            }
+            _ => {}
+        }
+    }
+
+    fn photo_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::KeyI | KeyCode::Escape => self.photo = None,
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                if let Some(photo) = &mut self.photo {
+                    let (pixels, _) = photo.image();
+                    let folder = Path::new(storage::FOLDER);
+                    photo.note = match storage::save_photo(folder, &pixels, photo.size()) {
+                        Ok(file) => format!("ENREGISTRE: {}", file.to_uppercase()),
+                        Err(error) => {
+                            eprintln!("photo non enregistrée : {error}");
+                            "ECHEC DE L ENREGISTREMENT".into()
+                        }
+                    };
+                }
             }
             _ => {}
         }
@@ -834,12 +880,16 @@ impl App {
             KeyCode::Comma => playback.nudge(1, length),
             KeyCode::Digit0 | KeyCode::Home => playback.time = 0.0,
             KeyCode::KeyO => self.open(Page::Settings),
+            KeyCode::KeyI => self.shoot = true,
             _ => {}
         }
     }
 
     /// Molette : choisit la fixation, le mode (Tab maintenu) ou le réglage.
     fn wheel(&mut self, notches: i32) {
+        if self.photo.is_some() {
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             menu.move_by(-notches);
         } else if let Some(playback) = &mut self.playback {
@@ -859,6 +909,9 @@ impl App {
     }
 
     fn click(&mut self, event_loop: &ActiveEventLoop, button: MouseButton) {
+        if self.photo.is_some() {
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             if menu.point(hud::line_at(self.cursor.1 as f32)) {
                 let outcome = match button {
@@ -1046,14 +1099,36 @@ impl ApplicationHandler for App {
                         self.view.fragments(),
                     ),
                 };
+                // Une fenêtre redimensionnée demande une photo à sa nouvelle taille.
+                if let (Some(photo), Some(graphics)) = (&self.photo, &self.graphics) {
+                    self.shoot |= photo.size() != (graphics.config.width, graphics.config.height);
+                }
+                if std::mem::take(&mut self.shoot)
+                    && let Some(graphics) = &self.graphics
+                {
+                    let size = (graphics.config.width, graphics.config.height);
+                    // L'ancienne d'abord : elle occupe les mêmes fils.
+                    self.photo = None;
+                    match Photo::new(&bodies, fragments, &self.camera, size, compute()) {
+                        Ok(photo) => self.photo = Some(photo),
+                        Err(error) => eprintln!("photo impossible : {error}"),
+                    }
+                }
+                let lines = match &self.photo {
+                    Some(photo) => photo.lines(),
+                    None => lines,
+                };
                 if ghost.is_some() {
                     bodies.extend(self.placing.as_ref().and_then(Pending::highlight));
                 }
                 if let Some(graphics) = &mut self.graphics {
                     let drawing = self.drawing.as_ref().filter(|_| self.menu.is_none());
-                    let aiming =
-                        self.menu.is_none() && self.playback.is_none() && drawing.is_none();
+                    let aiming = self.menu.is_none()
+                        && self.playback.is_none()
+                        && drawing.is_none()
+                        && self.photo.is_none();
                     let text = (&lines[..], aiming);
+                    graphics.show(self.photo.as_mut());
                     graphics.draw(&bodies, fragments, &self.camera, ghost, text, drawing);
                     graphics.window.request_redraw();
                 }
@@ -1070,6 +1145,7 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.captured
+            && self.photo.is_none()
         {
             self.camera.look(dx, dy);
         }
@@ -1102,6 +1178,8 @@ pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
         recording: Recording::default(),
         playback: None,
         opened: None,
+        photo: None,
+        shoot: false,
         entered: false,
         solid: true,
         keys: HashSet::new(),

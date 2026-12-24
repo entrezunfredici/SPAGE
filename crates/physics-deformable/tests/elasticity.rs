@@ -264,9 +264,17 @@ fn the_cantilever_converges_at_better_than_first_order() {
 #[test]
 #[ignore = "sonde"]
 fn probe_lateral_drift() {
-    for divisions in [2usize, 4, 6, 8] {
+    for (kind, divisions) in [2usize, 4, 6, 8]
+        .into_iter()
+        .flat_map(|d| [("kuhn", d), ("symétrique", d)])
+    {
         let size = DVec3::new(0.2, 0.2, 0.1);
-        let mesh = TetMesh::block(size, (divisions, divisions, divisions / 2)).unwrap();
+        let cells = (divisions, divisions, divisions / 2);
+        let mesh = if kind == "kuhn" {
+            TetMesh::block(size, cells).unwrap()
+        } else {
+            TetMesh::symmetric_block(size, cells).unwrap()
+        };
         let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap());
         let rest = solid.rest().to_vec();
         let mut fixed: Vec<(usize, [bool; 3])> = (0..rest.len())
@@ -312,8 +320,50 @@ fn probe_lateral_drift() {
         let (dx, dy) = (mean(&|i| x[i].x - rest[i].x), mean(&|i| x[i].y - rest[i].y));
         let dz = mean(&|i| x[i].z - rest[i].z);
         eprintln!(
-            "LATERAL div={divisions} dx={dx:.3e} dy={dy:.3e} dz={dz:.3e} rapport {:.2e}",
+            "LATERAL {kind} div={divisions} dx={dx:.3e} dy={dy:.3e} dz={dz:.3e} rapport {:.2e}",
             dx.hypot(dy) / dz.abs()
         );
     }
+}
+
+/// Un bloc chargé de façon symétrique (pression uniforme sur la face du haut, appui sans
+/// frottement) ne dérive pas latéralement sur un maillage de symétrie cubique, alors que le
+/// découpage de Kuhn dérive de `2,5e-3` de l'enfoncement (`probe_lateral_drift`).
+#[test]
+fn a_symmetric_block_does_not_drift_sideways_under_a_symmetric_load() {
+    let size = DVec3::new(0.2, 0.2, 0.1);
+    let mesh = TetMesh::symmetric_block(size, (4, 4, 2)).unwrap();
+    let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap());
+    let rest = solid.rest().to_vec();
+    let base = |i: usize| rest[i].z < 1e-12;
+    let mut fixed: Vec<(usize, [bool; 3])> = (0..rest.len())
+        .filter(|&i| base(i))
+        .map(|i| (i, [false, false, true]))
+        .collect();
+    let near =
+        |i: usize, x: f64, y: f64| (rest[i].x - x).abs() < 1e-12 && (rest[i].y - y).abs() < 1e-12;
+    for entry in &mut fixed {
+        if near(entry.0, 0.1, 0.1) {
+            entry.1 = [true, true, true];
+        }
+        if near(entry.0, 0.2, 0.1) {
+            entry.1 = [false, true, true];
+        }
+    }
+    let top: Vec<usize> = (0..rest.len())
+        .filter(|&i| (rest[i].z - 0.1).abs() < 1e-12)
+        .collect();
+    let mut loads = vec![DVec3::ZERO; rest.len()];
+    for &i in &top {
+        loads[i].z = -100.0 / top.len() as f64;
+    }
+    let x = solid.solve_static(&loads, &fixed).unwrap();
+    let mean = |f: &dyn Fn(usize) -> f64| top.iter().map(|&i| f(i)).sum::<f64>() / top.len() as f64;
+    let sink = mean(&|i| x[i].z - rest[i].z).abs();
+    let (dx, dy) = (mean(&|i| x[i].x - rest[i].x), mean(&|i| x[i].y - rest[i].y));
+    assert!(sink > 1e-4, "enfoncement absent : {sink}");
+    assert!(
+        dx.hypot(dy) <= 1e-9 * sink,
+        "dérive {dx:e}, {dy:e} pour {sink:e}"
+    );
 }

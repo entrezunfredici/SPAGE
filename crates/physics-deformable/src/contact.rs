@@ -13,6 +13,7 @@ use engine_core::Primitive;
 use glam::{DQuat, DVec3};
 
 use crate::DeformableError;
+use crate::friction::Frictional;
 use crate::mesh::TetMesh;
 use crate::rigid::RigidBody;
 use crate::solve::{Scheme, Solid, State};
@@ -1252,6 +1253,11 @@ impl Solid {
             Scheme::BackwardEuler => h,
             Scheme::Trapezoidal => 0.5 * h,
         };
+        // Frottement dans la réponse du solide (ADR 0026) quand le maillage a une factorisation
+        // directe ; sinon, la correction de vitesse par sommet.
+        let delassus = friction > 0.0 && self.friction_in_the_solve(h, scheme);
+        let mut pending: Vec<Frictional> = Vec::new();
+        let mut owners: Vec<(usize, DVec3)> = Vec::new();
         let mut impulses = vec![(DVec3::ZERO, DVec3::ZERO); motions.len()];
         let mut friction_heat = vec![0.0; n];
         for i in 0..n {
@@ -1269,7 +1275,16 @@ impl Solid {
                 push += kept;
             }
             let mut on_node = held.normal * push;
-            if friction > 0.0 {
+            if delassus {
+                let relative = next.velocities[i] - speed_of(held.surface, state.positions[i]);
+                pending.push(Frictional {
+                    nodes: vec![(i, 1.0)],
+                    normal: held.normal,
+                    limit: friction * push,
+                    velocity: relative - held.normal * relative.dot(held.normal),
+                });
+                owners.push((held.surface, next.positions[i]));
+            } else if friction > 0.0 {
                 let relative = next.velocities[i] - speed_of(held.surface, state.positions[i]);
                 let tangential = relative - held.normal * relative.dot(held.normal);
                 let speed = tangential.length();
@@ -1318,7 +1333,27 @@ impl Solid {
                     .sum();
                 let push = c.force * h;
                 let mut on_solid = c.normal * push;
-                if friction > 0.0 {
+                if delassus {
+                    let velocity: DVec3 = sample
+                        .nodes
+                        .iter()
+                        .zip(&sample.weights)
+                        .map(|(node, w)| next.velocities[*node] * *w)
+                        .sum();
+                    let relative = velocity - speed_of(c.surface, point);
+                    pending.push(Frictional {
+                        nodes: sample
+                            .nodes
+                            .iter()
+                            .copied()
+                            .zip(sample.weights.iter().copied())
+                            .collect(),
+                        normal: c.normal,
+                        limit: friction * push,
+                        velocity: relative - c.normal * relative.dot(c.normal),
+                    });
+                    owners.push((c.surface, point));
+                } else if friction > 0.0 {
                     let velocity: DVec3 = sample
                         .nodes
                         .iter()
@@ -1352,6 +1387,32 @@ impl Solid {
                 if let Some(k) = surfaces[c.surface].body {
                     impulses[k].0 -= on_solid;
                     impulses[k].1 -= (point - motions[k].end(h)).cross(on_solid);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let normals: Vec<Option<(DVec3, f64)>> = active
+                .iter()
+                .map(|a| a.map(|a| (a.normal, a.shift)))
+                .collect();
+            let extent = self
+                .mesh
+                .rest
+                .iter()
+                .map(|p| p.abs().max_element())
+                .fold(f64::MIN_POSITIVE, f64::max);
+            let noise = 1e-12 + 10.0 * self.tolerance.0 * extent / h;
+            if let Some(solved) =
+                self.solve_friction(&mut next, &pending, fixed, &normals, h, scheme, noise)?
+            {
+                for (impulse, (surface, point)) in solved.impulses.iter().zip(&owners) {
+                    if let Some(k) = surfaces[*surface].body {
+                        impulses[k].0 -= *impulse;
+                        impulses[k].1 -= (*point - motions[k].end(h)).cross(*impulse);
+                    }
+                }
+                for (total, heat) in friction_heat.iter_mut().zip(&solved.heat) {
+                    *total += heat;
                 }
             }
         }

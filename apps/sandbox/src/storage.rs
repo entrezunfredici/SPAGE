@@ -16,6 +16,7 @@ use crate::build::{Brush, FORMS, Form, MAX_SIDES, MIN_SIDES};
 use crate::outline::Outline;
 use crate::replay::Recording;
 use crate::scene::Kind;
+use crate::screenshot;
 use crate::settings::Precision;
 
 /// Dossier des sauvegardes, relatif au dossier de lancement.
@@ -271,9 +272,8 @@ pub fn list(folder: &Path) -> Vec<String> {
 }
 
 /// Crée un fichier neuf au premier numéro libre, sans rien écraser.
-fn create(folder: &Path, saved: Saved) -> io::Result<(File, PathBuf)> {
+fn create(folder: &Path, (stem, extension): (&str, &str)) -> io::Result<(File, PathBuf)> {
     fs::create_dir_all(folder)?;
-    let (stem, extension) = saved.name();
     for number in 1..10_000 {
         let path = folder.join(format!("{stem}-{number:02}.{extension}"));
         match File::create_new(&path) {
@@ -292,17 +292,28 @@ fn file_name(path: &Path) -> String {
 
 /// Écrit le scénario ; retourne le nom du fichier.
 pub fn save_scenario(folder: &Path, scenario: &Scenario) -> io::Result<String> {
-    let (mut file, path) = create(folder, Saved::Scenario)?;
+    let (mut file, path) = create(folder, Saved::Scenario.name())?;
     file.write_all(scenario.text().as_bytes())?;
     Ok(file_name(&path))
 }
 
 /// Écrit la relecture ; retourne le nom du fichier.
 pub fn save_replay(folder: &Path, recording: &Recording) -> io::Result<String> {
-    let (file, path) = create(folder, Saved::Replay)?;
+    let (file, path) = create(folder, Saved::Replay.name())?;
     let mut out = BufWriter::new(file);
     recording.write(&mut out)?;
     out.flush()?;
+    Ok(file_name(&path))
+}
+
+/// Enregistre une photo RVBA au format PNG.
+pub fn save_photo(
+    folder: &Path,
+    pixels: &[u8],
+    size: (u32, u32),
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (file, path) = create(folder, ("photo", "png"))?;
+    screenshot::write_png(file, pixels, size)?;
     Ok(file_name(&path))
 }
 

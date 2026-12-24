@@ -65,6 +65,9 @@ pub struct Solid {
     pub(crate) face_stiffness: f64,
     /// Largeur du lissage de la pénalité (m) : voir `PENALTY_SMOOTHING`.
     pub(crate) face_smoothing: f64,
+    /// `max |K_ii| / m_i` au repos (1/s²), calculé à la première demande : voir
+    /// [`Self::friction_in_the_solve`].
+    pub(crate) stiffness_per_mass: std::sync::OnceLock<f64>,
 }
 
 /// Pas de Newton (relatif à la taille) sous lequel un pas qui ne diminue plus est
@@ -115,6 +118,7 @@ impl Solid {
             samples,
             face_stiffness,
             face_smoothing,
+            stiffness_per_mass: std::sync::OnceLock::new(),
         }
     }
 
@@ -198,6 +202,33 @@ impl Solid {
         }
     }
 
+    /// Faut-il résoudre le frottement dans la réponse du solide (ADR 0026) ? Seulement si
+    /// le maillage a une factorisation directe **et** si la raideur domine l'inertie d'un
+    /// sommet : `h² max(K_ii / m_i) / c > 1` (`c = 1` en Euler implicite, `4` en trapèzes).
+    /// Sous ce seuil, la masse du sommet borne bien l'impulsion et la correction de vitesse
+    /// par sommet est juste (mousse du bac à sable) ; au-dessus, elle sous-estime le
+    /// frottement et la réponse du solide doit entrer dans le calcul.
+    pub(crate) fn friction_in_the_solve(&self, time_step: f64, scheme: Scheme) -> bool {
+        if self.direct.is_none() {
+            return false;
+        }
+        let rate = *self.stiffness_per_mass.get_or_init(|| {
+            let rotations = vec![glam::DMat3::IDENTITY; self.elements.len()];
+            let mut diagonal = vec![DVec3::ZERO; self.masses.len()];
+            self.elastic_diagonal(&rotations, &mut diagonal);
+            diagonal
+                .iter()
+                .zip(&self.masses)
+                .map(|(k, m)| k.abs().max_element() / m)
+                .fold(0.0, f64::max)
+        });
+        let coefficient = match scheme {
+            Scheme::BackwardEuler => 1.0,
+            Scheme::Trapezoidal => 4.0,
+        };
+        rate * time_step * time_step / coefficient > 1.0
+    }
+
     /// Diagonale de `K` à rotations fixées.
     fn elastic_diagonal(&self, rotations: &[glam::DMat3], out: &mut [DVec3]) {
         match &self.quadratic {
@@ -217,6 +248,85 @@ impl Solid {
                 out,
             ),
         }
+    }
+
+    /// Projection de chaque sommet, comme dans `step_constrained` : `P = D − u uᵀ`, `D` les
+    /// axes libres (hors `fixed`), `u` la normale tenue restreinte à ces axes, normée.
+    fn step_projections(
+        &self,
+        fixed: &[(usize, [bool; 3])],
+        normals: &[Option<(DVec3, f64)>],
+    ) -> Vec<glam::DMat3> {
+        let n = self.mesh.rest.len();
+        let mut free = vec![[true; 3]; n];
+        for &(node, mask) in fixed {
+            for axis in 0..3 {
+                free[node][axis] &= !mask[axis];
+            }
+        }
+        (0..n)
+            .map(|i| {
+                let mask = DVec3::new(
+                    f64::from(u8::from(free[i][0])),
+                    f64::from(u8::from(free[i][1])),
+                    f64::from(u8::from(free[i][2])),
+                );
+                let mut p = glam::DMat3::from_diagonal(mask);
+                if let Some(Some((nrm, _))) = normals.get(i) {
+                    let along = *nrm * mask;
+                    let length = along.length();
+                    if length > 1e-12 {
+                        let u = along / length;
+                        p -= glam::DMat3::from_cols(u * u.x, u * u.y, u * u.z);
+                    }
+                }
+                p
+            })
+            .collect()
+    }
+
+    /// Réponse du pas à des forces (frottement dans la résolution, ADR 0026) : factorise
+    /// `P A P` avec `A = mass_shift M + stiff_shift K` (rigidité tangente du pas, sans la
+    /// pénalité des faces), `P` les projections des sommets (axes bloqués, normales tenues).
+    /// `None` si le maillage n'a pas de factorisation directe.
+    pub(crate) fn compliance(
+        &self,
+        positions: &[DVec3],
+        fixed: &[(usize, [bool; 3])],
+        time_step: f64,
+        scheme: Scheme,
+        normals: &[Option<(DVec3, f64)>],
+    ) -> Result<Option<Compliance<'_>>, DeformableError> {
+        let Some(envelope) = &self.direct else {
+            return Ok(None);
+        };
+        let projections = self.step_projections(fixed, normals);
+        let h = time_step;
+        let (coefficient, rate, reaction_time) = match scheme {
+            Scheme::BackwardEuler => (1.0, 1.0 / h, h),
+            Scheme::Trapezoidal => (4.0, 2.0 / h, 0.5 * h),
+        };
+        let (alpha, beta) = self.damping;
+        let mass_shift = coefficient / (h * h) + alpha * rate;
+        let stiff_shift = 1.0 + beta * rate;
+        let mut scratch = vec![DVec3::ZERO; positions.len()];
+        let rotations = self.elastic_forces(positions, &mut scratch)?;
+        let blocks = self.elastic_blocks(&rotations);
+        let values = envelope.factorize(
+            &self.pattern,
+            &blocks,
+            &self.masses,
+            (mass_shift, stiff_shift),
+            &[],
+            &projections,
+        )?;
+        Ok(Some(Compliance {
+            envelope,
+            values,
+            projections,
+            rate,
+            reaction_time,
+        }))
     }
 
     /// Raideur de pénalité du contact des faces `kappa` (N/m³), `0` pour le
@@ -717,34 +827,7 @@ impl Solid {
             return Ok(None);
         };
         let n = self.mesh.rest.len();
-        let mut free = vec![[true; 3]; n];
-        for &(node, mask) in fixed {
-            for axis in 0..3 {
-                free[node][axis] &= !mask[axis];
-            }
-        }
-        // Projection de chaque sommet, comme dans `step_constrained` :
-        // `P = D − u uᵀ`, `D` les axes libres, `u` la normale tenue restreinte à
-        // ces axes, normée.
-        let projections: Vec<glam::DMat3> = (0..n)
-            .map(|i| {
-                let mask = DVec3::new(
-                    f64::from(u8::from(free[i][0])),
-                    f64::from(u8::from(free[i][1])),
-                    f64::from(u8::from(free[i][2])),
-                );
-                let mut p = glam::DMat3::from_diagonal(mask);
-                if let Some(Some((nrm, _))) = normals.get(i) {
-                    let along = *nrm * mask;
-                    let length = along.length();
-                    if length > 1e-12 {
-                        let u = along / length;
-                        p -= glam::DMat3::from_cols(u * u.x, u * u.y, u * u.z);
-                    }
-                }
-                p
-            })
-            .collect();
+        let projections = self.step_projections(fixed, normals);
         let h = time_step;
         let (coefficient, rate) = match scheme {
             Scheme::BackwardEuler => (1.0, 1.0 / h),
@@ -975,5 +1058,29 @@ impl Solid {
             }
         }
         Err(DeformableError::NotConverged("gradient conjugué"))
+    }
+}
+
+/// Réponse linéaire du pas à des forces : voir [`Solid::compliance`].
+pub(crate) struct Compliance<'a> {
+    envelope: &'a crate::direct::Envelope,
+    values: Vec<f64>,
+    projections: Vec<glam::DMat3>,
+    /// Vitesse par déplacement : `1/h` en Euler implicite, `2/h` en trapèzes.
+    pub(crate) rate: f64,
+    /// Impulsion par force sur un pas : `h` en Euler implicite, `h/2` en trapèzes.
+    pub(crate) reaction_time: f64,
+}
+
+impl Compliance<'_> {
+    /// Déplacement `P (P A P)⁻¹ P f` sous la force `f` (N, un vecteur par sommet).
+    pub(crate) fn respond(&self, force: &[DVec3]) -> Vec<DVec3> {
+        let rhs: Vec<DVec3> = force
+            .iter()
+            .zip(&self.projections)
+            .map(|(f, p)| *p * *f)
+            .collect();
+        self.envelope
+            .apply_inverse(&self.values, &self.projections, &rhs)
     }
 }

@@ -35,7 +35,7 @@ const REACH: f64 = 12.0;
 /// Politique de calcul du bac à sable : tous les cœurs sauf deux, laissés au rendu
 /// (fil principal, attente du GPU) et au système. Les scènes actuelles sont
 /// petites : la plupart des boucles restent sous les seuils de répartition.
-fn compute() -> engine_core::Compute {
+pub fn compute() -> engine_core::Compute {
     // Un seul groupe de fils pour toutes les scènes : en créer un par scène
     // multiplierait les fils (une scène par test, par chargement).
     static COMPUTE: std::sync::OnceLock<engine_core::Compute> = std::sync::OnceLock::new();
@@ -64,6 +64,8 @@ pub struct Visual {
     pub color: [f32; 3],
     /// 1 : opaque.
     pub opacity: f32,
+    /// Matière réelle, pour la photo ; aucune si la couleur a un autre sens.
+    pub material: Option<&'static Material>,
 }
 
 /// Pièce placée, prête à dessiner.
@@ -262,6 +264,7 @@ impl Pending {
                 scale: DVec3::new(a + margin, b + margin, margin),
                 color: [1.0, 0.75, 0.05],
                 opacity: 1.0,
+                material: None,
             },
         })
     }
@@ -275,6 +278,7 @@ impl Pending {
                 scale: self.model.scale,
                 color: self.brush.material.color,
                 opacity: self.brush.material.opacity(),
+                material: Some(self.brush.material),
             },
         }
     }
@@ -711,6 +715,7 @@ impl Scene {
                     scale,
                     color: spawn.color,
                     opacity: spawn.material.opacity(),
+                    material: Some(spawn.material),
                 },
                 shape,
                 hitbox: Arc::new(hitbox),
@@ -1094,6 +1099,7 @@ impl Scene {
                         scale: DVec3::ONE,
                         color: whole.visual.color,
                         opacity: whole.visual.opacity,
+                        material: whole.visual.material,
                     },
                     shape: Arc::new(ConvexHull::new(fragment.vertices)?),
                     hitbox: Arc::new(Hitbox::triangles(&triangles)),
@@ -1175,6 +1181,7 @@ impl Scene {
                     scale: DVec3::ONE,
                     color: soft.color,
                     opacity: 1.0,
+                    material: None,
                 },
             }
         });
@@ -1318,6 +1325,7 @@ impl View {
                 scale: model.scale,
                 color: brush.material.color,
                 opacity: 1.0,
+                material: Some(brush.material),
             },
         })
     }
@@ -1331,6 +1339,7 @@ impl View {
                 if stress && let Some(value) = part.stress {
                     drawn.visual.color = stress_color(value);
                     drawn.visual.opacity = 1.0;
+                    drawn.visual.material = None;
                 }
                 drawn
             })

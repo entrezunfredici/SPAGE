@@ -376,8 +376,13 @@ Voir la [fiche](../knowledge/physics/waves/geometrical-optics.md). Dans `crates/
 | Verre en deux morceaux collés, superposés ou assemblés | Bloc unique | 5 √2 σ | Respecté |
 | Tout à `1500 K`, ciel compris | Luminance `B(λ, T)` partout | `1e-12` | Respecté |
 | Lampe sphérique vue sur un sol mat | `ρ B (R/d)²` | 5 σ | `0,1249` pour `0,1250` |
+| Sol mat sous un soleil de demi-angle `a = 4,65e-3` et `0,3 rad` | `ρ L sin² a cos θ` | `2e-3` relatif | `5e-6` et `3,3e-4` |
+| Soleil visé, sol, verre et boule mate, quatre points | Même disque trouvé au hasard | 5 σ (ou `5e-3` relatif) | Respecté, 1,9 σ au plus |
+| Pavé en triangles, convexe et non convexe | Forme du moteur ; faces à `1e-12 m` | 5 σ | `0,3792` pour `0,3792` |
 | Spectre du corps noir à `5772 K`, sous 0,4, 0,7 et 2 µm | Intégrale de Planck | 5 σ | `0,1219`, `0,4882`, `0,9392` |
+| Or, argent, cuivre, aluminium, fer de face, à 610, 550 et 450 nm | Seconde mesure publiée (base refractiveindex.info) | `0,1` | Respecté |
+| Indice à 589 nm de neuf verres et cristaux | Tables de pierres ; valeurs usuelles pour les verres, la silice, le sel et le diamant | `2e-3` (corindon `8e-3`, verres `1e-2`) | Respecté |
 | Bilan de puissance de chaque éclairement | Puissance émise | `1e-12` relatif | Respecté |
 | 1, 2 et 8 fils | Mêmes valeurs | Exact | Respecté |
 
-Refusés : indice nul, absorption négative, part réfléchie hors de `[0, 1]`, pose non finie, forme plate, source sans puissance ou sans direction, aucun paquet.
+Refusés : maillage sans volume ou tourné vers l'intérieur, indice nul, absorption négative, part réfléchie hors de `[0, 1]`, pose non finie, forme plate, source sans puissance ou sans direction, aucun paquet.

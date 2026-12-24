@@ -1,18 +1,22 @@
 //! Rendu sans fenêtre dans une image PNG, pour vérifier l'affichage.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::build::{Brush, Mode};
 use crate::camera::Camera;
 use crate::hud;
+use crate::mesh::Vertex;
 use crate::render::{Frame, Renderer};
 use crate::scene::View;
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 540;
+pub const SIZE: (u32, u32) = (WIDTH, HEIGHT);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 pub fn save(
@@ -22,13 +26,49 @@ pub fn save(
     help: bool,
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    let bodies: Vec<_> = scene.drawn(false).collect();
+    let status = hud::Status {
+        brush,
+        mode: Mode::Form,
+        choosing: false,
+        placing: None,
+        sizes: None,
+        message: "",
+        help,
+        stress: false,
+    };
+    let lines = hud::lines(scene, &status);
+    let quads = hud::layout(&lines, WIDTH as f32, HEIGHT as f32, true);
+    let frame = Frame {
+        view_projection: camera.view_projection(WIDTH as f32 / HEIGHT as f32),
+        eye: camera.eye,
+        bodies: &bodies,
+        ghost: scene.preview(brush, camera.eye, camera.forward()),
+        quads: &quads,
+        photo: false,
+        size: SIZE,
+    };
+    let pixels = render(scene.fragments(), &frame, None)?;
+    write_png(File::create(path)?, &pixels, SIZE)
+}
+
+/// Dessine une image de taille [`SIZE`] et rend ses octets RVBA (sRVB). `photo` :
+/// image de même taille à envoyer d'abord à la carte.
+pub fn render(
+    fragments: &BTreeMap<u64, Arc<[Vertex]>>,
+    frame: &Frame<'_>,
+    photo: Option<&[u8]>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
     let mut renderer = Renderer::new(&device, &queue, FORMAT, WIDTH, HEIGHT);
-    renderer.sync(&device, &queue, scene.fragments());
+    renderer.sync(&device, &queue, fragments);
+    if let Some(pixels) = photo {
+        renderer.set_photo(&device, &queue, pixels, SIZE);
+    }
 
     let size = wgpu::Extent3d {
         width: WIDTH,
@@ -56,27 +96,7 @@ pub fn save(
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let bodies: Vec<_> = scene.drawn(false).collect();
-    let status = hud::Status {
-        brush,
-        mode: Mode::Form,
-        choosing: false,
-        placing: None,
-        sizes: None,
-        message: "",
-        help,
-        stress: false,
-    };
-    let lines = hud::lines(scene, &status);
-    let quads = hud::layout(&lines, WIDTH as f32, HEIGHT as f32, true);
-    let frame = Frame {
-        view_projection: camera.view_projection(WIDTH as f32 / HEIGHT as f32),
-        bodies: &bodies,
-        ghost: scene.preview(brush, camera.eye, camera.forward()),
-        quads: &quads,
-        size: (WIDTH, HEIGHT),
-    };
-    renderer.draw(&device, &queue, &mut encoder, &view, &frame);
+    renderer.draw(&device, &queue, &mut encoder, &view, frame);
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
@@ -95,15 +115,22 @@ pub fn save(
     slice.map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::PollType::wait_indefinitely())?;
     let mapped = slice.get_mapped_range()?;
-    let pixels: Vec<u8> = mapped
+    Ok(mapped
         .chunks(row as usize)
         .flat_map(|line| line[..4 * WIDTH as usize].iter().copied())
-        .collect();
+        .collect())
+}
 
-    let mut png = png::Encoder::new(BufWriter::new(File::create(path)?), WIDTH, HEIGHT);
+/// Écrit une image RVBA (sRVB) au format PNG.
+pub fn write_png(
+    file: File,
+    pixels: &[u8],
+    (width, height): (u32, u32),
+) -> Result<(), Box<dyn Error>> {
+    let mut png = png::Encoder::new(BufWriter::new(file), width, height);
     png.set_color(png::ColorType::Rgba);
     png.set_depth(png::BitDepth::Eight);
     png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    png.write_header()?.write_image_data(&pixels)?;
+    png.write_header()?.write_image_data(pixels)?;
     Ok(())
 }

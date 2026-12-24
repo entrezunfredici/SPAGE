@@ -8,6 +8,7 @@
 //!
 //! Unités SI (longueurs d'onde dans le vide en mètres), en `f64`.
 
+mod catalog;
 mod error;
 mod fresnel;
 mod geometry;
@@ -20,6 +21,6 @@ mod spectral;
 pub use error::OpticsError;
 pub use fresnel::reflectance;
 pub use radiation::{Spectrum, blackbody_exitance, blackbody_radiance};
-pub use scene::{Crossing, Outcome, Report, Scene, Surface};
+pub use scene::{Crossing, Outcome, Report, Scene, Sky, Sun, Surface};
 pub use source::{Emitter, Source};
 pub use spectral::Spectral;

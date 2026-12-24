@@ -771,3 +771,58 @@ fn a_steel_block_dropped_on_a_steel_bar_comes_to_rest_on_it() {
     assert!((bottom - top).abs() <= 1e-3, "{bottom} contre {top}");
     assert!(top < 0.03 && top > 0.02, "dessus de la barre {top}");
 }
+
+/// Mesure (ignorée) : le poids porté converge-t-il avec le frottement dans la résolution ?
+#[test]
+#[ignore = "sonde temporaire"]
+fn probe_resting_box_settling() {
+    let (mass, young, length) = (20.0, 1e6, 0.4);
+    for (kind, friction) in [("kuhn", 0.0), ("kuhn", 0.5), ("symétrique", 0.0)] {
+        let (column, mut state) = if kind == "kuhn" {
+            solid(DVec3::new(0.2, 0.2, length), (2, 2, 4), young)
+        } else {
+            let mesh = TetMesh::symmetric_block(DVec3::new(0.2, 0.2, length), (2, 2, 4)).unwrap();
+            let solid = Solid::new(mesh, Material::new(young, 0.3, 1000.0).unwrap());
+            let state = solid.rest_state();
+            (solid, state)
+        };
+        let column = column.with_damping(5.0, 5e-3).unwrap();
+        let shape = Primitive::Box {
+            half: DVec3::new(0.15, 0.15, 0.05),
+        };
+        let mut body = RigidBody::new(shape, mass, DVec3::new(0.1, 0.1, length + 0.05)).unwrap();
+        body.load = DVec3::Z * -G * mass;
+        let mut bodies = [body];
+        let base: Vec<(usize, [bool; 3])> = (0..state.positions.len())
+            .filter(|&i| state.positions[i].z == 0.0)
+            .map(|i| (i, [true; 3]))
+            .collect();
+        let loads = vec![DVec3::ZERO; state.positions.len()];
+        for step in 1..=1000 {
+            column
+                .step_with_bodies(
+                    &mut state,
+                    &loads,
+                    &base,
+                    4e-3,
+                    Scheme::BackwardEuler,
+                    &[],
+                    &mut bodies,
+                    friction,
+                )
+                .unwrap();
+            if [50, 100, 200, 400, 600, 800, 1000].contains(&step) {
+                let forces = column.forces(&state.positions).unwrap();
+                let carried = -base.iter().map(|(i, _)| forces[*i].z).sum::<f64>();
+                eprintln!(
+                    "REPOS {kind} mu {friction} pas {step} : porté {carried:.3} N, vz {:.2e}, centre ({:.5}, {:.5}), v ({:.2e}, {:.2e})",
+                    bodies[0].velocity.z,
+                    bodies[0].center.x,
+                    bodies[0].center.y,
+                    bodies[0].velocity.x,
+                    bodies[0].velocity.y
+                );
+            }
+        }
+    }
+}

@@ -1639,6 +1639,7 @@ dependencies = [
  "physics-coupling",
  "physics-deformable",
  "physics-dynamics",
+ "physics-optics",
  "physics-structures",
  "png",
  "pollster",

@@ -1,6 +1,6 @@
 # ADR 0026 — Frottement dans la résolution du solide déformable
 
-- **Statut** — proposée, à valider par le responsable (aucun code du contact modifié)
+- **Statut** — option 4 retenue par le responsable le 24 décembre 2026 ; phase 1 implémentée, cible à 10 % atteinte (98,6 à 98,9 % de `μ g`)
 - **Date** — 24 décembre 2026
 
 ## Contexte
@@ -46,3 +46,18 @@ Le comportement actuel resterait celui des maillages sans factorisation tant que
 ## Conséquences si l'option 4 est retenue
 
 Le contact du solide déformable passe d'une correction par sommet à un petit problème d'impulsions couplées par le solide. Les modèles du corps rigide (`engine-core`) ne changent pas. Le test de non-régression `step_with_bodies` doit rester bit à bit identique quand le frottement est nul.
+
+## Phase 1 : résultat (24 décembre 2026)
+
+Implémentée dans `friction.rs` (`Solid::solve_friction`) et `solve.rs` (`Solid::compliance`, `friction_in_the_solve`) : opérateur de Delassus restreint aux contacts frottants, Gauss-Seidel projeté sur le disque `|J| ≤ μ J_n`, chaleur déduite du travail des impulsions.
+
+- **Vitesses seulement.** Déplacer aussi les positions de `Δx` écartait le solide de l'équilibre du pas : un pavé au repos sur une colonne portait 204,5 N pour 196,2 N. En ne corrigeant que les vitesses, il porte 196,199 N (`a_resting_box_weighs_the_same_with_both_schemes`).
+- **Aiguillage.** Le chemin n'est pris que si le maillage a une factorisation directe et si `h² max(K_ii/m_i)/c > 1` (`c = 1` en Euler implicite, `4` en trapèzes). Sinon, l'ancienne correction par sommet reste juste (la masse du sommet domine) et coûte moins : le bloc de mousse du bac à sable, forcé sur le nouveau chemin, passait de 10,7 à 113 ms par pas (7,3 résolutions par pas, 170 contacts, 5 à 10 ms chacune). Il reste à 12,2–13 ms avec l'aiguillage. Le seuil de 1 est un ordre de grandeur, non optimisé.
+- **Résultat sur la colonne raide.** Décélération du pavé de 2000 kg sur 20 pas : `2,902 / 2,908 / 2,910 m/s²` pour `ρ = 1e3 / 1e4 / 1e5`, soit 98,6 à 98,9 % de `μ g = 2,943` (cible : 10 %). Ancien chemin sur le même scénario : `0,354 / 2,259 / 2,942` (juste seulement à `ρ = 1e5`). Test : `a_heavy_box_on_a_stiff_anchored_column_slides_at_mu_g`.
+- **Un faux écart de 17 %.** Une première mesure sur 40 pas donnait 2,42 m/s² (82 %), « constant pas après pas ». L'impulsion de frottement appliquée valait pourtant exactement sa borne `μ J_n` (29,43 N·s par pas pour 98,1 N·s de poussée normale). Le défaut était dans le scénario : la colonne mesure 0,2 m et le pavé parcourt 0,2 m en 40 pas, son centre dépasse donc le bord vers le pas 20. Par tranches de 10 pas la décélération vaut 2,94, 2,48 puis 1,39 m/s². La mesure se fait maintenant sur 20 pas.
+- **Non régression.** Les tests de frottement du contact, du plan incliné, de conservation de la quantité de mouvement et de chaleur du frottement passent ; la suite `cargo test --release --workspace --no-fail-fast` passe (44 suites).
+- **Phases 2 et 3 :** non faites (gros maillages au gradient conjugué ; chaleur déjà déduite du travail des impulsions pour les maillages directs).
+
+## Boîte sans frottement sur une colonne
+
+Une boîte posée sans frottement (`μ = 0`) sur une colonne déformable finit par glisser et tomber (vers le pas 1000 à `h = 4 ms`, maillage de Kuhn) : sa vitesse latérale croît de façon exponentielle (1,8e-3, 4,3e-3, 1,6e-2, 5,3e-2 m/s aux pas 100, 200, 400, 600), le long de la diagonale `(−x, −y)`. Ce n'est pas un défaut du frottement : le décentrage incline la surface, le pavé glisse, et le décentrage augmente. La graine était la dérive latérale du maillage de Kuhn. Sur `TetMesh::symmetric_block`, la vitesse latérale au pas 50 est 160 fois plus faible (`4,8e-6` contre `7,7e-4 m/s`) et la boîte tient encore au pas 1000 (centre à `0,0967 / 0,0982` pour `0,1` au départ). La croissance exponentielle reste, ce qui est attendu : l'instabilité est physique et il subsiste une graine plus petite (échantillonnage des faces, intégration). Avec `μ = 0,5`, la boîte reste en place (sonde `probe_resting_box_settling`).

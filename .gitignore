@@ -1,5 +1,6 @@
-# Compilation Rust
+# Compilation Rust (dossiers de compilation annexes inclus : target-friction, target-native...)
 /target/
+/target-*/
 **/*.rs.bk
 
 # Résultats de simulation exportés

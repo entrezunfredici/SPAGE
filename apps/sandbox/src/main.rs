@@ -1,12 +1,14 @@
 //! Bac à sable 3D : premier affichage de la simulation, base du futur jeu.
 
 mod app;
+mod backdrop;
 mod build;
 mod camera;
 mod hud;
 mod menu;
 mod mesh;
 mod outline;
+mod photo;
 mod physics;
 mod player;
 mod ray;
@@ -17,6 +19,7 @@ mod screenshot;
 mod settings;
 mod sizes;
 mod storage;
+mod sun;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -46,12 +49,16 @@ Commandes dans la fenêtre :
   C               dessiner le contour d'une forme sur mesure
   X G F           efforts en couleur, grille, lancer une boule
   Ctrl gauche     courir, pour percuter
+  I               photo : lumière calculée rayon par rayon, scène figée
+                  (Entrée : enregistrer en PNG, I ou Échap : fermer)
   V               corps physique (pousse) ou caméra libre (traverse)
   1 2 3 4 5       scènes mur, tour, formes, chantier, mou
   Retour / P / H  recommencer / pause / aide
 
 Options :
   --screenshot <fichier.png>  image sans ouvrir de fenêtre
+  --photo <fichier.png>       photo sans ouvrir de fenêtre (960 x 540)
+  --passes <n>                passes de la photo (défaut 64)
   --seconds <s>               temps simulé avant la capture (défaut 0)
   --frames <n>                fermer après n images
 ";
@@ -59,6 +66,7 @@ Options :
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut kind = Kind::Site;
+    let (mut picture, mut passes) = (None::<PathBuf>, 64_u32);
     let (mut image, mut seconds, mut frames) = (None::<PathBuf>, 0.0_f64, None::<u64>);
     while let Some(arg) = args.next() {
         let ok = match arg.as_str() {
@@ -90,6 +98,16 @@ fn main() -> ExitCode {
                 image = args.next().map(PathBuf::from);
                 image.is_some()
             }
+            "--photo" => {
+                picture = args.next().map(PathBuf::from);
+                picture.is_some()
+            }
+            "--passes" => args
+                .next()
+                .and_then(|value| value.parse().ok())
+                .filter(|&value| value > 0)
+                .map(|value| passes = value)
+                .is_some(),
             "--seconds" => args
                 .next()
                 .and_then(|value| value.parse().ok())
@@ -107,20 +125,22 @@ fn main() -> ExitCode {
         }
     }
 
-    let result = match image {
-        Some(path) => Scene::new(kind).map_err(Into::into).and_then(|mut scene| {
+    let result = if image.is_none() && picture.is_none() {
+        app::run(kind, frames)
+    } else {
+        Scene::new(kind).map_err(Into::into).and_then(|mut scene| {
             for _ in 0..(seconds / TIME_STEP).round() as u64 {
                 scene.step()?;
             }
-            screenshot::save(
-                &scene.view(),
-                &Camera::new(),
-                &Brush::default(),
-                true,
-                &path,
-            )
-        }),
-        None => app::run(kind, frames),
+            let (view, camera) = (scene.view(), Camera::new());
+            if let Some(path) = image {
+                screenshot::save(&view, &camera, &Brush::default(), true, &path)?;
+            }
+            if let Some(path) = picture {
+                photo::save(&view, &camera, passes, &path)?;
+            }
+            Ok(())
+        })
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

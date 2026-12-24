@@ -1158,67 +1158,155 @@ fn probe_friction_vs_density() {
             )
             .unwrap();
         coupling.attach(id, DVec3::new(0.0, 0.0, -2000.0 * G));
-        for _ in 0..40 {
+        for step in 1..=20 {
             coupling.advance(&mut simulation).unwrap();
+            if [5, 10].contains(&step) {
+                let v = simulation.body(id).unwrap().velocity().0.x;
+                eprintln!("  DENSITE {density:e} pas {step} : v = {v:.4}");
+            }
         }
         let speed = simulation.body(id).unwrap().velocity().0.x;
         eprintln!(
             "DENSITE {density:e} : v = {speed:.4} m/s, décélération {:.3} m/s² (μ g = 2,94)",
-            (1.0 - speed) / (40.0 * H)
+            (1.0 - speed) / (20.0 * H)
         );
     }
 }
 
-/// Cible du chantier du frottement ([ADR 0026](../../../.agents/design/adr/0026-friction-in-the-solve.md)) :
-/// un pavé lourd sur une colonne raide et ancrée ralentit à `μ g = 2,94 m/s²` (10 %), quelle
-/// que soit la densité de la colonne. Mesuré aujourd'hui : `0,171 / 1,618 / 2,474 m/s²` pour
-/// `ρ = 1e3 / 1e4 / 1e5` (`probe_friction_vs_density`).
-#[test]
-#[ignore = "chantier du contact : frottement dans la résolution (ADR 0026)"]
-fn a_heavy_box_on_a_stiff_anchored_column_slides_at_mu_g() {
+/// Décélération (m/s²) d'un pavé de 2000 kg lancé à 1 m/s sur une colonne raide (`E = 1e10`)
+/// et ancrée, de densité `density`, avec un frottement de 0,3. Mesurée sur 20 pas (0,1 m
+/// parcouru) : au-delà, le centre du pavé dépasse le bord de la colonne (0,2 m de large).
+fn heavy_box_deceleration(density: f64) -> f64 {
     use physics_deformable::Thermal;
+    let mesh = TetMesh::block(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6)).unwrap();
+    let material = Material::new(1e10, 0.3, density)
+        .unwrap()
+        .with_thermal(Thermal::new(50.0, 500.0, 1.2e-5).unwrap());
+    let solid = Solid::new(mesh, material);
+    let state = solid.rest_state();
+    let mut coupling = Coupling::new(solid, state, H);
+    coupling.loads = coupling
+        .solid
+        .masses()
+        .iter()
+        .map(|m| DVec3::new(0.0, 0.0, -m * G))
+        .collect();
+    coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
+    coupling.friction = 0.3;
+    let (mut simulation, id) = simulation(
+        2000.0,
+        DVec3::new(0.1, 0.1, 1.1),
+        DVec3::new(1.0, 0.0, 0.0),
+        G,
+    );
+    simulation
+        .set_collider(
+            id,
+            Collider::new(
+                Arc::new(Cuboid::new(DVec3::new(0.15, 0.15, 0.1)).unwrap()),
+                0.0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    coupling.attach(id, DVec3::new(0.0, 0.0, -2000.0 * G));
+    for _ in 0..20 {
+        coupling.advance(&mut simulation).unwrap();
+    }
+    let speed = simulation.body(id).unwrap().velocity().0.x;
+    (1.0 - speed) / (20.0 * H)
+}
+
+/// Cible de l'[ADR 0026](../../../.agents/design/adr/0026-friction-in-the-solve.md) : un
+/// pavé lourd sur une colonne raide et ancrée ralentit à `μ g = 2,943 m/s²` (10 %), quelle
+/// que soit la densité de la colonne. Avant le frottement dans la résolution : `0,171 / 1,618
+/// / 2,474 m/s²` pour `ρ = 1e3 / 1e4 / 1e5`.
+#[test]
+fn a_heavy_box_on_a_stiff_anchored_column_slides_at_mu_g() {
     let expected = 0.3 * G;
     for density in [1e3, 1e4, 1e5] {
-        let mesh = TetMesh::block(DVec3::new(0.2, 0.2, 1.0), (1, 1, 6)).unwrap();
-        let material = Material::new(1e10, 0.3, density)
+        let deceleration = heavy_box_deceleration(density);
+        assert!(
+            (deceleration - expected).abs() <= 0.1 * expected,
+            "ρ = {density} : {deceleration} m/s² contre {expected} m/s²"
+        );
+    }
+}
+
+/// Mesure (ignorée) : coût et comportement du maillage symétrique sur le bloc de mousse du bac
+/// à sable (1 × 1 × 0,3 m, E = 15 kPa, trapèzes, cube de 30 kg lâché de 15 cm).
+#[test]
+#[ignore = "sonde"]
+fn probe_symmetric_mesh_on_the_soft_block() {
+    use physics_deformable::{Obstacle, Thermal};
+    let h = 1.0 / 120.0;
+    let size = DVec3::new(1.0, 1.0, 0.3);
+    for (name, symmetric, divisions) in [
+        ("kuhn 4x4x2", false, (4usize, 4usize, 2usize)),
+        ("symétrique 2x2x1", true, (2, 2, 1)),
+        ("symétrique 4x4x2", true, (4, 4, 2)),
+    ] {
+        let block = if symmetric {
+            TetMesh::symmetric_block(size, divisions).unwrap()
+        } else {
+            TetMesh::block(size, divisions).unwrap()
+        };
+        let rest: Vec<DVec3> = block
+            .rest()
+            .iter()
+            .map(|p| *p - DVec3::new(0.5, 0.5, 0.0))
+            .collect();
+        let mesh = TetMesh::new(rest, block.tets().to_vec()).unwrap();
+        let foam = Material::new(1.5e4, 0.35, 300.0)
             .unwrap()
-            .with_thermal(Thermal::new(50.0, 500.0, 1.2e-5).unwrap());
-        let solid = Solid::new(mesh, material);
+            .with_thermal(Thermal::new(0.1, 1500.0, 1.7e-4).unwrap());
+        let solid = Solid::new(mesh, foam)
+            .with_damping(0.0, 2e-3)
+            .and_then(|s| s.with_tolerance(1e-9, 1e-18))
+            .unwrap();
         let state = solid.rest_state();
-        let mut coupling = Coupling::new(solid, state, H);
+        let nodes = state.positions.len();
+        let tets = solid.mesh().tets().len();
+        let mut coupling = Coupling::new(solid, state, h);
         coupling.loads = coupling
             .solid
             .masses()
             .iter()
             .map(|m| DVec3::new(0.0, 0.0, -m * G))
             .collect();
-        coupling.fixed = (0..4).map(|i| (i, [true; 3])).collect();
-        coupling.friction = 0.3;
-        let (mut simulation, id) = simulation(
-            2000.0,
-            DVec3::new(0.1, 0.1, 1.1),
-            DVec3::new(1.0, 0.0, 0.0),
-            G,
-        );
-        simulation
-            .set_collider(
-                id,
-                Collider::new(
-                    Arc::new(Cuboid::new(DVec3::new(0.15, 0.15, 0.1)).unwrap()),
-                    0.0,
-                )
-                .unwrap(),
-            )
+        coupling
+            .enable_thermal(vec![293.15; nodes], 293.15, Vec::new())
             .unwrap();
-        coupling.attach(id, DVec3::new(0.0, 0.0, -2000.0 * G));
-        for _ in 0..40 {
+        coupling.obstacles = vec![Obstacle::plane(DVec3::ZERO, DVec3::Z).unwrap()];
+        coupling.friction = std::env::var("MU")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.5);
+        coupling.scheme = Scheme::Trapezoidal;
+        coupling.carry_weight(true);
+        let (mut simulation, id) =
+            simulation_at(30.0, DVec3::new(0.0, 0.0, 0.75), DVec3::ZERO, G, h);
+        simulation
+            .set_collider(id, box_collider(DVec3::splat(0.3)))
+            .unwrap();
+        coupling.attach(id, DVec3::new(0.0, 0.0, -30.0 * G));
+        let start = std::time::Instant::now();
+        let mut lowest = f64::MAX;
+        for _ in 0..480 {
             coupling.advance(&mut simulation).unwrap();
+            lowest = lowest.min(simulation.body(id).unwrap().position().0.z);
         }
-        let speed = simulation.body(id).unwrap().velocity().0.x;
-        let deceleration = (1.0 - speed) / (40.0 * H);
-        assert!(
-            (deceleration - expected).abs() <= 0.1 * expected,
-            "ρ = {density} : {deceleration} m/s² contre {expected} m/s²"
+        let per_step = start.elapsed().as_secs_f64() * 1e3 / 480.0;
+        let p = simulation.body(id).unwrap().position().0;
+        let top = coupling
+            .state
+            .positions
+            .iter()
+            .map(|x| x.z)
+            .fold(f64::MIN, f64::max);
+        println!(
+            "SYMETRIQUE {name} : {nodes} nœuds, {tets} tétraèdres, {per_step:.2} ms/pas, cube z {:.4} (creux {lowest:.4}), dérive ({:.2e}, {:.2e}), dessus du bloc {top:.4}",
+            p.z, p.x, p.y
         );
     }
 }

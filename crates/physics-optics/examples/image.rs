@@ -9,7 +9,7 @@
 use std::{error::Error, fs, time::Instant};
 
 use engine_core::{Compute, Cuboid, DQuat, DVec3, Plane, Sphere};
-use physics_optics::{Scene, Spectral, Surface, blackbody_radiance};
+use physics_optics::{Scene, Sky, Spectral, Surface, blackbody_radiance};
 
 const SIZE: (usize, usize) = (640, 400);
 const COLOURS: [f64; 3] = [610e-9, 550e-9, 450e-9];
@@ -57,7 +57,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Blanc de référence : celui d'un corps noir à 4500 K ; le ciel en est une part.
     let white = |l: f64| 0.08 * blackbody_radiance(l, 4500.0);
-    let sky = |d: DVec3, l: f64| white(l) * (0.25 + 0.2 * d.z.max(0.0));
+    let sky = Sky {
+        glow: |d: DVec3, l: f64| white(l) * (0.25 + 0.2 * d.z.max(0.0)),
+        sun: None,
+    };
 
     let eye = DVec3::new(6.5, -1.5, 2.6);
     let forward = (DVec3::new(-0.5, -0.2, 0.9) - eye).normalize();
@@ -79,7 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         + up * (height as f64 / 2.0 - y) * half;
                     let seed = (i * side * side + s) as u64;
                     scene
-                        .radiance(eye, direction, wavelength, 1, seed, sky)
+                        .radiance(eye, direction, wavelength, 1, seed, &sky)
                         .expect("rayon valide")
                 })
                 .sum();

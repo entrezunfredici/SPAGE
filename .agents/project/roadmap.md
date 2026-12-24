@@ -74,7 +74,7 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | Construction et terrain | Pièces assemblées, puis formes libres et planètes modifiables |
 | Couplage multiphysique | Échange entre deux solveurs déjà validés |
 | Ondes ([ADR 0025](../design/adr/0025-scalar-waves.md)) | Propagation scalaire commune au son, à la lumière et aux vagues longues : solveur fait, couplage et affichage à décider |
-| Lumière ([ADR 0027](../design/adr/0027-geometrical-optics.md)) | Solveur de rayons fait ; ensuite mode photo dans le bac à sable, puis carte graphique, avant de juger s'il remplace le rendu actuel |
+| Lumière ([ADR 0027](../design/adr/0027-geometrical-optics.md)) | Solveur de rayons et mode photo du bac à sable faits ; ensuite carte graphique, avant de juger s'il remplace le rendu actuel |
 | Électromagnétisme | Charge dans des champs uniformes |
 | Relativité | Modèles relativistes spécialisés, après le jalon G1 |
 | Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |

@@ -4,15 +4,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use engine_core::DVec3;
 use glam::{Mat4, Quat, Vec3};
 
+use crate::backdrop::Backdrop;
 use crate::build::{MAX_SIDES, MIN_SIDES, Mesh};
 use crate::hud::Quad;
 use crate::mesh::{self, Vertex};
 use crate::outline::Outline;
 use crate::scene::Drawn;
+use crate::sun;
 
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Places réservées au départ pour les instances ; la mémoire grandit ensuite
 /// avec le nombre de corps.
 const FIRST_INSTANCES: u64 = 256;
@@ -24,6 +27,16 @@ const SKY: wgpu::Color = wgpu::Color {
     b: 0.82,
     a: 1.0,
 };
+
+/// Taille des réglages communs : projection, puis direction du soleil.
+const GLOBALS: u64 = 80;
+
+fn globals(projection: Mat4) -> [f32; 20] {
+    let mut data = [0.0; 20];
+    data[..16].copy_from_slice(&projection.to_cols_array());
+    data[16..19].copy_from_slice(&sun::direction().as_vec3().to_array());
+    data
+}
 
 /// Colonnes de la transformation, puis couleur.
 type Instance = [[f32; 4]; 5];
@@ -70,10 +83,14 @@ fn kinds() -> Vec<Mesh> {
 /// Tout ce qu'une image montre.
 pub struct Frame<'a> {
     pub view_projection: Mat4,
+    /// Position de la caméra, autour de laquelle le ciel est placé.
+    pub eye: DVec3,
     pub bodies: &'a [Drawn],
     /// Aperçu de la forme à poser.
     pub ghost: Option<Drawn>,
     pub quads: &'a [Quad],
+    /// Montrer l'image de [`Renderer::set_photo`] à la place de la scène.
+    pub photo: bool,
     pub size: (u32, u32),
 }
 
@@ -97,6 +114,7 @@ pub struct Renderer {
     screen_bind: wgpu::BindGroup,
     text: wgpu::Buffer,
     depth: wgpu::TextureView,
+    backdrop: Backdrop,
 }
 
 fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -160,7 +178,7 @@ impl Renderer {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -171,7 +189,7 @@ impl Renderer {
         });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("caméra"),
-            size: 64,
+            size: GLOBALS,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -246,7 +264,7 @@ impl Renderer {
 
         let screen = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("écran"),
-            size: 64,
+            size: GLOBALS,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -301,7 +319,19 @@ impl Renderer {
             screen_bind,
             text,
             depth: depth_view(device, width, height),
+            backdrop: Backdrop::new(device, format),
         }
+    }
+
+    /// Image RVBA (sRVB) à montrer quand [`Frame::photo`] est vrai.
+    pub fn set_photo(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pixels: &[u8],
+        size: (u32, u32),
+    ) {
+        self.backdrop.set(device, queue, pixels, size);
     }
 
     /// Crée les maillages des nouveaux morceaux et oublie les disparus.
@@ -350,7 +380,7 @@ impl Renderer {
         queue.write_buffer(
             &self.globals,
             0,
-            bytemuck::cast_slice(&frame.view_projection.to_cols_array()),
+            bytemuck::cast_slice(&globals(frame.view_projection)),
         );
         if let Some(ghost) = frame.ghost
             && let Mesh::Custom(outline) = ghost.visual.mesh
@@ -385,6 +415,15 @@ impl Renderer {
             );
             if let Some(ghost) = frame.ghost.filter(|g| g.visual.mesh == kind) {
                 instances.push(instance(model(&ghost), ghost.visual.color, GHOST));
+            }
+            if kind == Mesh::Sphere {
+                let (center, radius) = sun::ball(frame.eye);
+                let model = Mat4::from_scale_rotation_translation(
+                    Vec3::splat(radius as f32),
+                    Quat::IDENTITY,
+                    center.as_vec3(),
+                );
+                instances.push(instance(model, sun::COLOR, FLAT));
             }
             ranges.push((start, instances.len() as u32));
         }
@@ -448,11 +487,7 @@ impl Renderer {
         let (width, height) = (frame.size.0.max(1) as f32, frame.size.1.max(1) as f32);
         let screen = Mat4::from_translation(Vec3::new(-1.0, 1.0, 0.5))
             * Mat4::from_scale(Vec3::new(2.0 / width, -2.0 / height, 1.0));
-        queue.write_buffer(
-            &self.screen,
-            0,
-            bytemuck::cast_slice(&screen.to_cols_array()),
-        );
+        queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&globals(screen)));
         let text: Vec<Instance> = frame
             .quads
             .iter()
@@ -466,7 +501,10 @@ impl Renderer {
             .collect();
         queue.write_buffer(&self.text, 0, bytemuck::cast_slice(&text));
 
-        {
+        if frame.photo {
+            let mut pass = self.pass(encoder, target, wgpu::LoadOp::Clear(SKY));
+            self.backdrop.draw(&mut pass);
+        } else {
             let mut pass = self.pass(encoder, target, wgpu::LoadOp::Clear(SKY));
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(1, self.instances.slice(..));

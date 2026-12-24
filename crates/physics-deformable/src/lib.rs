@@ -8,6 +8,7 @@ mod curve;
 mod direct;
 mod element;
 mod error;
+mod friction;
 mod material;
 mod mesh;
 mod quadratic;

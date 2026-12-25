@@ -20,11 +20,11 @@ use physics_structures::Fixing;
 
 use crate::build::{Brush, Mode};
 use crate::camera::Camera;
+use crate::glide::Glide;
 use crate::hud;
 use crate::live::Live;
 use crate::menu::{Menu, Outcome, Page};
 use crate::mesh::Vertex;
-use crate::outline::Drawing;
 use crate::photo::{Engine, Photo};
 use crate::physics::{Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
@@ -33,6 +33,7 @@ use crate::replay::{Playback, Recording};
 use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View, compute};
 use crate::settings::{Play, Precision, Settings};
 use crate::sizes::Sizes;
+use crate::sketch::{Drawing, Tool};
 use crate::sound::{Ear, Speaker};
 use crate::storage::{self, Saved, Scenario};
 
@@ -241,6 +242,8 @@ struct App {
     physics: Worker,
     /// Dernière image connue de la scène.
     view: View,
+    /// Lisse le mouvement des pièces entre deux états calculés, en jeu.
+    glide: Glide,
     actions: Vec<Action>,
     camera: Camera,
     brush: Brush,
@@ -306,6 +309,9 @@ impl App {
             Action::Load(kind) => match Scene::new(kind) {
                 Ok(new) => {
                     *scene = new;
+                    // Ses pièces peuvent porter les mêmes identifiants.
+                    self.glide = Glide::default();
+                    self.view = scene.view();
                     scene.set_precision(self.settings.precision);
                     scene.set_eco(self.settings.eco_active());
                     self.camera = Camera::new();
@@ -406,6 +412,9 @@ impl App {
             Action::OpenScenario(scenario) => match Scene::from_scenario(&scenario) {
                 Ok(new) => {
                     *scene = new;
+                    // Ses pièces peuvent porter les mêmes identifiants.
+                    self.glide = Glide::default();
+                    self.view = scene.view();
                     self.camera = Camera::new();
                     self.kind = scenario.kind;
                     self.placing = None;
@@ -589,11 +598,13 @@ impl App {
             speaker.set_level(self.settings.sound);
         }
         let mut changed = false;
+        let mut simulated = 0.0;
         if let Some(report) = self.physics.collect()? {
             changed = true;
             self.slow = report.seconds > SLOW_STEP * f64::from(report.steps);
             self.step_time += report.seconds;
             self.steps += report.steps;
+            simulated = f64::from(report.steps) * TIME_STEP;
             if let Some(broken) = report.broken {
                 self.message = broken;
             }
@@ -622,6 +633,7 @@ impl App {
             self.recording.append(scene.take_chunk());
         }
         if changed && let Some(scene) = self.physics.scene() {
+            self.glide.arrive(&self.view, simulated);
             self.view = scene.view();
             if self.solid
                 && let Some((body, touching)) = self.view.player()
@@ -696,6 +708,7 @@ impl App {
         if !self.paused {
             self.pending += elapsed;
         }
+        self.glide.tick(elapsed, !self.paused);
         if let Err(Lost) = self.advance() {
             self.failure = Some("le fil de calcul physique s'est arrêté".into());
         }
@@ -789,6 +802,9 @@ impl App {
                 self.drilling = !self.drilling;
                 self.message.clear();
             }
+            KeyCode::KeyT if self.brush.is_fixed() => {
+                self.message = "TAILLE FIXE : C POUR LA CHANGER DANS LE DESSIN".into();
+            }
             KeyCode::KeyT if !self.is_placing() => {
                 self.message.clear();
                 self.sizes = Some(Sizes::new(&self.brush));
@@ -843,11 +859,33 @@ impl App {
 
     fn drawing_key(&mut self, key: KeyCode) {
         match (key, &mut self.drawing) {
+            (KeyCode::Enter | KeyCode::NumpadEnter, Some(drawing)) if drawing.is_typing() => {
+                drawing.close_entry();
+            }
             (KeyCode::Enter | KeyCode::NumpadEnter, _) => self.finish_drawing(),
-            (KeyCode::Backspace, Some(drawing)) => drawing.clear(),
+            (KeyCode::Escape, Some(drawing)) if drawing.is_typing() => drawing.cancel_entry(),
+            (KeyCode::Backspace, Some(drawing)) => drawing.erase(),
+            (KeyCode::Tab, Some(drawing)) => drawing.tab(),
+            (KeyCode::KeyT, Some(drawing)) => drawing.sizes(),
+            (_, Some(drawing)) if drawing.is_typing() => {
+                if let Some(c) = typed(key) {
+                    drawing.write(c);
+                }
+            }
+            (KeyCode::KeyN, Some(drawing)) => drawing.command('N'),
+            (KeyCode::KeyU, Some(drawing)) => drawing.command('U'),
+            (KeyCode::KeyG, Some(drawing)) => drawing.command('G'),
+            (KeyCode::KeyF, Some(drawing)) => drawing.command('F'),
             (KeyCode::Escape, _) => {
                 self.drawing = None;
                 self.capture(true);
+            }
+            (_, Some(drawing)) => {
+                let digit = typed(key).and_then(|c| c.to_digit(10));
+                let rank = digit.and_then(|d| (d as usize).checked_sub(1));
+                if let Some(&tool) = rank.and_then(|rank| Tool::ALL.get(rank)) {
+                    drawing.choose(tool);
+                }
             }
             _ => {}
         }
@@ -971,8 +1009,9 @@ impl App {
             pending.turn(-notches);
         } else if let Some(sizes) = &mut self.sizes {
             sizes.turn(notches, &mut self.brush);
-        } else if self.drawing.is_some() {
-            // Rien à régler pendant le dessin.
+        } else if let Some(drawing) = &mut self.drawing {
+            // Vers le bas : face suivante.
+            drawing.turn(-notches);
         } else if self.keys.contains(&KeyCode::Tab) {
             self.mode = self.mode.step(-notches);
         } else {
@@ -997,7 +1036,7 @@ impl App {
         }
         if let Some(drawing) = &mut self.drawing {
             match button {
-                MouseButton::Left => drawing.click(),
+                MouseButton::Left => drawing.press(),
                 MouseButton::Right => self.finish_drawing(),
                 _ => {}
             }
@@ -1116,6 +1155,15 @@ impl ApplicationHandler for App {
                 button,
                 ..
             } => self.click(event_loop, button),
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(drawing) = &mut self.drawing {
+                    drawing.release();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
                 if let (Some(drawing), Some(graphics)) = (&mut self.drawing, &self.graphics) {
@@ -1176,8 +1224,17 @@ impl ApplicationHandler for App {
                 };
                 let (bodies, fragments): (Vec<_>, _) = match &self.playback {
                     Some(playback) => (recording.at(playback.time), recording.meshes()),
-                    None => (
+                    // Le laboratoire montre l'état calculé, tel quel.
+                    None if self.settings.play == Play::Lab => (
                         self.view.drawn(self.settings.stress).collect(),
+                        self.view.fragments(),
+                    ),
+                    None => (
+                        self.view
+                            .drawn_at(self.settings.stress, |id, position, orientation| {
+                                self.glide.place(id, position, orientation)
+                            })
+                            .collect(),
                         self.view.fragments(),
                     ),
                 };
@@ -1269,6 +1326,7 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         graphics: None,
         kind,
         view: scene.view(),
+        glide: Glide::default(),
         physics: Worker::new(scene)?,
         actions: Vec::new(),
         camera,

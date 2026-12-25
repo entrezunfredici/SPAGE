@@ -66,6 +66,7 @@ spage/
 │   │       │   ├── rotation.md
 │   │       │   ├── reference-frames.md
 │   │       │   ├── sleeping.md
+│   │       │   ├── debris.md
 │   │       │   └── structures.md
 │   │       └── numerical-methods/
 │   │           └── time-integration.md

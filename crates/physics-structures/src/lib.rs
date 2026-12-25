@@ -10,6 +10,7 @@ mod material;
 mod world;
 
 pub use analysis::{Effort, Link, Load, solve, utilization};
+pub use carve::{in_one_piece, subtract};
 pub use elasticity::Elasticity;
 pub use fixing::{Fixing, Strength};
 pub use fracture::Detail;

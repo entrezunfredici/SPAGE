@@ -427,6 +427,12 @@ pub(super) fn predict(
     })
 }
 
+/// Vrai si un choc peut encore changer la trajectoire du corps. Un décor mobile qui
+/// avance sur un corps arrêté le choquerait sinon sans fin, au même instant.
+fn reacts(solids: &[Solid], tracks: &[Track], body: usize) -> bool {
+    solids[body].inverse_mass > 0.0 && !tracks[body].arrested
+}
+
 /// Pas au plus de l'avancée conservative : au-delà, le contact est pris à
 /// l'endroit atteint, sans l'avoir dépassé.
 pub(super) const ADVANCES: usize = 200;
@@ -608,7 +614,7 @@ pub(super) fn sweep(
 
         let mut renew = |index: usize, body: usize, other: usize| {
             let item = &items[other];
-            let movable = solids[body].inverse_mass + solids[item.body].inverse_mass > 0.0;
+            let movable = reacts(solids, &tracks, body) || reacts(solids, &tracks, item.body);
             let pair = (index.min(other), index.max(other));
             if solids[body].inverse_mass > 0.0 && item.body != body && movable && pair != event.pair
             {
@@ -667,17 +673,19 @@ pub(super) fn sweep(
         // pas : la rotation ramène un autre point. Un rapprochement aussi lent
         // qu'un appui (la seule gravité, par exemple) n'est pas un nouveau choc :
         // `settle` le reprend.
-        queue.extend(
-            predict(
-                items,
-                &tracks,
-                (radii, time_step),
-                (&resting, &[]),
-                event.pair,
-                now,
-            )
-            .map(Reverse),
-        );
+        if reacts(solids, &tracks, a) || reacts(solids, &tracks, b) {
+            queue.extend(
+                predict(
+                    items,
+                    &tracks,
+                    (radii, time_step),
+                    (&resting, &[]),
+                    event.pair,
+                    now,
+                )
+                .map(Reverse),
+            );
+        }
     }
 
     for (solid, track) in solids.iter_mut().zip(&tracks) {

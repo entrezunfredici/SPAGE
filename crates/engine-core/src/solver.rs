@@ -7,6 +7,10 @@ use glam::{DMat3, DQuat, DVec3};
 
 use crate::{Collider, Compute};
 
+mod kernel;
+
+use kernel::{Impulse, Kernel};
+
 /// Corps vu par la résolution. Un corps fixe a une masse inverse nulle.
 #[derive(Clone)]
 pub(crate) struct Solid {
@@ -125,42 +129,6 @@ impl Constraint {
         }
     }
 
-    /// Frottement de Coulomb : adhérence si l'impulsion qui annule le
-    /// glissement tient dans le cône, sinon glissement à `μ Pn`. Retourne le
-    /// changement de vitesse.
-    fn rub(&mut self, solids: &mut [Solid], prepared: &Prepared) -> f64 {
-        let &Prepared {
-            u,
-            v,
-            uu,
-            uv,
-            vv,
-            determinant,
-            largest,
-            ..
-        } = prepared;
-        if determinant <= 0.0 {
-            return 0.0;
-        }
-        let slip = self.relative(solids);
-        let (su, sv) = (slip.dot(u), slip.dot(v));
-        let stop =
-            u * ((uv * sv - vv * su) / determinant) + v * ((uv * su - uu * sv) / determinant);
-        let limit = self.friction * self.push;
-        let mut total = self.drag + stop;
-        if total.length() > limit {
-            // Glissement : Coulomb impose une force **opposée au glissement**.
-            // La réponse 2 × 2 dévierait sa direction ; on avance donc le long
-            // du glissement, d'un pas borné par la plus grande réponse.
-            let tangent = slip - self.normal * slip.dot(self.normal);
-            total = (self.drag - tangent / largest).clamp_length_max(limit);
-        }
-        let applied = total - self.drag;
-        self.drag = total;
-        self.apply(solids, applied);
-        applied.length() * uu.max(vv)
-    }
-
     pub(crate) fn apply(&self, solids: &mut [Solid], impulse: DVec3) {
         let a = &mut solids[self.a];
         a.velocity += impulse * a.inverse_mass;
@@ -190,28 +158,6 @@ struct Prepared {
 
 /// Itérations au plus, par défaut : précis, mais coûteux pour de hautes piles.
 pub(crate) const ITERATIONS: usize = 4_000;
-
-/// Un passage sur toutes les contraintes ; retourne le plus grand changement de
-/// vitesse. Toujours dans le même ordre : le gradient conjugué de [`passes`]
-/// suppose que chaque passage applique la même opération.
-fn pass_once(solids: &mut [Solid], constraints: &mut [Constraint], prepared: &[Prepared]) -> f64 {
-    let mut change = 0.0_f64;
-    for (c, values) in constraints.iter_mut().zip(prepared) {
-        let relative = c.relative(solids);
-        let response = values.response;
-        let total = (c.push + (c.target - relative.dot(c.normal)) / response).max(0.0);
-        let applied = total - c.push;
-        c.push = total;
-        change = change.max((applied * response).abs());
-        c.apply(solids, c.normal * applied);
-
-        // Sans poussée ni frottement acquis, il n'y a rien à calculer.
-        if c.friction > 0.0 && (c.push > 0.0 || c.drag != DVec3::ZERO) {
-            change = change.max(c.rub(solids, values));
-        }
-    }
-    change
-}
 
 /// Tolérance d'une résolution, fixée **groupe par groupe** : un groupe de
 /// contacts sans corps mobile commun avec les autres est résolu comme s'il était
@@ -578,10 +524,11 @@ const EDGE: f64 = 0.999;
 /// résolu.
 fn refine(solids: &mut [Solid], constraints: &mut [Constraint], dense: usize) -> bool {
     let mut held = Held::none(constraints);
+    let order = elimination(solids, constraints);
     let mut factor: Option<Factor> = None;
     let mut progress = false;
     for _ in 0..ROUNDS {
-        let unknowns = unknowns(constraints, &held);
+        let unknowns = unknowns(constraints, &order, &held);
         let n = unknowns.len();
         if n == 0 || n > dense {
             return false;
@@ -699,9 +646,10 @@ impl Held {
 }
 
 /// Inconnues de [`refine`] : (contrainte, direction).
-fn unknowns(constraints: &[Constraint], held: &Held) -> Vec<(usize, DVec3)> {
+fn unknowns(constraints: &[Constraint], order: &[usize], held: &Held) -> Vec<(usize, DVec3)> {
     let mut unknowns: Vec<(usize, DVec3)> = Vec::new();
-    for (index, c) in constraints.iter().enumerate() {
+    for &index in order {
+        let c = &constraints[index];
         if c.push <= 0.0 || held.frozen[index] {
             continue;
         }
@@ -714,6 +662,73 @@ fn unknowns(constraints: &[Constraint], held: &Held) -> Vec<(usize, DVec3)> {
         }
     }
     unknowns
+}
+
+/// Ordre des contraintes pour [`Factor`], qui range voisins près de voisins : les
+/// lignes de la factorisation en profil sont plus courtes. Corps numérotés par
+/// Cuthill-McKee inversé (Cuthill et McKee 1969 ; George et Liu 1981, cités de
+/// mémoire), contraintes rangées selon leurs corps. Ne change que l'arrondi.
+fn elimination(solids: &[Solid], constraints: &[Constraint]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..constraints.len())
+        .filter(|&k| constraints[k].push > 0.0)
+        .collect();
+    let mut bodies: Vec<usize> = order
+        .iter()
+        .flat_map(|&k| [constraints[k].a, constraints[k].b])
+        .filter(|&body| solids[body].inverse_mass > 0.0)
+        .collect();
+    bodies.sort_unstable();
+    bodies.dedup();
+    let local = |body: usize| bodies.binary_search(&body).ok();
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); bodies.len()];
+    for &k in &order {
+        if let (Some(a), Some(b)) = (local(constraints[k].a), local(constraints[k].b)) {
+            near[a].push(b);
+            near[b].push(a);
+        }
+    }
+    for list in &mut near {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let mut by_degree: Vec<usize> = (0..bodies.len()).collect();
+    by_degree.sort_by_key(|&body| near[body].len());
+    let mut seen = vec![false; bodies.len()];
+    let mut visit: Vec<usize> = Vec::with_capacity(bodies.len());
+    let mut next = 0;
+    for first in by_degree {
+        if !seen[first] {
+            seen[first] = true;
+            visit.push(first);
+        }
+        while next < visit.len() {
+            let mut found: Vec<usize> = near[visit[next]]
+                .iter()
+                .copied()
+                .filter(|&other| !seen[other])
+                .collect();
+            found.sort_by_key(|&other| near[other].len());
+            for other in found {
+                seen[other] = true;
+                visit.push(other);
+            }
+            next += 1;
+        }
+    }
+    let mut place = vec![0; bodies.len()];
+    for (rank, &body) in visit.iter().rev().enumerate() {
+        place[body] = rank;
+    }
+    order.sort_by_key(|&k| {
+        let (a, b) = (local(constraints[k].a), local(constraints[k].b));
+        let (a, b) = (a.map(|a| place[a]), b.map(|b| place[b]));
+        match (a, b) {
+            (Some(a), Some(b)) => (a.min(b), a.max(b)),
+            (Some(one), None) | (None, Some(one)) => (one, one),
+            (None, None) => (0, 0),
+        }
+    });
+    order
 }
 
 /// Essais d'ensemble actif avant d'y renoncer.
@@ -780,6 +795,12 @@ impl Profile {
     fn row(&self, i: usize) -> &[f64] {
         let from = self.offsets[i];
         &self.values[from..=from + i - self.start[i]]
+    }
+
+    /// Multiplications d'une factorisation, à peu près.
+    fn work(&self) -> f64 {
+        let lengths = self.start.iter().enumerate().map(|(i, &first)| i - first);
+        lengths.map(|n| 0.5 * (n * n) as f64).sum()
     }
 
     /// Cholesky `L Lᵀ`, en place, ligne par ligne ; `false` si la matrice n'est pas
@@ -873,16 +894,18 @@ impl Factor {
     }
 
     /// Garder cette factorisation pour `remaining` inconnues coûte-t-il moins
-    /// que d'en refaire une ? En multiplications : un retrait `n²/2` (`L⁻¹ e`)
-    /// plus `m n` (ligne de `S`), une résolution `n² + 2 m n` ; une
-    /// factorisation neuve `r³/6` plus sa résolution `r²`.
+    /// que d'en refaire une ? En multiplications, avec `p` la taille du profil et
+    /// `f` le coût de cette factorisation : un retrait `p` (`L⁻¹ e`) plus `m n`
+    /// (ligne de `S`), une résolution `2 p + 2 m n` ; une factorisation neuve,
+    /// en proportion des inconnues gardées, plus sa résolution.
     fn worth_keeping(&self, remaining: usize) -> bool {
         let n = self.unknowns.len() as f64;
         let m = self.columns.len() as f64;
-        let r = remaining as f64;
+        let share = remaining as f64 / n;
         let k = (self.unknowns.len() - self.columns.len() - remaining) as f64;
-        let kept = k * (n * n / 2.0 + (m + k / 2.0) * n) + n * n + 2.0 * (m + k) * n;
-        let fresh = r * r * r / 6.0 + r * r;
+        let profile = self.lower.values.len() as f64;
+        let kept = k * (profile + (m + k / 2.0) * n) + 2.0 * profile + 2.0 * (m + k) * n;
+        let fresh = share * (self.lower.work() + 2.0 * profile);
         kept < fresh
     }
 
@@ -996,10 +1019,10 @@ impl Factor {
     }
 }
 
-/// Au plus `limit` passages, jusqu'à ce que rien ne change de plus de
-/// `tolerance` ; retourne le dernier plus grand changement. Chaque passage sauf
-/// le dernier est suivi du pas de [`Conjugate`], avec un coefficient par groupe :
-/// un groupe donne les mêmes bits seul ou avec d'autres.
+/// Au plus `limit` passages sur un groupe, jusqu'à ce que rien ne change de plus
+/// de `tolerance` ; retourne le dernier plus grand changement. Chaque passage sauf
+/// le dernier est suivi du pas de [`Conjugate`]. Toujours dans le même ordre : le
+/// gradient conjugué suppose que chaque passage applique la même opération.
 fn passes(
     solids: &mut [Solid],
     constraints: &mut [Constraint],
@@ -1007,19 +1030,19 @@ fn passes(
     tolerance: f64,
     limit: usize,
 ) -> f64 {
-    let ranks: Vec<usize> = (0..constraints.len()).collect();
-    let group = groups(solids, constraints);
-    let count = group.iter().map(|&g| g + 1).max().unwrap_or(0);
-    let mut conjugate = Conjugate::new(count);
+    let mut kernel = Kernel::new(solids, constraints, prepared);
+    let ranks: Vec<usize> = (0..kernel.len()).collect();
+    let mut conjugate = Conjugate::default();
     let mut change = 0.0;
     for pass in 0..limit {
-        conjugate.record(constraints, &ranks);
-        change = pass_once(solids, constraints, prepared);
+        conjugate.record(&kernel, &ranks);
+        change = ranks.iter().map(|&k| kernel.solve(k)).fold(0.0, f64::max);
         if change <= tolerance || pass + 1 == limit {
             break;
         }
-        conjugate.step(solids, constraints, &ranks, |k| group[k]);
+        conjugate.step(&mut kernel, &ranks);
     }
+    kernel.finish(solids, constraints);
     change
 }
 
@@ -1036,81 +1059,52 @@ fn passes(
 /// endormie transmettait `7 %` de quantité de mouvement en moins.
 ///
 /// Impulsions et vitesses restent liées : le pas ajouté est appliqué aux corps.
+#[derive(Default)]
 struct Conjugate {
     /// Impulsions avant le passage, puis résidu du passage.
-    before: Vec<(f64, DVec3)>,
-    direction: Vec<(f64, DVec3)>,
-    /// `‖r‖²` du passage précédent et du dernier, par groupe.
-    previous: Vec<f64>,
-    norm: Vec<f64>,
-    fresh: bool,
+    before: Vec<Impulse>,
+    direction: Vec<Impulse>,
+    /// `‖r‖²` du passage précédent ; `None` si la direction repart de zéro.
+    previous: Option<f64>,
 }
 
 impl Conjugate {
-    fn new(groups: usize) -> Self {
-        Self {
-            before: Vec::new(),
-            direction: Vec::new(),
-            previous: vec![0.0; groups],
-            norm: vec![0.0; groups],
-            fresh: true,
-        }
-    }
-
     /// La direction repart de zéro (l'ensemble des contraintes a changé).
     fn restart(&mut self) {
-        self.fresh = true;
+        self.previous = None;
     }
 
     /// Retient les impulsions des contraintes `ranks` avant un passage.
-    fn record(&mut self, constraints: &[Constraint], ranks: &[usize]) {
+    fn record(&mut self, kernel: &Kernel, ranks: &[usize]) {
         self.before.clear();
-        self.before.extend(
-            ranks
-                .iter()
-                .map(|&i| (constraints[i].push, constraints[i].drag)),
-        );
+        self.before
+            .extend(ranks.iter().map(|&k| kernel.impulses[k]));
     }
 
-    /// Pas ajouté après un passage sur les mêmes `ranks` ; `group(k)` donne le
-    /// groupe de la `k`-ième.
-    fn step(
-        &mut self,
-        solids: &mut [Solid],
-        constraints: &mut [Constraint],
-        ranks: &[usize],
-        group: impl Fn(usize) -> usize,
-    ) {
-        self.norm.iter_mut().for_each(|n| *n = 0.0);
-        for (k, (&i, before)) in ranks.iter().zip(&mut self.before).enumerate() {
-            let c = &constraints[i];
-            let r = (c.push - before.0, c.drag - before.1);
-            self.norm[group(k)] += r.0 * r.0 + r.1.length_squared();
-            *before = r;
-        }
-        if self.fresh {
-            self.direction.clone_from(&self.before);
-            self.fresh = false;
-        } else {
-            let directions = self.direction.iter_mut().zip(&self.before);
-            for (k, (&i, (p, r))) in ranks.iter().zip(directions).enumerate() {
-                let g = group(k);
-                if self.previous[g] <= 0.0 || self.norm[g] > self.previous[g] {
-                    *p = (0.0, DVec3::ZERO);
-                    continue;
-                }
-                let beta = self.norm[g] / self.previous[g];
-                let c = &mut constraints[i];
-                let push = (c.push + beta * p.0).max(0.0);
-                let drag = (c.drag + beta * p.1).clamp_length_max(c.friction * push);
-                let (normal, tangent) = (push - c.push, drag - c.drag);
-                c.push = push;
-                c.drag = drag;
-                c.apply(solids, c.normal * normal + tangent);
-                *p = (normal + r.0, tangent + r.1);
+    /// Pas ajouté après un passage sur les mêmes `ranks`.
+    fn step(&mut self, kernel: &mut Kernel, ranks: &[usize]) {
+        let mut norm = 0.0;
+        for (&k, before) in ranks.iter().zip(&mut self.before) {
+            let after = kernel.impulses[k];
+            for (before, after) in before.iter_mut().zip(after) {
+                *before = after - *before;
+                norm += *before * *before;
             }
         }
-        self.previous.clone_from(&self.norm);
+        match self.previous {
+            None => self.direction.clone_from(&self.before),
+            Some(previous) if previous <= 0.0 || norm > previous => {
+                self.direction.iter_mut().for_each(|p| *p = [0.0; 3]);
+            }
+            Some(previous) => {
+                let beta = norm / previous;
+                for ((&k, p), r) in ranks.iter().zip(&mut self.direction).zip(&self.before) {
+                    let added = kernel.add(k, p.map(|value| beta * value));
+                    *p = [added[0] + r[0], added[1] + r[1], added[2] + r[2]];
+                }
+            }
+        }
+        self.previous = Some(norm);
     }
 }
 
@@ -1351,48 +1345,47 @@ fn useful(
     let order = from_ground(solids, constraints);
     let mut active: Vec<usize> = Vec::with_capacity(order.len());
     let mut kept: Vec<usize> = Vec::with_capacity(order.len());
-    let mut conjugate = Conjugate::new(1);
+    let mut kernel = Kernel::new(solids, constraints, prepared);
+    let mut conjugate = Conjugate::default();
     for pass in 0..=limit {
         if pass > 0 {
-            conjugate.step(solids, constraints, &active, |_| 0);
+            conjugate.step(&mut kernel, &active);
         }
         if pass % REVIEW == 0 || pass == limit {
             kept.clone_from(&active);
             active.clear();
             let (mut lack, mut excess) = (0.0_f64, 0.0_f64);
-            for &index in &order {
-                let c = &constraints[index];
-                let missing = c.target - c.relative(solids).dot(c.normal);
+            for &k in &order {
+                let missing = kernel.missing(k);
+                let pushes = kernel.impulses[k][0] > 0.0;
                 lack = lack.max(missing);
-                if c.push > 0.0 {
+                if pushes {
                     excess = excess.max(-missing);
                 }
-                if c.push > 0.0 || missing > 0.0 {
-                    active.push(index);
+                if pushes || missing > 0.0 {
+                    active.push(k);
                 }
             }
-            if (lack <= accuracy && excess <= accuracy) || pass == limit {
-                return lack;
+            if lack <= accuracy && excess <= accuracy {
+                break;
             }
             if kept != active {
                 conjugate.restart();
             }
         }
-        conjugate.record(constraints, &active);
-        for &index in &active {
-            let c = &mut constraints[index];
-            let values = &prepared[index];
-            let relative = c.relative(solids).dot(c.normal);
-            let total = (c.push + (c.target - relative) / values.response).max(0.0);
-            let applied = total - c.push;
-            c.push = total;
-            c.apply(solids, c.normal * applied);
-            if c.friction > 0.0 && (c.push > 0.0 || c.drag != DVec3::ZERO) {
-                c.rub(solids, values);
-            }
+        if pass == limit {
+            break;
+        }
+        conjugate.record(&kernel, &active);
+        for &k in &active {
+            kernel.solve(k);
         }
     }
-    0.0
+    kernel.finish(solids, constraints);
+    constraints
+        .iter()
+        .map(|c| c.target - c.relative(solids).dot(c.normal))
+        .fold(0.0, f64::max)
 }
 
 /// Rebond selon **Poisson** : après la compression résolue par [`iterate`], on
@@ -1623,6 +1616,89 @@ mod tests {
                     .iter()
                     .all(|c| c.push >= 0.0 && c.drag.length() <= c.friction * c.push + 1e-12)
             );
+        }
+    }
+
+    /// Passage de référence, écrit directement sur les vecteurs : [`Kernel`] doit
+    /// donner le même résultat à l'arrondi près.
+    fn pass_once(
+        solids: &mut [Solid],
+        constraints: &mut [Constraint],
+        prepared: &[Prepared],
+    ) -> f64 {
+        let mut change = 0.0_f64;
+        for (c, values) in constraints.iter_mut().zip(prepared) {
+            let relative = c.relative(solids);
+            let response = values.response;
+            let total = (c.push + (c.target - relative.dot(c.normal)) / response).max(0.0);
+            let applied = total - c.push;
+            c.push = total;
+            change = change.max((applied * response).abs());
+            c.apply(solids, c.normal * applied);
+
+            // Sans poussée ni frottement acquis, il n'y a rien à calculer.
+            if c.friction > 0.0 && (c.push > 0.0 || c.drag != DVec3::ZERO) {
+                change = change.max(rub(c, solids, values));
+            }
+        }
+        change
+    }
+
+    /// Frottement de Coulomb : adhérence si l'impulsion qui annule le
+    /// glissement tient dans le cône, sinon glissement à `μ Pn`. Retourne le
+    /// changement de vitesse.
+    fn rub(c: &mut Constraint, solids: &mut [Solid], prepared: &Prepared) -> f64 {
+        let &Prepared {
+            u,
+            v,
+            uu,
+            uv,
+            vv,
+            determinant,
+            largest,
+            ..
+        } = prepared;
+        if determinant <= 0.0 {
+            return 0.0;
+        }
+        let slip = c.relative(solids);
+        let (su, sv) = (slip.dot(u), slip.dot(v));
+        let stop =
+            u * ((uv * sv - vv * su) / determinant) + v * ((uv * su - uu * sv) / determinant);
+        let limit = c.friction * c.push;
+        let mut total = c.drag + stop;
+        if total.length() > limit {
+            // Glissement : Coulomb impose une force **opposée au glissement**.
+            // La réponse 2 × 2 dévierait sa direction ; on avance donc le long
+            // du glissement, d'un pas borné par la plus grande réponse.
+            let tangent = slip - c.normal * slip.dot(c.normal);
+            total = (c.drag - tangent / largest).clamp_length_max(limit);
+        }
+        let applied = total - c.drag;
+        c.drag = total;
+        c.apply(solids, applied);
+        applied.length() * uu.max(vv)
+    }
+
+    /// Le noyau compact suit la passe de référence, à l'arrondi près.
+    #[test]
+    fn the_kernel_follows_the_reference_pass() {
+        for friction in [0.0, 0.05, 0.5] {
+            let (mut plain, mut alone) = piles(&[5, 3], friction);
+            let (mut solids, mut constraints) = piles(&[5, 3], friction);
+            let prepared: Vec<Prepared> = alone.iter().map(|c| c.prepare(&plain)).collect();
+            for _ in 0..40 {
+                let expected = pass_once(&mut plain, &mut alone, &prepared);
+                let change = passes(&mut solids, &mut constraints, &prepared, 0.0, 1);
+                assert!((change - expected).abs() <= 1e-12, "{change} {expected}");
+            }
+            for (s, e) in solids.iter().zip(&plain) {
+                assert!((s.velocity - e.velocity).length() <= 1e-12);
+                assert!((s.angular - e.angular).length() <= 1e-12);
+            }
+            for (c, e) in constraints.iter().zip(&alone) {
+                assert!((c.push - e.push).abs() <= 1e-11 && (c.drag - e.drag).length() <= 1e-11);
+            }
         }
     }
 
@@ -1984,7 +2060,8 @@ mod tests {
         let (mut solids, mut constraints) = piles(&[5, 4, 6], 0.5);
         let prepared: Vec<Prepared> = constraints.iter().map(|c| c.prepare(&solids)).collect();
         passes(&mut solids, &mut constraints, &prepared, 0.0, 20);
-        let all = unknowns(&constraints, &Held::none(&constraints));
+        let order = elimination(&solids, &constraints);
+        let all = unknowns(&constraints, &order, &Held::none(&constraints));
         assert!(all.len() > 30);
         let mut kept = Factor::new(&solids, &constraints, &all).unwrap();
         let full = kept.solve(&solids, &constraints, &all).unwrap();

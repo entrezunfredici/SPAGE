@@ -20,6 +20,10 @@ use crate::{
     Particle, ReferenceFrame, Rotation, Shape, SimulationError,
 };
 
+mod debris;
+
+use debris::Debris;
+
 type Models = Vec<Box<dyn ForceModel>>;
 
 /// État proposé pour un corps à la fin d'un pas.
@@ -54,6 +58,8 @@ pub struct Simulation {
     impulses: Vec<ContactImpulse>,
     /// Corps endormis ; `None` tant que le sommeil n'est pas demandé.
     sleep: Option<Sleeping>,
+    /// Corps qui subissent la scène sans agir sur elle ([`Simulation::set_debris`]).
+    debris: Debris,
     /// Rotules entre corps, ou entre un corps et le monde.
     pins: Vec<Pinned>,
     hinges: Vec<Hinge>,
@@ -114,6 +120,7 @@ pub struct Checkpoint {
     report: ContactReport,
     impulses: Vec<ContactImpulse>,
     sleep: Option<Sleeping>,
+    debris: Debris,
     energy: (EnergyBalance, EnergyBalance),
 }
 
@@ -210,6 +217,7 @@ impl Simulation {
             report: ContactReport::default(),
             impulses: Vec::new(),
             sleep: None,
+            debris: Debris::default(),
             pins: Vec::new(),
             hinges: Vec::new(),
             revision: 0,
@@ -282,12 +290,39 @@ impl Simulation {
 
     /// Vrai si le corps dort.
     pub fn is_asleep(&self, id: BodyId) -> bool {
-        self.sleep.as_ref().is_some_and(|s| s.is_asleep(id))
+        self.debris.is_still(id) || self.sleep.as_ref().is_some_and(|s| s.is_asleep(id))
     }
 
     /// Nombre de corps endormis.
     pub fn sleeping_bodies(&self) -> usize {
-        self.sleep.as_ref().map_or(0, Sleeping::count)
+        self.debris.still() + self.sleep.as_ref().map_or(0, Sleeping::count)
+    }
+
+    /// Fait d'un corps mobile un **débris** : il heurte les autres corps et s'y
+    /// pose, mais eux ne le sentent pas, et deux débris se traversent. Beaucoup
+    /// moins cher quand de nombreux petits morceaux tombent ensemble ; à réserver
+    /// à des corps légers devant ceux qu'ils touchent. Définitif : redevenu
+    /// ordinaire, un débris pourrait se trouver dans un autre. Refusé pour un corps
+    /// articulé ou sans forme. Ses contacts ne figurent pas dans
+    /// [`Self::contact_impulses`], ni son énergie dans [`Self::energy_balance`].
+    pub fn set_debris(&mut self, id: BodyId) -> Result<(), SimulationError> {
+        if self.world.particle(id).is_none()
+            || self.world.collider(id).is_none()
+            || self.is_pinned(id)
+        {
+            return Err(SimulationError::IncompatibleModel(
+                "un débris est un corps mobile, avec une forme et sans articulation",
+            ));
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.wake(id);
+        self.debris.insert(id);
+        Ok(())
+    }
+
+    /// Vrai si le corps est un débris ([`Self::set_debris`]).
+    pub fn is_debris(&self, id: BodyId) -> bool {
+        self.debris.contains(id)
     }
 
     /// Attache à un point fixe du monde le point du corps qui s'y trouve
@@ -544,6 +579,7 @@ impl Simulation {
             report: self.report,
             impulses: self.impulses.clone(),
             sleep: self.sleep.clone(),
+            debris: self.debris.clone(),
             energy: (self.energy_step, self.energy_total),
         }
     }
@@ -567,6 +603,7 @@ impl Simulation {
         self.report = checkpoint.report;
         self.impulses = checkpoint.impulses.clone();
         self.sleep = checkpoint.sleep.clone();
+        self.debris = checkpoint.debris.clone();
         (self.energy_step, self.energy_total) = checkpoint.energy;
         Ok(())
     }
@@ -574,10 +611,12 @@ impl Simulation {
     /// Note un changement de configuration : les points de sauvegarde antérieurs
     /// ne sont plus restaurables.
     fn reconfigure(&mut self) {
+        self.debris.wake_all();
         self.revision = self.revision.wrapping_add(1);
     }
 
     fn wake(&mut self, id: BodyId) {
+        self.debris.wake(id);
         if let Some(sleep) = &mut self.sleep {
             sleep.wake(id, &mut self.cache);
         }
@@ -769,6 +808,7 @@ impl Simulation {
         if let Some(sleep) = &mut self.sleep {
             sleep.remove(id, &mut self.cache);
         }
+        self.debris.remove(id);
         let removed = self.world.despawn(id);
         if removed {
             self.reconfigure();
@@ -820,7 +860,7 @@ impl Simulation {
             .world
             .dynamic_ids()
             .into_iter()
-            .filter(|&id| !self.is_asleep(id) && !held.contains(&id))
+            .filter(|&id| !self.is_asleep(id) && !self.is_debris(id) && !held.contains(&id))
             .map(|id| self.next_state(id, step))
             .collect::<Result<Vec<_>, SimulationError>>()?;
         // Mémoire des écarts neuve : l'aperçu n'abîme pas celle du vrai pas.
@@ -894,7 +934,7 @@ impl Simulation {
             .world
             .dynamic_ids()
             .into_iter()
-            .filter(|&id| !self.is_asleep(id))
+            .filter(|&id| !self.is_asleep(id) && !self.is_debris(id))
             .map(|id| self.next_state(id, step))
             .collect::<Result<Vec<_>, SimulationError>>()?;
         // Avec le sommeil, la mémoire des écarts sert avant la résolution.
@@ -919,6 +959,15 @@ impl Simulation {
                 return Err(error);
             }
         };
+        let debris = match self.resolve_debris(&next, step, gaps.compute()) {
+            Ok(debris) => debris,
+            Err(error) => {
+                if let Some(sleep) = &mut self.sleep {
+                    sleep.undo(woken, &mut self.cache);
+                }
+                return Err(error);
+            }
+        };
         // Énergie des corps éveillés avant le pas : les dormeurs ne changent pas.
         let track = self.track_energy;
         let before: f64 = if track {
@@ -934,6 +983,7 @@ impl Simulation {
             }
         }
         self.cache = cache;
+        self.commit_debris(debris);
         self.report = report;
         self.step = step;
 

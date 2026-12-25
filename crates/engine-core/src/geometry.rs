@@ -1,7 +1,7 @@
 //! Écart entre deux pièces (GJK, EPA) et instant de leur premier contact.
 //! Voir `.agents/knowledge/physics/mechanics/contacts.md`.
 
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
 use crate::Shape;
 
@@ -124,7 +124,19 @@ fn convex_gap(a: Piece<'_>, b: Piece<'_>) -> Option<Gap> {
     a.shape.support(DVec3::X)?;
     b.shape.support(DVec3::X)?;
     // Support de la différence de Minkowski A - B.
-    let support = |direction: DVec3| offset + a.support(direction) - b.support(-direction);
+    // Rotations en matrices : converties une fois, appliquées des dizaines de fois.
+    let (turn_a, turn_b) = (DMat3::from_quat(a.rotation), DMat3::from_quat(b.rotation));
+    let far = |shape: &dyn Shape, turn: &DMat3, direction: DVec3| {
+        let local = DVec3::new(
+            turn.x_axis.dot(direction),
+            turn.y_axis.dot(direction),
+            turn.z_axis.dot(direction),
+        );
+        *turn * shape.support(local).unwrap_or_default()
+    };
+    let support = |direction: DVec3| {
+        offset + far(a.shape, &turn_a, direction) - far(b.shape, &turn_b, -direction)
+    };
     let size = scale(a.size, b.size);
     let radii = a.shape.rounding() + b.shape.rounding();
     Some(match gjk(&support, offset, size) {
@@ -207,77 +219,87 @@ fn gjk(support: &impl Fn(DVec3) -> DVec3, offset: DVec3, size: f64) -> Result<DV
 /// 24 % plus rapides sur l'effondrement d'un mur de béton. Pas identique au bit
 /// près : l'empreinte d'un tas du banc change à l'arrondi (scène chaotique), ses
 /// grandeurs physiques non ; les autres empreintes du banc sont inchangées.
+///
+/// Tous les sous-ensembles partagent ce sommet : une seule matrice de Gram, des
+/// arêtes qui en partent, sert à toutes les projections.
 fn nearest_on_simplex(simplex: &Simplex) -> (DVec3, Simplex) {
-    let mut best: Option<(DVec3, Simplex)> = None;
-    let newest = 1_u32 << (simplex.count - 1);
-    for mask in (1..(1_u32 << simplex.count)).filter(|mask| mask & newest != 0) {
-        let mut subset = Simplex::EMPTY;
-        for (i, &point) in simplex.points().iter().enumerate() {
-            if mask & (1 << i) != 0 {
-                subset.push(point);
-            }
-        }
-        let Some(point) = project_origin(subset.points()) else {
+    let others = simplex.count - 1;
+    let newest = simplex.points[others];
+    let mut edges = [DVec3::ZERO; 3];
+    for (edge, &point) in edges.iter_mut().zip(&simplex.points[..others]) {
+        *edge = point - newest;
+    }
+    let gram = edges.map(|row| edges.map(|column| row.dot(column)));
+    let goal = edges.map(|edge| -edge.dot(newest));
+    let mut best = (newest, newest.length_squared(), 0_usize);
+    for mask in 1..(1_usize << others) {
+        let Some(weights) = project_origin(&gram, &goal, mask) else {
             continue;
         };
-        let better = best.as_ref().is_none_or(|(current, kept)| {
-            let (new, old) = (point.length_squared(), current.length_squared());
-            new < old || (new == old && subset.count < kept.count)
-        });
-        if better {
-            best = Some((point, subset));
+        let point = newest + edges[0] * weights[0] + edges[1] * weights[1] + edges[2] * weights[2];
+        let square = point.length_squared();
+        if square < best.1 || (square == best.1 && mask.count_ones() < best.2.count_ones()) {
+            best = (point, square, mask);
         }
     }
-    best.expect("un sommet seul convient toujours")
+    let mut kept = Simplex::EMPTY;
+    for (i, &point) in simplex.points[..others].iter().enumerate() {
+        if best.2 & (1 << i) != 0 {
+            kept.push(point);
+        }
+    }
+    kept.push(newest);
+    (best.0, kept)
 }
 
-/// Projection de l'origine sur l'enveloppe affine, si elle tombe à l'intérieur
-/// du simplexe.
-fn project_origin(points: &[DVec3]) -> Option<DVec3> {
-    let base = points[0];
-    let n = points.len() - 1;
-    let mut edges = [DVec3::ZERO; 3];
-    for (edge, &point) in edges.iter_mut().zip(&points[1..]) {
-        *edge = point - base;
-    }
-    let edges = &edges[..n];
-    let mut system = [[0.0_f64; 4]; 3];
-    for row in 0..n {
-        for column in 0..n {
-            system[row][column] = edges[row].dot(edges[column]);
+/// Projection de l'origine sur l'enveloppe affine du dernier sommet et de ceux de
+/// `mask` : poids de chaque arête, si elle tombe à l'intérieur du simplexe.
+fn project_origin(gram: &[[f64; 3]; 3], goal: &[f64; 3], mask: usize) -> Option<[f64; 3]> {
+    let mut chosen = [0; 3];
+    let mut n = 0;
+    for i in 0..3 {
+        if mask & (1 << i) != 0 {
+            chosen[n] = i;
+            n += 1;
         }
-        system[row][n] = -edges[row].dot(base);
     }
-    let largest = (0..n).map(|i| system[i][i]).fold(0.0, f64::max);
-
+    let chosen = &chosen[..n];
+    let largest = chosen.iter().map(|&i| gram[i][i]).fold(0.0, f64::max);
     // Élimination de Gauss ; la matrice de Gram est symétrique positive.
+    let mut system = [[0.0_f64; 4]; 3];
+    for (row, &i) in system.iter_mut().zip(chosen) {
+        for (value, &j) in row.iter_mut().zip(chosen) {
+            *value = gram[i][j];
+        }
+        row[3] = goal[i];
+    }
     for pivot in 0..n {
-        if system[pivot][pivot] <= 1e-14 * largest {
+        let above = system[pivot];
+        if above[pivot] <= 1e-14 * largest {
             return None;
         }
-        for row in (pivot + 1)..n {
-            let factor = system[row][pivot] / system[pivot][pivot];
-            for column in pivot..=n {
-                system[row][column] -= factor * system[pivot][column];
+        for row in &mut system[pivot + 1..n] {
+            let factor = row[pivot] / above[pivot];
+            for column in pivot + 1..n {
+                row[column] -= factor * above[column];
             }
+            row[3] -= factor * above[3];
         }
     }
     let mut weights = [0.0_f64; 3];
+    let mut first = 1.0;
     for row in (0..n).rev() {
-        let known: f64 = ((row + 1)..n).map(|c| system[row][c] * weights[c]).sum();
-        weights[row] = (system[row][n] - known) / system[row][row];
+        let known: f64 = (row + 1..n)
+            .map(|c| system[row][c] * weights[chosen[c]])
+            .sum();
+        let weight = (system[row][3] - known) / system[row][row];
+        if weight < -1e-12 {
+            return None;
+        }
+        weights[chosen[row]] = weight;
+        first -= weight;
     }
-
-    let first = 1.0 - weights[..n].iter().sum::<f64>();
-    if first < -1e-12 || weights[..n].iter().any(|&w| w < -1e-12) {
-        return None;
-    }
-    Some(
-        edges
-            .iter()
-            .zip(weights)
-            .fold(base, |point, (&edge, weight)| point + edge * weight),
-    )
+    (first >= -1e-12).then_some(weights)
 }
 
 /// Face du polytope de EPA, sommets dans le sens direct vu de l'extérieur.

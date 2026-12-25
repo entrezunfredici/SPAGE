@@ -157,6 +157,9 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
             metres(size.z)
         ),
     };
+    if brush.is_fixed() {
+        shape += " (TAILLE FIXE)";
+    }
     let turn = brush.angles * 180.0 / std::f64::consts::PI;
     shape += &format!(
         "   ROTATION X {:.0}  Y {:.0}  Z {:.0}",
@@ -379,7 +382,7 @@ mod tests {
                 }
             }
         };
-        for line in crate::outline::Drawing::new(&brush).lines() {
+        for line in crate::sketch::Drawing::new(&brush).lines() {
             assert!(
                 line.chars().all(|c| c == ' ' || glyph(c) != [0; 7]),
                 "{line}"

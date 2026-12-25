@@ -76,15 +76,24 @@ fn below(vertices: &[DVec3], normal: DVec3, at: f64) -> Vec<DVec3> {
         .filter(|&v| height(v) <= 0.0)
         .collect();
     // Toutes les paires de sommets : les points en trop sont dans la section,
-    // donc écartés par l'enveloppe.
+    // dont seul le tour est gardé, l'enveloppe en volume coûtant bien plus cher.
+    let u = normal.any_orthonormal_vector();
+    let v = normal.cross(u);
+    let mut section = Vec::new();
     for (i, &a) in vertices.iter().enumerate() {
         for &b in &vertices[i + 1..] {
             let (ha, hb) = (height(a), height(b));
             if ha * hb < 0.0 {
-                kept.push(a + (b - a) * (ha / (ha - hb)));
+                let point = a + (b - a) * (ha / (ha - hb));
+                section.push(DVec2::new(point.dot(u), point.dot(v)));
             }
         }
     }
+    kept.extend(
+        hull(&section)
+            .iter()
+            .map(|p| u * p.x + v * p.y + normal * at),
+    );
     crate::fracture::corners(&kept)
 }
 
@@ -114,7 +123,7 @@ fn ordered(tool: &[DVec3]) -> Vec<(DVec3, f64)> {
 
 /// `solid` moins `tool`, deux polyèdres convexes : morceaux convexes disjoints
 /// qui couvrent le reste. `None` si l'outil ne le touche pas.
-pub(crate) fn subtract(solid: &[DVec3], tool: &[DVec3]) -> Option<Vec<Vec<DVec3>>> {
+pub fn subtract(solid: &[DVec3], tool: &[DVec3]) -> Option<Vec<Vec<DVec3>>> {
     let planes = ordered(tool);
     if planes.len() < 4 {
         return None;
@@ -249,6 +258,23 @@ pub(crate) fn seam(a: &[Side], b: &[Side]) -> Option<Section> {
     None
 }
 
+/// Vrai si la matière relie tous ces morceaux convexes, face contre face.
+pub fn in_one_piece(pieces: &[Vec<DVec3>]) -> bool {
+    let faces: Vec<Vec<Side>> = pieces.iter().map(|piece| sides(piece)).collect();
+    let mut left: Vec<usize> = (1..pieces.len()).collect();
+    let mut reached = vec![0];
+    while let Some(from) = reached.pop() {
+        left.retain(|&to| {
+            let joined = seam(&faces[from], &faces[to]).is_some();
+            if joined {
+                reached.push(to);
+            }
+            !joined
+        });
+    }
+    left.is_empty()
+}
+
 /// Part d'une section de fixation qui revient à ce morceau. La normale de la
 /// section sort du morceau si `outwards`, y entre sinon.
 pub(crate) fn footprint(vertices: &[DVec3], section: &Section, outwards: bool) -> Option<Section> {
@@ -341,19 +367,7 @@ mod tests {
                 );
                 assert!(pieces.len() <= sides as usize + 1);
                 // Tous reliés de proche en proche par une vraie section.
-                let faces: Vec<_> = pieces.iter().map(|p| super::sides(p)).collect();
-                let mut reached = vec![0];
-                for step in 0..pieces.len() {
-                    let Some(&from) = reached.get(step) else {
-                        break;
-                    };
-                    for to in 0..pieces.len() {
-                        if !reached.contains(&to) && seam(&faces[from], &faces[to]).is_some() {
-                            reached.push(to);
-                        }
-                    }
-                }
-                assert_eq!(reached.len(), pieces.len());
+                assert!(in_one_piece(&pieces));
             }
         }
         let far = block(DVec3::splat(3.0), DVec3::splat(4.0));

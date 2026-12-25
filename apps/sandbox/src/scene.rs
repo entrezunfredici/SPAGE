@@ -342,6 +342,8 @@ pub struct Scene {
     target: DVec3,
     /// Le sol.
     ground: BodyId,
+    /// Mode éco : voir [`Scene::set_eco`].
+    eco: bool,
     /// Enregistrement en cours, pour la relecture.
     tape: Option<Tape>,
     /// La scène de départ et ce qui y a été fait avant le premier pas.
@@ -598,6 +600,11 @@ fn stress_color(utilization: f64) -> [f32; 3] {
     [heat, 1.0 - heat, 0.15]
 }
 
+/// Pièces éveillées à partir desquelles les petits morceaux deviennent des débris.
+const CROWD: usize = 60;
+/// Masse (kg) sous laquelle un morceau peut devenir un débris.
+const LIGHT: f64 = 20.0;
+
 impl Scene {
     pub fn new(kind: Kind) -> Result<Self, SimulationError> {
         // Le moteur démarre avec un corps : un témoin, aussitôt retiré.
@@ -631,6 +638,7 @@ impl Scene {
             player: None,
             target: DVec3::ZERO,
             ground,
+            eco: false,
             tape: None,
             kind,
             journal: Vec::new(),
@@ -728,8 +736,11 @@ impl Scene {
     }
 
     /// Mode éco d'Optimix : séparation économe des recouvrements
-    /// ([`Simulation::use_economical_separation`]).
+    /// ([`Simulation::use_economical_separation`]), et petits morceaux de casse en
+    /// débris quand la scène est chargée ([`Simulation::set_debris`]). Un débris le
+    /// reste si le mode est coupé ensuite.
     pub fn set_eco(&mut self, eco: bool) {
+        self.eco = eco;
         if eco {
             self.simulation.use_economical_separation();
         } else {
@@ -1057,7 +1068,7 @@ impl Scene {
         self.ball(position, velocity)
     }
 
-    fn ball(&mut self, position: DVec3, velocity: DVec3) -> Result<(), SimulationError> {
+    pub fn ball(&mut self, position: DVec3, velocity: DVec3) -> Result<(), SimulationError> {
         let mut spawn = decor(
             position,
             Form::Sphere,
@@ -1141,6 +1152,7 @@ impl Scene {
             ));
             let pieces: Vec<PartId> = fracture.fragments.iter().map(|f| f.id).collect();
             self.shatter(fracture)?;
+            self.lighten(&pieces)?;
             self.crack(&pieces);
         }
         let gone: Vec<PartId> = self
@@ -1251,6 +1263,28 @@ impl Scene {
             return Ok(());
         };
         self.replace(whole, fracture.fragments)
+    }
+
+    /// En mode éco, allège le calcul quand beaucoup de pièces bougent : les petits morceaux
+    /// libres deviennent des débris ([`Simulation::set_debris`]).
+    fn lighten(&mut self, pieces: &[PartId]) -> Result<(), SimulationError> {
+        if !self.eco || self.len() - self.simulation.sleeping_bodies().min(self.len()) < CROWD {
+            return Ok(());
+        }
+        for &id in pieces {
+            let light = self.objects.get(&id).is_some_and(|o| o.mass < LIGHT);
+            if light
+                && !self.structures.anchored(id)
+                && let Some(body) = self.structures.body(id)
+                && self
+                    .simulation
+                    .body(body)
+                    .is_some_and(|p| p.mass().0 < LIGHT)
+            {
+                self.simulation.set_debris(body)?;
+            }
+        }
+        Ok(())
     }
 
     /// Crée l'apparence des morceaux qui remplacent une pièce.
@@ -1522,12 +1556,30 @@ impl View {
         nearest(eye, direction, parts)
     }
 
+    /// Position et orientation calculées de chaque pièce.
+    pub fn poses(&self) -> impl Iterator<Item = (PartId, DVec3, DQuat)> {
+        self.parts
+            .iter()
+            .map(|part| (part.id, part.drawn.position, part.drawn.orientation))
+    }
+
     /// Les pièces ; avec `stress`, les pièces liées sont colorées par leurs efforts.
     pub fn drawn(&self, stress: bool) -> impl Iterator<Item = Drawn> {
+        self.drawn_at(stress, |_, position, orientation| (position, orientation))
+    }
+
+    /// Comme [`Self::drawn`], chaque pièce étant montrée où `place` le décide.
+    pub fn drawn_at(
+        &self,
+        stress: bool,
+        place: impl Fn(PartId, DVec3, DQuat) -> (DVec3, DQuat),
+    ) -> impl Iterator<Item = Drawn> {
         self.parts
             .iter()
             .map(move |part| {
                 let mut drawn = part.drawn;
+                (drawn.position, drawn.orientation) =
+                    place(part.id, drawn.position, drawn.orientation);
                 if stress && let Some(value) = part.stress {
                     drawn.visual.color = stress_color(value);
                     drawn.visual.opacity = 1.0;
@@ -2363,6 +2415,38 @@ mod tests {
             times[479],
             total
         );
+    }
+
+    /// Seul le mode éco allège, et seulement les petites pièces d'une scène chargée.
+    #[test]
+    fn only_the_eco_mode_turns_light_pieces_into_debris() {
+        let debris = |eco: bool, count: usize| {
+            let mut scene = Scene::new(Kind::Site).unwrap();
+            scene.set_eco(eco);
+            let before = scene.len();
+            for i in 0..count {
+                let at = DVec3::new(i as f64 * 0.5 - 20.0, 8.0, 2.0);
+                let mut spawn = cube(at, 0.3, BRICK).unwrap();
+                spawn.mass = if i % 2 == 0 { 5.0 } else { 50.0 };
+                scene.add(spawn, &[]).unwrap();
+            }
+            let pieces: Vec<PartId> = scene.objects.keys().copied().skip(before).collect();
+            scene.lighten(&pieces).unwrap();
+            let light = |id: &&PartId| {
+                let body = scene.structures.body(**id).unwrap();
+                scene.simulation.is_debris(body)
+            };
+            let light: Vec<f64> = pieces
+                .iter()
+                .filter(light)
+                .map(|id| scene.objects[id].mass)
+                .collect();
+            assert!(light.iter().all(|&mass| mass < LIGHT));
+            light.len()
+        };
+        assert_eq!(debris(false, 80), 0);
+        assert_eq!(debris(true, 20), 0);
+        assert_eq!(debris(true, 80), 40);
     }
 
     #[test]

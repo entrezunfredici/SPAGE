@@ -3,7 +3,11 @@
 //! ```sh
 //! cargo test --release -p sandbox game_load -- --ignored --nocapture
 //! JEU=eboulis cargo test --release -p sandbox game_load -- --ignored --nocapture
+//! ECO=1 cargo test --release -p sandbox game_load -- --ignored --nocapture
 //! ```
+//!
+//! `ECO=1` joue en mode éco. Les débris n'agissent pas sur le reste : l'énergie et
+//! les recouvrements sont alors ceux des autres pièces.
 //!
 //! Chaque scène à chocs est jouée sur plusieurs départs décalés de quelques
 //! millimètres : une trajectoire seule ne juge rien, son coût varie d'un facteur
@@ -31,7 +35,7 @@ const GAIN: f64 = 1e-2;
 /// Une scène de charge : nom, départs, pas mesurés, construction.
 type Load = (&'static str, u32, usize, fn(f64) -> Scene);
 
-const LOADS: [Load; 8] = [
+const LOADS: [Load; 9] = [
     ("mur-libre-48", DRAWS, 240, |shift| loose_wall(8, 6, shift)),
     ("eboulis-50", DRAWS, 360, |shift| heap(50, shift)),
     ("eboulis-100", DRAWS, 240, |shift| heap(100, shift)),
@@ -43,11 +47,20 @@ const LOADS: [Load; 8] = [
         scene
     }),
     ("bloc-brise", DRAWS, 360, spiked_block),
+    ("murs-beton-verre", DRAWS, 240, stacked_walls),
     ("decor-3000", 1, 120, |_| sleeping_town(3000)),
 ];
 
 fn empty() -> Scene {
-    Scene::new(Kind::Site).unwrap()
+    let mut scene = Scene::new(Kind::Site).unwrap();
+    scene.set_eco(std::env::var("ECO").is_ok_and(|eco| eco == "1"));
+    scene
+}
+
+/// Vrai pour un morceau simplifié par le mode éco.
+fn is_debris(scene: &Scene, id: PartId) -> bool {
+    let body = scene.structures.body(id);
+    body.is_some_and(|body| scene.simulation.is_debris(body))
 }
 
 fn run(scene: &mut Scene, steps: u32) {
@@ -154,6 +167,40 @@ fn spiked_block(shift: f64) -> Scene {
     scene
 }
 
+/// Six murs de béton de 3 m posés les uns sur les autres, percutés par une
+/// boule de verre de 1 m (1,3 t) à 15 m/s, la vitesse d'une descente de 11 m.
+fn stacked_walls(shift: f64) -> Scene {
+    let mut scene = empty();
+    let mut place = |name: &str, form: Form, size: DVec3, at: DVec3, velocity: DVec3| {
+        let material = material(name);
+        let model = model(form, size, 6).unwrap();
+        let spawn = Spawn {
+            position: at,
+            orientation: DQuat::IDENTITY,
+            velocity,
+            mass: material.density * model.volume,
+            model,
+            color: material.color,
+            material,
+            brush: None,
+        };
+        scene.add(spawn, &[]).unwrap();
+    };
+    for row in 0..6 {
+        let at = DVec3::new(0.0, 3.0, 0.5 + f64::from(row));
+        place(
+            "BETON",
+            Form::Block,
+            DVec3::new(3.0, 0.3, 1.0),
+            at,
+            DVec3::ZERO,
+        );
+    }
+    let from = DVec3::new(0.3 + shift, 1.5, 1.2);
+    place("VERRE", Form::Sphere, DVec3::ONE, from, DVec3::Y * 15.0);
+    scene
+}
+
 /// Grand décor immobile, puis une boule.
 fn sleeping_town(count: i32) -> Scene {
     let mut scene = empty();
@@ -170,12 +217,12 @@ fn sleeping_town(count: i32) -> Scene {
     scene
 }
 
-/// Énergies cinétique et mécanique, en J.
+/// Énergies cinétique et mécanique, en J, débris exclus.
 fn energy(scene: &Scene) -> (f64, f64) {
     let simulation = &scene.simulation;
     let (mut kinetic, mut potential) = (0.0, 0.0);
     for id in simulation.bodies() {
-        let Some(body) = simulation.body(id) else {
+        let Some(body) = simulation.body(id).filter(|_| !simulation.is_debris(id)) else {
             continue;
         };
         let mass = body.mass().0;
@@ -192,11 +239,13 @@ fn energy(scene: &Scene) -> (f64, f64) {
     (kinetic, kinetic + potential)
 }
 
-/// Plus grand recouvrement entre deux pièces de corps différents, en m.
+/// Plus grand recouvrement entre deux pièces de corps différents, en m, débris
+/// exclus.
 fn overlap(scene: &Scene) -> f64 {
     let mut placed: Vec<_> = scene
         .objects
         .iter()
+        .filter(|&(&id, _)| !is_debris(scene, id))
         .filter_map(|(&id, object)| {
             let (at, turn) = scene.placed(id)?;
             let (low, high) = bounds(object.shape.as_ref(), at, turn);
@@ -435,6 +484,7 @@ fn building_collapse() {
         let potential: f64 = scene
             .objects
             .iter()
+            .filter(|&(&id, _)| !is_debris(scene, id))
             .filter_map(|(&id, object)| Some((object.mass, scene.placed(id)?.0)))
             .map(|(mass, at)| -mass * GRAVITY.dot(at))
             .sum();

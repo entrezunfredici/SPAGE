@@ -1,39 +1,32 @@
-//! Forme sur mesure : un contour dessiné sur une grille, creux ou non, puis
-//! épaissi.
+//! Forme sur mesure : un contour épaissi, dont chaque face peut être découpée et
+//! percée par ses propres dessins.
 
-use engine_core::DVec3;
+use std::fmt::Write;
+use std::sync::{Mutex, PoisonError};
 
-use crate::build::{Brush, Form};
-use crate::hud::Quad;
+use engine_core::{ConvexHull, DVec2, DVec3, Shape};
+use physics_structures::{Structures, in_one_piece, subtract};
 
-/// Sommet de la grille : colonne et ligne, de 0 à [`CELLS`].
-pub type Node = (u8, u8);
+/// Point d'un dessin, en centièmes de case.
+pub type Node = (u16, u16);
 
-/// Cases de la grille de dessin, dans chaque sens.
-pub const CELLS: u8 = 20;
-/// Côté d'une case, en mètres, pour les dimensions d'un nouveau contour.
-const CELL: f64 = 0.1;
-/// Sommets au plus.
-pub const MOST: usize = 16;
+/// Centièmes de case par case.
+pub const CASE: u16 = 100;
+/// Côté de la grille du dessus, et hauteur la plus grande.
+pub const SPAN: u16 = 20 * CASE;
+/// Sommets au plus par contour.
+pub const MOST: usize = 24;
+/// Découpes et trous au plus.
+pub const MOST_CUTS: usize = 24;
+/// Côté d'une case, en mm : valeur d'un nouveau dessin et limites.
+pub const CELL: u32 = 100;
+pub const CELLS: std::ops::RangeInclusive<u32> = 5..=5000;
+/// Une unité du dessin pendant la découpe, en m : une case y mesure 0,1 m.
+const UNIT: f64 = 1e-3;
+/// Dépassement des outils hors de la face, en unités.
+const MARGIN: f64 = 2.0;
 
-/// Contour simple (qui ne se croise pas), dans le sens direct, à partir de son
-/// premier sommet dans l'ordre des colonnes. Seules ses proportions comptent : les
-/// dimensions du pinceau l'étirent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outline {
-    /// Les places non utilisées restent à zéro.
-    nodes: [Node; MOST],
-    count: usize,
-}
-
-impl Default for Outline {
-    /// Un trapèze.
-    fn default() -> Self {
-        Self::new(&[(0, 0), (8, 0), (6, 4), (2, 4)]).expect("contour valable")
-    }
-}
-
-fn cross(a: Node, b: Node, c: Node) -> i32 {
+pub fn cross(a: Node, b: Node, c: Node) -> i32 {
     let [ax, ay, bx, by, cx, cy] = [a.0, a.1, b.0, b.1, c.0, c.1].map(i32::from);
     (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
 }
@@ -58,9 +51,9 @@ fn twice_area(nodes: &[Node]) -> i32 {
         .sum()
 }
 
-/// Distance d'un sommet à un segment, en cases.
-fn away(p: Node, a: Node, b: Node) -> f64 {
-    let [p, a, b] = [p, a, b].map(|n| glam::DVec2::new(n.0.into(), n.1.into()));
+/// Distance d'un sommet à un segment.
+pub fn away(p: Node, a: Node, b: Node) -> f64 {
+    let [p, a, b] = [p, a, b].map(flat);
     let along = (p - a).dot(b - a) / (b - a).length_squared().max(1.0);
     p.distance(a.lerp(b, along.clamp(0.0, 1.0)))
 }
@@ -81,7 +74,7 @@ fn touch(a: Node, b: Node, c: Node, d: Node) -> bool {
 }
 
 /// Vrai si le contour fermé ne se croise ni ne se touche, et n'est pas plat.
-fn simple(nodes: &[Node]) -> bool {
+pub fn simple(nodes: &[Node]) -> bool {
     let n = nodes.len();
     let edge = |i: usize| (nodes[i], nodes[(i + 1) % n]);
     twice_area(nodes) != 0
@@ -112,383 +105,452 @@ fn merged(first: &[Node], second: &[Node]) -> Option<Vec<Node>> {
         .then_some(around)
 }
 
-impl Outline {
-    /// Contour qui passe par ces points dans l'ordre ; `None` s'il est plat, s'il
-    /// se croise ou s'il a trop de sommets.
-    pub fn new(nodes: &[Node]) -> Option<Self> {
-        if nodes.len() < 3 || !simple(nodes) {
-            return None;
-        }
-        let mut around = nodes.to_vec();
-        // Sans les sommets alignés, qui ne changent pas la forme.
-        while let Some(useless) = (0..around.len()).find(|&i| {
-            let n = around.len();
-            cross(around[(i + n - 1) % n], around[i], around[(i + 1) % n]) == 0
-        }) {
-            around.remove(useless);
-        }
-        if !(3..=MOST).contains(&around.len()) || around.iter().any(|n| n.0.max(n.1) > CELLS) {
-            return None;
-        }
-        if twice_area(&around) < 0 {
-            around.reverse();
-        }
-        let first = (0..around.len()).min_by_key(|&i| around[i])?;
-        around.rotate_left(first);
-        let mut kept = [(0, 0); MOST];
-        kept[..around.len()].copy_from_slice(&around);
-        Some(Self {
-            nodes: kept,
-            count: around.len(),
-        })
-    }
-
-    pub fn nodes(&self) -> &[Node] {
-        &self.nodes[..self.count]
-    }
-
-    /// Coin bas et étendue, en cases.
-    fn extent(&self) -> (Node, Node) {
-        let of = |f: fn(&Node) -> u8| {
-            let low = self.nodes().iter().map(f).min().unwrap_or(0);
-            let high = self.nodes().iter().map(f).max().unwrap_or(0);
-            (low, high - low)
+/// Polygones convexes disjoints qui couvrent le contour : triangulation par
+/// les oreilles, puis fusion tant que le résultat reste convexe (Hertel et
+/// Mehlhorn 1983, cité de mémoire : au plus quatre fois le minimum).
+pub fn convex(contour: &[Node]) -> Vec<Vec<Node>> {
+    let mut left = contour.to_vec();
+    let mut pieces: Vec<Vec<Node>> = Vec::new();
+    while left.len() > 3 {
+        let n = left.len();
+        let corner = |i: usize| [left[(i + n - 1) % n], left[i], left[(i + 1) % n]];
+        let ear = (0..n)
+            .filter(|&i| {
+                let [a, b, c] = corner(i);
+                cross(a, b, c) > 0
+                    && !left.iter().any(|&p| {
+                        ![a, b, c].contains(&p)
+                            && cross(a, b, p) >= 0
+                            && cross(b, c, p) >= 0
+                            && cross(c, a, p) >= 0
+                    })
+            })
+            // L'oreille à la coupe la plus courte évite les longues pointes.
+            .min_by_key(|&i| {
+                let [a, _, c] = corner(i);
+                distance(a, c)
+            });
+        // Un polygone simple a toujours une oreille (Meisters 1975).
+        let Some(ear) = ear else {
+            break;
         };
-        let ((x, width), (y, depth)) = (of(|n| n.0), of(|n| n.1));
-        ((x, y), (width, depth))
+        pieces.push(corner(ear).to_vec());
+        left.remove(ear);
     }
-
-    /// Polygones convexes disjoints qui couvrent le contour : triangulation par
-    /// les oreilles, puis fusion tant que le résultat reste convexe (Hertel et
-    /// Mehlhorn 1983, cité de mémoire : au plus quatre fois le minimum).
-    pub fn convex(&self) -> Vec<Vec<Node>> {
-        let mut left = self.nodes().to_vec();
-        let mut pieces: Vec<Vec<Node>> = Vec::new();
-        while left.len() > 3 {
-            let n = left.len();
-            let corner = |i: usize| [left[(i + n - 1) % n], left[i], left[(i + 1) % n]];
-            let ear = (0..n)
-                .filter(|&i| {
-                    let [a, b, c] = corner(i);
-                    cross(a, b, c) > 0
-                        && !left.iter().any(|&p| {
-                            ![a, b, c].contains(&p)
-                                && cross(a, b, p) >= 0
-                                && cross(b, c, p) >= 0
-                                && cross(c, a, p) >= 0
-                        })
-                })
-                // L'oreille à la coupe la plus courte évite les longues pointes.
-                .min_by_key(|&i| {
-                    let [a, _, c] = corner(i);
-                    distance(a, c)
-                });
-            // Un polygone simple a toujours une oreille (Meisters 1975).
-            let Some(ear) = ear else {
-                break;
-            };
-            pieces.push(corner(ear).to_vec());
-            left.remove(ear);
-        }
-        pieces.push(left);
-        pieces.retain(|p| twice_area(p) > 0);
-        'merge: loop {
-            for i in 0..pieces.len() {
-                for j in i + 1..pieces.len() {
-                    if let Some(joined) = merged(&pieces[i], &pieces[j]) {
-                        pieces[i] = joined;
-                        pieces.remove(j);
-                        continue 'merge;
-                    }
+    pieces.push(left);
+    pieces.retain(|p| twice_area(p) > 0);
+    'merge: loop {
+        for i in 0..pieces.len() {
+            for j in i + 1..pieces.len() {
+                if let Some(joined) = merged(&pieces[i], &pieces[j]) {
+                    pieces[i] = joined;
+                    pieces.remove(j);
+                    continue 'merge;
                 }
             }
-            return pieces;
         }
+        return pieces;
+    }
+}
+
+/// Contour sans sommets alignés, dans le sens direct, à partir de son premier
+/// sommet dans l'ordre des colonnes ; `None` s'il est plat, s'il se croise ou s'il
+/// a trop de sommets.
+pub fn tidy(nodes: &[Node]) -> Option<Vec<Node>> {
+    if nodes.len() < 3 || !simple(nodes) {
+        return None;
+    }
+    let mut around = nodes.to_vec();
+    while let Some(useless) = (0..around.len()).find(|&i| {
+        let n = around.len();
+        cross(around[(i + n - 1) % n], around[i], around[(i + 1) % n]) == 0
+    }) {
+        around.remove(useless);
+    }
+    if !(3..=MOST).contains(&around.len()) {
+        return None;
+    }
+    if twice_area(&around) < 0 {
+        around.reverse();
+    }
+    let first = (0..around.len()).min_by_key(|&i| around[i])?;
+    around.rotate_left(first);
+    Some(around)
+}
+
+/// Coin bas et étendue.
+pub fn extent(nodes: &[Node]) -> (Node, Node) {
+    let of = |f: fn(&Node) -> u16| {
+        let low = nodes.iter().map(f).min().unwrap_or(0);
+        let high = nodes.iter().map(f).max().unwrap_or(0);
+        (low, high - low)
+    };
+    let ((x, width), (y, depth)) = (of(|n| n.0), of(|n| n.1));
+    ((x, y), (width, depth))
+}
+
+fn flat(n: Node) -> DVec2 {
+    DVec2::new(n.0.into(), n.1.into())
+}
+
+/// Tableau de dessin posé sur une face, en unités du dessin.
+#[derive(Debug, Clone, Copy)]
+pub struct Face {
+    pub origin: DVec3,
+    /// Vers la droite, vers le haut, puis hors de la matière.
+    pub axes: [DVec3; 3],
+    pub size: DVec2,
+    /// Hauteur dont une face courbe dépasse du tableau, tendu sur sa corde.
+    pub bulge: f64,
+}
+
+impl Face {
+    /// Le dessus, le dessous, puis un côté par segment du contour ; les petits
+    /// segments d'une courbe forment ensemble un seul côté.
+    pub fn all(base: &[Node], height: u16) -> Vec<Self> {
+        let (span, height) = (f64::from(SPAN), f64::from(height));
+        let square = DVec2::splat(span);
+        let mut faces = vec![
+            Self {
+                origin: DVec3::Z * height,
+                axes: [DVec3::X, DVec3::Y, DVec3::Z],
+                size: square,
+                bulge: 0.0,
+            },
+            Self {
+                origin: DVec3::X * span,
+                axes: [-DVec3::X, DVec3::Y, -DVec3::Z],
+                size: square,
+                bulge: 0.0,
+            },
+        ];
+        for run in runs(base) {
+            let point = |i: usize| flat(run[i]).extend(0.0);
+            let (a, b) = (point(0), point(run.len() - 1));
+            let along = (b - a).normalize();
+            let out = along.cross(DVec3::Z);
+            let beyond = (0..run.len()).map(|i| out.dot(point(i) - a));
+            faces.push(Self {
+                origin: a,
+                axes: [along, DVec3::Z, out],
+                size: DVec2::new(a.distance(b), height),
+                bulge: beyond.fold(0.0, f64::max),
+            });
+        }
+        faces
+    }
+
+    pub fn at(&self, node: DVec2, outside: f64) -> DVec3 {
+        let [u, v, n] = self.axes;
+        self.origin + u * node.x + v * node.y + n * outside
+    }
+
+    /// Dernier point du tableau.
+    pub fn limit(&self) -> Node {
+        (self.size.x.round() as u16, self.size.y.round() as u16)
+    }
+
+    /// Le contour qui garde toute la face.
+    pub fn whole(&self) -> Vec<Node> {
+        let (x, y) = self.limit();
+        vec![(0, 0), (x, 0), (x, y), (0, y)]
+    }
+
+    /// Polygone du tableau creusé de `depth` ; 0 traverse tout. En m de découpe.
+    fn tool(&self, polygon: &[DVec2], depth: u16) -> Vec<DVec3> {
+        let top = self.bulge + MARGIN;
+        let bottom = match depth {
+            0 => -4.0 * f64::from(SPAN),
+            _ => self.bulge - f64::from(depth),
+        };
+        let level = |z: f64| polygon.iter().map(move |&p| self.at(p, z) * UNIT);
+        level(bottom).chain(level(top)).collect()
+    }
+}
+
+/// Le contour coupé à ses angles : au-delà de 30° entre deux segments, ou quand
+/// une courbe a déjà tourné de près d'un quart de tour.
+fn runs(base: &[Node]) -> Vec<Vec<Node>> {
+    let n = base.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let turn = |i: usize| {
+        let (a, b, c) = (base[(i + n - 1) % n], base[i % n], base[(i + 1) % n]);
+        let (one, two) = (flat(b) - flat(a), flat(c) - flat(b));
+        one.angle_to(two).to_degrees().abs()
+    };
+    let start = (0..n).find(|&i| turn(i) > 30.0).unwrap_or(0);
+    let mut found = Vec::new();
+    let (mut run, mut turned) = (vec![base[start]], 0.0);
+    for i in start + 1..=start + n {
+        run.push(base[i % n]);
+        turned += turn(i);
+        if i == start + n || turn(i) > 30.0 || turned > 80.0 {
+            found.push(std::mem::replace(&mut run, vec![base[i % n]]));
+            turned = 0.0;
+        }
+    }
+    found
+}
+
+/// Dessin sur une face, autre que le contour de base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    /// Rang dans [`Face::all`].
+    pub face: usize,
+    /// Creuse l'intérieur du contour ; sinon, enlève ce qui l'entoure.
+    pub hole: bool,
+    /// Profondeur en unités du dessin ; 0 traverse tout.
+    pub depth: u16,
+    pub nodes: Vec<Node>,
+}
+
+/// Ce que le joueur a dessiné.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// Contour vu de dessus.
+    pub base: Vec<Node>,
+    pub height: u16,
+    pub cuts: Vec<Cut>,
+    /// Les dimensions sont celles du dessin et ne se règlent plus.
+    pub fixed: bool,
+    /// Côté d'une case, en mm.
+    pub cell: u32,
+}
+
+impl Plan {
+    /// Morceaux convexes qui forment le solide, en m de découpe.
+    pub fn pieces(&self) -> Result<Vec<Vec<DVec3>>, &'static str> {
+        let base = tidy(&self.base).ok_or("LE CONTOUR DU DESSUS N EST PAS FERME")?;
+        let faces = Face::all(&base, self.height);
+        let mut pieces: Vec<Vec<DVec3>> = convex(&base)
+            .iter()
+            .map(|piece| {
+                [0.0, f64::from(self.height)]
+                    .into_iter()
+                    .flat_map(|z| piece.iter().map(move |&n| flat(n).extend(z) * UNIT))
+                    .collect()
+            })
+            .collect();
+        for cut in &self.cuts {
+            let (Some(face), Some(nodes)) = (faces.get(cut.face), tidy(&cut.nodes)) else {
+                return Err("UN DESSIN N EST PAS VALABLE");
+            };
+            for tool in tools(face, cut, &nodes) {
+                pieces = pieces
+                    .into_iter()
+                    .flat_map(|piece| subtract(&piece, &tool).unwrap_or_else(|| vec![piece]))
+                    .collect();
+                if pieces.len() > 4 * Structures::MOST_PIECES {
+                    return Err("TROP DE MORCEAUX : SIMPLIFIER");
+                }
+            }
+        }
+        if pieces.is_empty() {
+            return Err("IL NE RESTE RIEN DE L OBJET");
+        }
+        if pieces.len() > Structures::MOST_PIECES {
+            return Err("TROP DE MORCEAUX : SIMPLIFIER");
+        }
+        if !self.cuts.is_empty() && !in_one_piece(&pieces) {
+            return Err("L OBJET SERAIT COUPE EN PLUSIEURS");
+        }
+        Ok(pieces)
+    }
+
+    /// Dimensions hors tout avant découpe des côtés, en m.
+    pub fn size(&self) -> DVec3 {
+        let (_, (x, y)) = extent(&self.base);
+        let unit = f64::from(self.cell) * 1e-3 / f64::from(CASE);
+        DVec3::new(x.into(), y.into(), self.height.into()) * unit
+    }
+}
+
+/// Polyèdres convexes à retirer pour ce dessin.
+fn tools(face: &Face, cut: &Cut, nodes: &[Node]) -> Vec<Vec<DVec3>> {
+    let kept = convex(nodes);
+    let kept = kept
+        .iter()
+        .map(|p| p.iter().map(|&n| flat(n)).collect::<Vec<_>>());
+    if cut.hole {
+        return kept.map(|p| face.tool(&p, cut.depth)).collect();
+    }
+    // Tout le tableau, moins le contour.
+    let DVec2 { x, y } = face.size;
+    let board = [(0.0, 0.0), (x, 0.0), (x, y), (0.0, y)].map(|(x, y)| DVec2::new(x, y));
+    let mut left = vec![face.tool(&board, cut.depth)];
+    for polygon in kept {
+        // Plus long que le tableau dans la profondeur : il le traverse.
+        let mut core = face.tool(&polygon, 0);
+        for point in &mut core[polygon.len()..] {
+            *point += face.axes[2] * (MARGIN * UNIT);
+        }
+        left = left
+            .into_iter()
+            .flat_map(|rest| subtract(&rest, &core).unwrap_or_else(|| vec![rest]))
+            .collect();
+    }
+    left
+}
+
+/// Forme sur mesure valable. Une simple référence : chaque forme différente est
+/// gardée une fois pour toute la partie, ce qui laisse le pinceau copiable.
+#[derive(Debug, Clone, Copy)]
+pub struct Outline(&'static Made);
+
+#[derive(Debug)]
+struct Made {
+    plan: Plan,
+    /// Morceaux dans une boîte unité, autour de leur centre de masse.
+    pieces: Vec<Vec<DVec3>>,
+}
+
+impl PartialEq for Outline {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Outline {}
+
+impl Default for Outline {
+    /// Un trapèze.
+    fn default() -> Self {
+        Self::new(&[(0, 0), (800, 0), (600, 400), (200, 400)]).expect("contour valable")
+    }
+}
+
+impl Outline {
+    /// Contour simplement épaissi.
+    pub fn new(nodes: &[Node]) -> Option<Self> {
+        let plan = Plan {
+            base: nodes.to_vec(),
+            height: 4 * CASE,
+            cuts: Vec::new(),
+            fixed: false,
+            cell: CELL,
+        };
+        Self::made(plan).ok()
+    }
+
+    pub fn made(mut plan: Plan) -> Result<Self, &'static str> {
+        static KNOWN: Mutex<Vec<&'static Made>> = Mutex::new(Vec::new());
+        plan.base = tidy(&plan.base).ok_or("LE CONTOUR DU DESSUS N EST PAS FERME")?;
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(made) = known.iter().find(|made| made.plan == plan) {
+            return Ok(Self(made));
+        }
+        let mut pieces = plan.pieces()?;
+        let (low, (x, y)) = extent(&plan.base);
+        let low = flat(low).extend(0.0) * UNIT;
+        let size = DVec3::new(x.into(), y.into(), plan.height.into()) * UNIT;
+        let (mut volume, mut moment) = (0.0, DVec3::ZERO);
+        for point in pieces.iter_mut().flatten() {
+            *point = (*point - low) / size;
+        }
+        for piece in &pieces {
+            let hull = ConvexHull::new(piece.clone()).map_err(|_| "UN MORCEAU EST TROP PLAT")?;
+            let part = hull.volume().unwrap_or(0.0);
+            volume += part;
+            moment += hull.center_offset() * part;
+        }
+        for point in pieces.iter_mut().flatten() {
+            *point -= moment / volume;
+        }
+        let made: &'static Made = Box::leak(Box::new(Made { plan, pieces }));
+        known.push(made);
+        Ok(Self(made))
+    }
+
+    pub fn plan(&self) -> &'static Plan {
+        &self.0.plan
     }
 
     /// Sommets des morceaux convexes du solide de ces dimensions hors tout,
     /// épaisseur selon `z`, autour de son centre de masse.
     pub fn solids(&self, size: DVec3) -> Vec<Vec<DVec3>> {
-        let (low, extent) = self.extent();
-        let scale = |n: &Node| {
-            (
-                f64::from(n.0 - low.0) / f64::from(extent.0),
-                f64::from(n.1 - low.1) / f64::from(extent.1),
-            )
-        };
-        // Centre de surface, par triangles depuis le premier sommet.
-        let nodes: Vec<(f64, f64)> = self.nodes().iter().map(scale).collect();
-        let (mut area, mut x, mut y) = (0.0, 0.0, 0.0);
-        let first = nodes[0];
-        for pair in nodes[1..].windows(2) {
-            let (b, c) = (pair[0], pair[1]);
-            let part = (b.0 - first.0) * (c.1 - first.1) - (b.1 - first.1) * (c.0 - first.0);
-            area += part;
-            x += part * (first.0 + b.0 + c.0) / 3.0;
-            y += part * (first.1 + b.1 + c.1) / 3.0;
-        }
-        let (x, y) = (x / area, y / area);
-        self.convex()
-            .iter()
-            .map(|piece| {
-                [-0.5, 0.5]
-                    .into_iter()
-                    .flat_map(|z| {
-                        piece.iter().map(move |n| {
-                            let at = scale(n);
-                            size * DVec3::new(at.0 - x, at.1 - y, z)
-                        })
-                    })
-                    .collect()
-            })
+        let pieces = self.0.pieces.iter();
+        pieces
+            .map(|piece| piece.iter().map(|&p| p * size).collect())
             .collect()
     }
 
-    /// `0,0;8,0;6,4;2,4`.
+    /// `contour|hauteur|case en mm|LIBRE ou FIXE`, puis un `face,TROU ou
+    /// BORD,profondeur,contour` par dessin, séparés par `|`.
     pub fn text(&self) -> String {
-        let nodes: Vec<String> = self
-            .nodes()
-            .iter()
-            .map(|(x, y)| format!("{x},{y}"))
-            .collect();
-        nodes.join(";")
+        let plan = self.plan();
+        let list = |nodes: &[Node]| {
+            let nodes: Vec<String> = nodes.iter().map(|(x, y)| format!("{x},{y}")).collect();
+            nodes.join(";")
+        };
+        let size = if plan.fixed { "FIXE" } else { "LIBRE" };
+        let mut text = format!("{}|{}|{}|{size}", list(&plan.base), plan.height, plan.cell);
+        for cut in &plan.cuts {
+            let kind = if cut.hole { "TROU" } else { "BORD" };
+            let nodes = list(&cut.nodes);
+            let _ = write!(text, "|{},{kind},{},{nodes}", cut.face, cut.depth);
+        }
+        text
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        let nodes: Vec<Node> = text
-            .split(';')
-            .map(|node| {
-                let (x, y) = node.split_once(',')?;
-                Some((x.parse().ok()?, y.parse().ok()?))
+        let list = |text: &str, most: u16| -> Option<Vec<Node>> {
+            text.split(';')
+                .map(|node| {
+                    let (x, y) = node.split_once(',')?;
+                    let node: Node = (x.parse().ok()?, y.parse().ok()?);
+                    (node.0.max(node.1) <= most).then_some(node)
+                })
+                .collect()
+        };
+        let mut words = text.split('|');
+        let base = words.next()?;
+        let Some(height) = words.next() else {
+            // Premier format : le seul contour, en cases.
+            let cases = list(base, SPAN / CASE)?;
+            let nodes: Vec<Node> = cases.iter().map(|n| (n.0 * CASE, n.1 * CASE)).collect();
+            return Self::new(&nodes);
+        };
+        let height = height.parse().ok()?;
+        let cell = words.next()?.parse().ok()?;
+        let fixed = match words.next()? {
+            "FIXE" => true,
+            "LIBRE" => false,
+            _ => return None,
+        };
+        let cuts: Vec<Cut> = words
+            .map(|word| {
+                let mut parts = word.splitn(4, ',');
+                Some(Cut {
+                    face: parts.next()?.parse().ok()?,
+                    hole: match parts.next()? {
+                        "TROU" => true,
+                        "BORD" => false,
+                        _ => return None,
+                    },
+                    depth: parts.next()?.parse().ok()?,
+                    nodes: list(parts.next()?, 2 * SPAN)?,
+                })
             })
             .collect::<Option<_>>()?;
-        Self::new(&nodes)
-    }
-}
-
-/// Dessin en cours.
-pub struct Drawing {
-    /// Sommets, dans l'ordre du contour.
-    nodes: Vec<Node>,
-    /// Sommet de la grille sous la souris.
-    hover: Option<Node>,
-    note: &'static str,
-}
-
-/// Place de la grille à l'écran, en pixels : coin haut gauche, côté d'une case.
-fn place(width: f32, height: f32) -> (f32, f32, f32) {
-    /// Hauteur des lignes de texte, au-dessus.
-    const TEXT: f32 = 100.0;
-    let cells = f32::from(CELLS);
-    // Une case de marge de chaque côté.
-    let room = width.min(height - TEXT - 10.0);
-    let cell = (room / (cells + 2.0)).floor().max(4.0);
-    let left = ((width - cell * cells) / 2.0).floor();
-    (left, TEXT + cell, cell)
-}
-
-impl Drawing {
-    /// Reprend le contour du pinceau s'il est déjà sur mesure.
-    pub fn new(brush: &Brush) -> Self {
-        let nodes = match brush.form {
-            Form::Custom => brush.outline.nodes().to_vec(),
-            _ => Vec::new(),
-        };
-        Self {
-            nodes,
-            hover: None,
-            note: "",
+        if !(1..=SPAN).contains(&height) || !CELLS.contains(&cell) || cuts.len() > MOST_CUTS {
+            return None;
         }
-    }
-
-    /// La souris est à ce pixel.
-    pub fn point(&mut self, (x, y): (f64, f64), (width, height): (f32, f32)) {
-        let (left, top, cell) = place(width, height);
-        let column = ((x as f32 - left) / cell).round();
-        let row = f32::from(CELLS) - ((y as f32 - top) / cell).round();
-        let inside = |v: f32| (0.0..=f32::from(CELLS)).contains(&v);
-        self.hover = (inside(column) && inside(row)).then_some((column as u8, row as u8));
-    }
-
-    /// Clic : ajoute le sommet sous la souris, ou le retire s'il y est déjà.
-    pub fn click(&mut self) {
-        self.note = "";
-        let Some(node) = self.hover else {
-            return;
-        };
-        if let Some(index) = self.nodes.iter().position(|&n| n == node) {
-            self.nodes.remove(index);
-            return;
-        }
-        if self.nodes.len() >= MOST {
-            self.note = "16 SOMMETS AU PLUS";
-            return;
-        }
-        // Le côté le plus proche s'étire jusqu'au point : vers l'extérieur, le
-        // contour grandit ; vers l'intérieur, il se creuse.
-        let count = self.nodes.len();
-        let with = |edge: usize| {
-            let mut nodes = self.nodes.clone();
-            nodes.insert(edge + 1, node);
-            nodes
-        };
-        let mut edges: Vec<usize> = (0..count).collect();
-        edges.sort_by(|&a, &b| {
-            let far = |i: usize| away(node, self.nodes[i], self.nodes[(i + 1) % count]);
-            far(a).total_cmp(&far(b))
-        });
-        let found = if count < 3 {
-            // Trop tôt pour se croiser.
-            Some([&self.nodes[..], &[node]].concat())
-        } else {
-            edges.into_iter().map(with).find(|nodes| simple(nodes))
-        };
-        match found {
-            Some(nodes) => self.nodes = nodes,
-            None => self.note = "LE CONTOUR SE CROISERAIT",
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.nodes.clear();
-        self.note = "";
-    }
-
-    /// Donne le contour au pinceau ; `false` s'il n'est pas encore fermé. Un
-    /// contour changé prend ses dimensions sur la grille.
-    pub fn finish(&mut self, brush: &mut Brush) -> bool {
-        let Some(outline) = Outline::new(&self.nodes) else {
-            self.note = "IL FAUT 3 POINTS NON ALIGNES, SANS CROISEMENT";
-            return false;
-        };
-        if brush.form != Form::Custom || brush.outline != outline {
-            let (_, (width, depth)) = outline.extent();
-            brush.size.x = f64::from(width) * CELL;
-            brush.size.y = f64::from(depth) * CELL;
-        }
-        brush.form = Form::Custom;
-        brush.outline = outline;
-        true
-    }
-
-    pub fn lines(&self) -> Vec<String> {
-        vec![
-            "DESSIN DU CONTOUR, VU DE DESSUS   (1 CASE = 0.1 M)".into(),
-            "CLIC GAUCHE: AJOUTER (DEDANS: CREUSER) OU RETIRER UN POINT".into(),
-            "ENTREE OU CLIC DROIT: VALIDER   ECHAP: ANNULER   RETOUR ARRIERE: EFFACER".into(),
-            self.note.into(),
-        ]
-    }
-
-    /// Grille, contour rempli et sommets.
-    pub fn quads(&self, width: f32, height: f32) -> Vec<Quad> {
-        let (left, top, cell) = place(width, height);
-        let cells = f32::from(CELLS);
-        let side = cell * cells;
-        let quad = |x, y, width, height, color| Quad {
-            x,
-            y,
-            width,
+        Self::made(Plan {
+            base: list(base, SPAN)?,
             height,
-            color,
-        };
-        let mut quads = vec![quad(
-            left - cell,
-            top - cell,
-            side + 2.0 * cell,
-            side + 2.0 * cell,
-            [0.09, 0.10, 0.12],
-        )];
-        // Bandes horizontales, coupées au contour à leur mi-hauteur.
-        const BAND: f32 = 2.0;
-        let bands = if self.nodes.len() < 3 {
-            0
-        } else {
-            (side / BAND) as usize
-        };
-        for band in 0..bands {
-            let y = band as f32 * BAND;
-            let level = cells - (y + BAND / 2.0) / cell;
-            let mut crossed = Vec::new();
-            for (i, a) in self.nodes.iter().enumerate() {
-                let b = self.nodes[(i + 1) % self.nodes.len()];
-                let [ax, ay, bx, by] = [a.0, a.1, b.0, b.1].map(f32::from);
-                if (ay <= level) != (by <= level) {
-                    crossed.push(ax + (level - ay) / (by - ay) * (bx - ax));
-                }
-            }
-            crossed.sort_by(f32::total_cmp);
-            // Dedans entre la première et la deuxième traversée, etc.
-            for &[low, high] in crossed.as_chunks::<2>().0 {
-                quads.push(quad(
-                    left + low * cell,
-                    top + y,
-                    (high - low) * cell,
-                    BAND,
-                    [0.20, 0.42, 0.62],
-                ));
-            }
-        }
-        for line in 0..=CELLS {
-            let at = f32::from(line) * cell;
-            // Un trait plus clair tous les demi-mètres.
-            let shade = if line % 5 == 0 { 0.45 } else { 0.24 };
-            quads.push(quad(left + at, top, 1.0, side, [shade; 3]));
-            quads.push(quad(left, top + at, side, 1.0, [shade; 3]));
-        }
-        let mut dot = |node: Node, size: f32, color| {
-            let x = left + f32::from(node.0) * cell;
-            let y = top + (cells - f32::from(node.1)) * cell;
-            quads.push(quad(x - size / 2.0, y - size / 2.0, size, size, color));
-        };
-        for &node in &self.nodes {
-            dot(node, 9.0, [1.0, 1.0, 1.0]);
-        }
-        if let Some(node) = self.hover {
-            dot(node, 7.0, [1.0, 0.8, 0.1]);
-        }
-        quads
+            cuts,
+            fixed,
+            cell,
+        })
+        .ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn clicked(drawing: &mut Drawing, node: Node) {
-        drawing.hover = Some(node);
-        drawing.click();
-    }
-
-    #[test]
-    fn clicks_stretch_or_dent_the_nearest_side() {
-        let mut brush = Brush::default();
-        let mut drawing = Drawing::new(&brush);
-        for node in [(0, 0), (4, 0)] {
-            clicked(&mut drawing, node);
-        }
-        assert!(!drawing.finish(&mut brush));
-        assert_eq!(brush.form, Form::Block);
-        for node in [(4, 4), (0, 4)] {
-            clicked(&mut drawing, node);
-        }
-        assert_eq!(drawing.nodes, [(0, 0), (4, 0), (4, 4), (0, 4)]);
-        // Dehors, le côté droit s'étire ; dedans, celui du haut se creuse.
-        clicked(&mut drawing, (8, 2));
-        clicked(&mut drawing, (2, 3));
-        let dented = [(0, 0), (4, 0), (8, 2), (4, 4), (2, 3), (0, 4)];
-        assert_eq!(drawing.nodes, dented);
-        // Un second clic retire.
-        clicked(&mut drawing, (8, 2));
-        assert_eq!(drawing.nodes.len(), 5);
-        assert!(drawing.finish(&mut brush));
-        assert_eq!(brush.form, Form::Custom);
-        assert!((brush.size.x - 0.4).abs() <= 1e-12 && (brush.size.y - 0.4).abs() <= 1e-12);
-        // Valider sans rien changer garde les dimensions écrites entre-temps.
-        brush.size.x = 3.0;
-        assert!(Drawing::new(&brush).finish(&mut brush));
-        assert_eq!(brush.size.x, 3.0);
-    }
 
     #[test]
     fn hollow_outlines_are_cut_into_convex_pieces_of_the_same_area() {
@@ -541,11 +603,11 @@ mod tests {
             (&[(0, 0), (3, 0), (3, 3), (0, 3)], 1),
         ];
         for (nodes, most) in shapes {
-            let outline = Outline::new(nodes).unwrap();
-            let pieces = outline.convex();
+            let outline = tidy(nodes).unwrap();
+            let pieces = convex(&outline);
             assert!(pieces.len() <= most, "{nodes:?} : {}", pieces.len());
             let area: i32 = pieces.iter().map(|p| twice_area(p)).sum();
-            assert_eq!(area, twice_area(outline.nodes()));
+            assert_eq!(area, twice_area(&outline));
             for piece in &pieces {
                 let n = piece.len();
                 assert!(
@@ -557,33 +619,157 @@ mod tests {
         let mut turned = shapes[0].0.to_vec();
         turned.reverse();
         turned.rotate_left(2);
+        assert!(Outline::new(&turned).is_some());
         assert_eq!(Outline::new(&turned), Outline::new(shapes[0].0));
         // Nœud papillon, et aller-retour.
         assert!(Outline::new(&[(0, 0), (4, 4), (4, 0), (0, 4)]).is_none());
         assert!(Outline::new(&[(0, 0), (4, 0), (2, 0), (2, 3)]).is_none());
     }
 
+    fn cut(face: usize, hole: bool, depth: u16, nodes: &[Node]) -> Cut {
+        Cut {
+            face,
+            hole,
+            depth,
+            nodes: nodes.to_vec(),
+        }
+    }
+
+    /// Pavé de 1000 × 600 × 400 unités, découpé.
+    fn block(cuts: Vec<Cut>) -> Plan {
+        Plan {
+            base: vec![(100, 100), (1100, 100), (1100, 700), (100, 700)],
+            height: 400,
+            cuts,
+            fixed: false,
+            cell: CELL,
+        }
+    }
+
+    /// Volume en unités cubes.
+    fn volume(plan: &Plan) -> f64 {
+        let pieces = plan.pieces().unwrap();
+        let of = |p: &Vec<DVec3>| ConvexHull::new(p.clone()).unwrap().volume().unwrap();
+        pieces.iter().map(of).sum::<f64>() / UNIT.powi(3)
+    }
+
     #[test]
-    fn the_mouse_finds_the_nearest_node() {
-        let screen = (960.0, 540.0);
-        let mut drawing = Drawing::new(&Brush::default());
-        let (left, top, cell) = place(screen.0, screen.1);
-        let at = |x: f32, y: f32| (f64::from(left + x * cell), f64::from(top + y * cell));
-        drawing.point(at(3.2, 0.1), screen);
-        assert_eq!(drawing.hover, Some((3, CELLS)));
-        drawing.point(at(20.0, 20.4), screen);
-        assert_eq!(drawing.hover, Some((CELLS, 0)));
-        drawing.point(at(-2.0, 5.0), screen);
-        assert_eq!(drawing.hover, None);
-        // La grille tient dans la fenêtre.
-        assert!(top + f32::from(CELLS) * cell <= screen.1);
+    fn every_face_can_be_cut_and_pierced() {
+        let whole = 1000.0 * 600.0 * 400.0;
+        let square: &[Node] = &[(200, 100), (300, 100), (300, 200), (200, 200)];
+        let near = |plan: Plan, removed: f64| {
+            let found = whole - volume(&plan);
+            assert!((found - removed).abs() <= 1e-6 * whole, "{found} {removed}");
+        };
+        // Faces dans l'ordre : dessus, dessous, puis gauche, bas, droite, haut du
+        // contour, dont le premier sommet est en bas à gauche.
+        let faces = Face::all(&tidy(&block(vec![]).base).unwrap(), 400);
+        assert_eq!(faces.len(), 6);
+        assert_eq!(faces[2].limit(), (1000, 400));
+        assert_eq!(faces[3].limit(), (600, 400));
+        // Traversant : la longueur de la matière derrière chaque face.
+        near(block(vec![cut(0, true, 0, square)]), 1e4 * 400.0);
+        near(block(vec![cut(2, true, 0, square)]), 1e4 * 600.0);
+        near(block(vec![cut(3, true, 0, square)]), 1e4 * 1000.0);
+        // Borgne ; le dessous se lit vu d'en dessous.
+        for face in 2..6 {
+            near(block(vec![cut(face, true, 50, square)]), 1e4 * 50.0);
+        }
+        let under: &[Node] = &[(1500, 200), (1600, 200), (1600, 300), (1500, 300)];
+        near(block(vec![cut(1, true, 50, under)]), 1e4 * 50.0);
+        // Deux trous qui se croisent dans la matière.
+        let crossed = vec![cut(2, true, 0, square), cut(3, true, 0, square)];
+        near(block(crossed), 1e4 * 1600.0 - 1e6);
+        // Un pignon : les deux coins du haut partent sur toute la profondeur.
+        let gable: &[Node] = &[(0, 0), (1000, 0), (1000, 200), (500, 400), (0, 200)];
+        near(block(vec![cut(2, false, 0, gable)]), 1e5 * 600.0);
+        near(block(vec![cut(2, false, 100, gable)]), 1e5 * 100.0);
+        // Le tour entier ne retire rien.
+        near(block(vec![cut(2, false, 0, &faces[2].whole())]), 0.0);
+    }
+
+    #[test]
+    fn impossible_drawings_say_why() {
+        let slot: &[Node] = &[(400, 0), (500, 0), (500, 400), (400, 400)];
+        let split = block(vec![cut(2, true, 0, slot)]).pieces();
+        assert_eq!(split, Err("L OBJET SERAIT COUPE EN PLUSIEURS"));
+        let all: &[Node] = &[(0, 0), (1000, 0), (1000, 400), (0, 400)];
+        let nothing = block(vec![cut(2, true, 0, all)]).pieces();
+        assert_eq!(nothing, Err("IL NE RESTE RIEN DE L OBJET"));
+        assert!(block(vec![cut(6, true, 0, slot)]).pieces().is_err());
+    }
+
+    #[test]
+    fn a_curve_is_one_side() {
+        // Un disque à 16 côtés : quatre quarts, dont le tableau est la corde.
+        let disc: Vec<Node> = (0..16)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 16.0;
+                let at = DVec2::splat(1000.0) + DVec2::from_angle(angle) * 800.0;
+                (at.x.round() as u16, at.y.round() as u16)
+            })
+            .collect();
+        let base = tidy(&disc).unwrap();
+        let faces = Face::all(&base, 400);
+        assert_eq!(faces.len(), 6);
+        for face in &faces[2..] {
+            assert!((face.size.x - 800.0 * 2f64.sqrt()).abs() < 3.0);
+            assert!((face.bulge - 800.0 * (1.0 - 0.5f64.sqrt())).abs() < 3.0);
+        }
+        // Un trou borgne y commence au point le plus avancé.
+        let square: &[Node] = &[(500, 100), (600, 100), (600, 200), (500, 200)];
+        let plan = |cuts| Plan {
+            base: base.clone(),
+            ..block(cuts)
+        };
+        let removed = volume(&plan(vec![])) - volume(&plan(vec![cut(3, true, 100, square)]));
+        assert!(removed > 0.9e6 && removed <= 1.001e6, "{removed}");
+    }
+
+    #[test]
+    fn a_design_fits_its_box_around_its_centre_of_mass() {
+        let square: &[Node] = &[(100, 100), (300, 100), (300, 300), (100, 300)];
+        let made = Outline::made(block(vec![cut(2, true, 0, square)])).unwrap();
+        assert!((made.plan().size() - DVec3::new(1.0, 0.6, 0.4)).length() <= 1e-12);
+        let solids = made.solids(DVec3::new(2.0, 3.0, 4.0));
+        let all = solids.concat();
+        let low = all.iter().copied().fold(DVec3::INFINITY, DVec3::min);
+        let high = all.iter().copied().fold(DVec3::NEG_INFINITY, DVec3::max);
+        assert!((high - low - DVec3::new(2.0, 3.0, 4.0)).length() <= 1e-9);
+        let (mut mass, mut moment) = (0.0, DVec3::ZERO);
+        for solid in solids {
+            let hull = ConvexHull::new(solid).unwrap();
+            mass += hull.volume().unwrap();
+            moment += hull.center_offset() * hull.volume().unwrap();
+        }
+        assert!((moment / mass).length() <= 1e-9);
+        assert!((mass - 24.0 * 0.9).abs() <= 1e-9);
+        // Le trou est à gauche : le centre de masse part à droite.
+        assert!(high.x < 1.0);
     }
 
     #[test]
     fn outlines_read_back() {
-        let outline = Outline::default();
-        assert_eq!(Outline::parse(&outline.text()), Some(outline));
-        for bad in ["", "0,0;1,1", "0,0;1,1;2,2", "0,0;21,0;0,5", "0,0;1;2,5"] {
+        let square: &[Node] = &[(100, 100), (300, 100), (300, 300), (100, 300)];
+        let mut plan = block(vec![cut(2, true, 0, square), cut(0, true, 120, square)]);
+        plan.fixed = true;
+        plan.cell = 25;
+        for outline in [Outline::default(), Outline::made(plan).unwrap()] {
+            assert_eq!(Outline::parse(&outline.text()), Some(outline));
+        }
+        // Le premier format, en cases.
+        assert_eq!(Outline::parse("0,0;8,0;6,4;2,4"), Some(Outline::default()));
+        for bad in [
+            "",
+            "0,0;1,1",
+            "0,0;1,1;2,2",
+            "0,0;21,0;0,5",
+            "0,0;1;2,5",
+            "0,0;900,0;0,900|0|100|LIBRE",
+            "0,0;900,0;0,900|400|100|ROND",
+            "0,0;900,0;0,900|400|1|LIBRE",
+            "0,0;900,0;0,900|400|100|LIBRE|9,TROU,0,0,0;100,0;0,100",
+        ] {
             assert!(Outline::parse(bad).is_none(), "{bad}");
         }
     }

@@ -16,15 +16,43 @@ pub(crate) fn separate(
 ) -> bool {
     let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
     let items = pieces(solids, &colliders);
-    let boxes: Vec<Bounds> = items
-        .iter()
-        .map(|item| {
-            let solid = &solids[item.body];
-            let bounds = item.bounds;
-            bounds.swept(solid.end, solid.end, 0.1 * bounds.size().min(1.0))
-        })
-        .collect();
-    let pairs = candidates(&items, solids, &boxes);
+    let margin = |item: &Item<'_>| 0.1 * item.bounds.size().min(1.0);
+    let mut clear = true;
+    for _ in 0..SEARCHES {
+        let from: Vec<DVec3> = solids.iter().map(|s| s.end).collect();
+        let boxes: Vec<Bounds> = items
+            .iter()
+            .map(|item| {
+                item.bounds
+                    .swept(from[item.body], from[item.body], margin(item))
+            })
+            .collect();
+        let pairs = candidates(&items, solids, &boxes);
+        clear = separate_pairs(solids, pulls, &items, &pairs, effort, gaps);
+        // Un corps poussé au-delà de sa marge a pu entrer dans un voisin absent
+        // de la liste : elle est refaite.
+        let strayed = items
+            .iter()
+            .any(|item| (solids[item.body].end - from[item.body]).length() > margin(item));
+        if !strayed {
+            break;
+        }
+    }
+    clear
+}
+
+/// Recherches de paires voisines au plus, par appel de [`separate`].
+const SEARCHES: usize = 4;
+
+/// [`separate`] sur une liste de paires, groupe par groupe.
+fn separate_pairs(
+    solids: &mut [Solid],
+    pulls: &[DVec3],
+    items: &[Item<'_>],
+    pairs: &[(usize, usize)],
+    effort: Effort,
+    gaps: &mut Gaps,
+) -> bool {
     // Groupes de paires reliées par un corps mobile : chacun est séparé seul,
     // avec ses propres tours et son propre repli, comme s'il était seul dans la
     // scène (avant le 24 décembre 2026, un groupe difficile faisait passer toute
@@ -38,7 +66,7 @@ pub(crate) fn separate(
         }
         body
     }
-    for &(first, second) in &pairs {
+    for &(first, second) in pairs {
         let (a, b) = (items[first].body, items[second].body);
         if movable(a) && movable(b) {
             let (ra, rb) = (root(&mut parents, a), root(&mut parents, b));
@@ -47,7 +75,7 @@ pub(crate) fn separate(
     }
     let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut of_root: BTreeMap<usize, usize> = BTreeMap::new();
-    for &(first, second) in &pairs {
+    for &(first, second) in pairs {
         let (a, b) = (items[first].body, items[second].body);
         let moving = if movable(a) { a } else { b };
         let head = root(&mut parents, moving);
@@ -57,12 +85,9 @@ pub(crate) fn separate(
         });
         groups[number].push((first, second));
     }
-    // Nombre de déplacements de chaque corps, partagé : les groupes n'ont aucun
-    // corps mobile en commun.
-    let mut moves = vec![0_u32; solids.len()];
     let mut clear = true;
     for group in &groups {
-        clear &= separate_group(solids, pulls, &items, group, effort, gaps, &mut moves);
+        clear &= separate_group(solids, pulls, items, group, effort, gaps);
     }
     clear
 }
@@ -75,23 +100,31 @@ fn separate_group(
     pairs: &[(usize, usize)],
     effort: Effort,
     gaps: &mut Gaps,
-    moves: &mut [u32],
 ) -> bool {
-    // Nombre de déplacements qu'avaient les deux corps d'une paire quand elle a
-    // été trouvée sans recouvrement : tant qu'aucun n'a bougé, la tester de
-    // nouveau donnerait la même réponse.
-    let mut cleared: Vec<Option<(u32, u32)>> = vec![None; pairs.len()];
+    // Pour chaque paire, position relative des deux corps au dernier écart connu,
+    // et cet écart. Ici rien ne tourne : une translation relative de `d` change
+    // l'écart de deux convexes d'au plus `d`. Tant que cette borne exclut un
+    // recouvrement, le calculer de nouveau donnerait la même réponse.
+    let mut known: Vec<Option<(DVec3, f64)>> = vec![None; pairs.len()];
+    let clears = |solids: &[Solid], (p, q): (&Item<'_>, &Item<'_>), seen: &Option<(DVec3, f64)>| {
+        seen.is_some_and(|(offset, distance)| {
+            let moved = (solids[p.body].end - solids[q.body].end - offset).length();
+            // La marge couvre l'arrondi de GJK et d'EPA.
+            let margin = if moved > 0.0 { 1e-9 } else { 0.0 };
+            distance - moved >= (margin - effort.slop) * geometry::scale(p.size, q.size)
+        })
+    };
     // Pire recouvrement relatif des derniers tours, pour la séparation économe.
     let mut worsts = [f64::INFINITY; STALL_ROUNDS];
     for round in 0..effort.separations {
         gaps.prepare(
             pairs
                 .iter()
-                .zip(&cleared)
+                .zip(&known)
                 .filter_map(|(&(first, second), seen)| {
                     let (p, q) = (items[first], items[second]);
                     let (a, b) = (&solids[p.body], &solids[q.body]);
-                    let stale = *seen != Some((moves[p.body], moves[q.body]));
+                    let stale = !clears(solids, (&p, &q), seen);
                     let near = p
                         .bounds
                         .swept(a.end, a.end, 0.0)
@@ -102,10 +135,10 @@ fn separate_group(
         );
         let mut clear = true;
         let mut worst = 0.0_f64;
-        for (&(first, second), seen) in pairs.iter().zip(&mut cleared) {
+        for (&(first, second), seen) in pairs.iter().zip(&mut known) {
             let (p, q) = (items[first], items[second]);
             let (a, b) = (p.body, q.body);
-            if *seen == Some((moves[a], moves[b])) {
+            if clears(solids, (&p, &q), seen) {
                 continue;
             }
             // Des boîtes disjointes n'ont pas de recouvrement à écarter.
@@ -114,7 +147,6 @@ fn separate_group(
                 item.bounds.swept(end, end, 0.0)
             };
             if !place(&p).overlaps(&place(&q)) {
-                *seen = Some((moves[a], moves[b]));
                 continue;
             }
             let Some(gap) = gaps.gap(
@@ -123,6 +155,7 @@ fn separate_group(
             ) else {
                 continue;
             };
+            *seen = Some((solids[a].end - solids[b].end, gap.distance));
             let scale = geometry::scale(p.size, q.size);
             if gap.distance < -effort.slop * scale {
                 clear = false;
@@ -135,10 +168,6 @@ fn separate_group(
                 );
                 solids[a].end += to_a;
                 solids[b].end -= to_b;
-                moves[a] += u32::from(to_a != DVec3::ZERO);
-                moves[b] += u32::from(to_b != DVec3::ZERO);
-            } else {
-                *seen = Some((moves[a], moves[b]));
             }
         }
         if clear {
@@ -234,4 +263,42 @@ pub(super) fn shock_separate(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Cuboid;
+
+    /// Un cube lourd pousse un cube léger bien au-delà de la marge de recherche,
+    /// jusque dans un troisième qui n'était pas voisin au départ : aucun
+    /// recouvrement ne reste.
+    #[test]
+    fn a_piece_pushed_into_a_new_neighbour_is_separated_from_it() {
+        let shape = Arc::new(Cuboid::new(DVec3::splat(0.5)).unwrap());
+        let collider = Collider::new(shape, 0.0).unwrap();
+        let solid = |id: usize, x: f64, inverse_mass: f64| Solid {
+            id,
+            start: DVec3::X * x,
+            end: DVec3::X * x,
+            previous: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            orientation: DQuat::IDENTITY,
+            previous_angular: DVec3::ZERO,
+            angular: DVec3::ZERO,
+            inverse_mass,
+            inverse_inertia: DMat3::ZERO,
+            collider: collider.clone(),
+            turned: None,
+        };
+        // Écart de 0,3 m entre le deuxième et le troisième : hors des marges.
+        let mut solids = [solid(0, 0.0, 0.0), solid(1, 0.6, 1.0), solid(2, 1.9, 1.0)];
+        let mut gaps = Gaps::default();
+        let clear = separate(&mut solids, &[DVec3::ZERO; 3], Effort::default(), &mut gaps);
+        assert!(clear);
+        for pair in solids.windows(2) {
+            let distance = pair[1].end.x - pair[0].end.x;
+            assert!(distance >= 1.0 - 1e-8, "reste enfoncé : {distance} m");
+        }
+    }
 }

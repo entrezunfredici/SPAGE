@@ -14,6 +14,7 @@ use crate::live::Live;
 use crate::mesh::{self, Vertex};
 use crate::outline::Outline;
 use crate::scene::Drawn;
+use crate::shadow::{self, Light};
 use crate::sun;
 
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -29,13 +30,15 @@ const SKY: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-/// Taille des réglages communs : projection, puis direction du soleil.
-const GLOBALS: u64 = 80;
+/// Taille des réglages communs : projection, soleil, puis vue du soleil.
+const GLOBALS: u64 = 144;
 
-fn globals(projection: Mat4) -> [f32; 20] {
-    let mut data = [0.0; 20];
+fn globals(projection: Mat4, light: Light) -> [f32; 36] {
+    let mut data = [0.0; 36];
     data[..16].copy_from_slice(&projection.to_cols_array());
     data[16..19].copy_from_slice(&sun::direction().as_vec3().to_array());
+    data[19] = light.texel;
+    data[20..].copy_from_slice(&light.projection.to_cols_array());
     data
 }
 
@@ -61,6 +64,27 @@ fn model(body: &Drawn) -> Mat4 {
 struct Geometry {
     buffer: wgpu::Buffer,
     count: u32,
+    /// Plus grande coordonnée sur chaque axe.
+    reach: Vec3,
+}
+
+impl Geometry {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, vertices: &[Vertex]) -> Self {
+        let data = bytemuck::cast_slice(vertices);
+        Self {
+            buffer: buffer(device, queue, data, wgpu::BufferUsages::VERTEX),
+            count: vertices.len() as u32,
+            reach: vertices.iter().fold(Vec3::ZERO, |most, vertex| {
+                most.max(Vec3::new(vertex[0], vertex[1], vertex[2]).abs())
+            }),
+        }
+    }
+
+    /// Boule qui contient ce corps.
+    fn ball(&self, body: &Drawn) -> (Vec3, f32) {
+        let half = self.reach * body.visual.scale.as_vec3();
+        (body.position.as_vec3(), half.length())
+    }
 }
 
 /// Valeurs de `color.a` comprises par l'ombrage.
@@ -81,6 +105,21 @@ fn kinds() -> Vec<Mesh> {
     kinds.extend((MIN_SIDES..=MAX_SIDES).map(Mesh::Prism));
     kinds.extend((MIN_SIDES..=MAX_SIDES).map(Mesh::Pyramid));
     kinds
+}
+
+type Fragments = BTreeMap<u64, (Arc<[Vertex]>, Geometry)>;
+
+/// Maillage de ce corps, s'il est connu.
+fn find<'a>(
+    meshes: &'a [Geometry],
+    fragments: &'a Fragments,
+    kinds: &[Mesh],
+    body: &Drawn,
+) -> Option<&'a Geometry> {
+    match body.visual.mesh {
+        Mesh::Fragment(number) => fragments.get(&number).map(|(_, geometry)| geometry),
+        mesh => meshes.get(kinds.iter().position(|&kind| kind == mesh)?),
+    }
 }
 
 /// Tout ce qu'une image montre.
@@ -104,6 +143,10 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// Corps transparents : mélange, sans écrire la profondeur.
     clear: wgpu::RenderPipeline,
+    /// La scène vue du soleil, son image et ses réglages.
+    cast: wgpu::RenderPipeline,
+    cast_bind: wgpu::BindGroup,
+    shadows: wgpu::TextureView,
     globals: wgpu::Buffer,
     bind: wgpu::BindGroup,
     /// Les formes de [`kinds`], puis le sol.
@@ -111,7 +154,7 @@ pub struct Renderer {
     /// Morceaux de pièces cassées, créés à la demande.
     /// Maillage affiché et sa géométrie : un maillage qui change (même numéro,
     /// autre `Arc`) est renvoyé à la carte.
-    fragments: BTreeMap<u64, (Arc<[Vertex]>, Geometry)>,
+    fragments: Fragments,
     /// Dernier contour sur mesure montré en aperçu.
     custom: Option<(Outline, Geometry)>,
     instances: wgpu::Buffer,
@@ -180,28 +223,74 @@ impl Renderer {
             label: Some("scène"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
+        let uniform = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                uniform,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
         });
+        // L'image des ombres ne peut pas se lire pendant qu'elle se dessine.
+        let cast_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[uniform],
+        });
+        let (shadows, sampler) = shadow::map(device);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("caméra"),
             size: GLOBALS,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = |globals: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: globals.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&shadows),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            })
+        };
+        let bind = bind_group(&globals);
+        let cast_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &layout,
+            layout: &cast_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: globals.as_entire_binding(),
@@ -222,6 +311,18 @@ impl Renderer {
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             ..format.into()
         })];
+        let buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vertex_attributes,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<Instance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &instance_attributes,
+            }),
+        ];
         let build = |transparent: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("scène"),
@@ -230,18 +331,7 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some("vertex"),
                     compilation_options: Default::default(),
-                    buffers: &[
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: size_of::<Vertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &vertex_attributes,
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: size_of::<Instance>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &instance_attributes,
-                        }),
-                    ],
+                    buffers: &buffers,
                 },
                 primitive: wgpu::PrimitiveState {
                     cull_mode: Some(wgpu::Face::Back),
@@ -267,6 +357,33 @@ impl Renderer {
         };
         let pipeline = build(false);
         let clear = build(true);
+        let cast_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&cast_layout)],
+            immediate_size: 0,
+        });
+        let cast = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ombres"),
+            layout: Some(&cast_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("shade_caster"),
+                compilation_options: Default::default(),
+                buffers: &buffers,
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
 
         let screen = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("écran"),
@@ -274,14 +391,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let screen_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: screen.as_entire_binding(),
-            }],
-        });
+        let screen_bind = bind_group(&screen);
         let text = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("texte"),
             size: MAX_QUADS * size_of::<Instance>() as u64,
@@ -301,20 +411,15 @@ impl Renderer {
                 Mesh::Fragment(_) | Mesh::Custom(_) => Vec::new(),
             })
             .chain([mesh::ground()])
-            .map(|vertices| Geometry {
-                buffer: buffer(
-                    device,
-                    queue,
-                    bytemuck::cast_slice(&vertices),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                count: vertices.len() as u32,
-            })
+            .map(|vertices| Geometry::new(device, queue, &vertices))
             .collect();
         let instances = instance_buffer(device, FIRST_INSTANCES);
         Self {
             pipeline,
             clear,
+            cast,
+            cast_bind,
+            shadows,
             globals,
             bind,
             meshes,
@@ -356,15 +461,7 @@ impl Renderer {
                 .get(&number)
                 .is_some_and(|(known, _)| Arc::ptr_eq(known, shared));
             if !vertices.is_empty() && !current {
-                let geometry = Geometry {
-                    buffer: buffer(
-                        device,
-                        queue,
-                        bytemuck::cast_slice(vertices),
-                        wgpu::BufferUsages::VERTEX,
-                    ),
-                    count: vertices.len() as u32,
-                };
+                let geometry = Geometry::new(device, queue, vertices);
                 self.fragments.insert(number, (shared.clone(), geometry));
             }
         }
@@ -383,10 +480,21 @@ impl Renderer {
         target: &wgpu::TextureView,
         frame: &Frame<'_>,
     ) {
+        let kinds = kinds();
+        // La lumière en direct calcule ses propres ombres.
+        let light = if frame.live.is_some() || frame.photo {
+            Light::NONE
+        } else {
+            let solid = frame.bodies.iter().filter(|body| opaque(body));
+            let balls = solid.filter_map(|body| {
+                Some(find(&self.meshes, &self.fragments, &kinds, body)?.ball(body))
+            });
+            Light::around(frame.eye.as_vec3(), balls)
+        };
         queue.write_buffer(
             &self.globals,
             0,
-            bytemuck::cast_slice(&globals(frame.view_projection)),
+            bytemuck::cast_slice(&globals(frame.view_projection, light)),
         );
         if let Some(ghost) = frame.ghost
             && let Mesh::Custom(outline) = ghost.visual.mesh
@@ -396,21 +504,13 @@ impl Renderer {
                 .is_none_or(|(known, _)| *known != outline)
         {
             let vertices = mesh::custom(&outline);
-            let geometry = Geometry {
-                buffer: buffer(
-                    device,
-                    queue,
-                    bytemuck::cast_slice(&vertices),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                count: vertices.len() as u32,
-            };
+            let geometry = Geometry::new(device, queue, &vertices);
             self.custom = Some((outline, geometry));
         }
         let mut instances: Vec<Instance> = Vec::new();
         // Un intervalle d'instances par maillage, le sol en dernier.
         let mut ranges = Vec::new();
-        for kind in kinds() {
+        for &kind in &kinds {
             let start = instances.len() as u32;
             instances.extend(
                 frame
@@ -469,17 +569,9 @@ impl Renderer {
             })
             .collect();
         through.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let kinds = kinds();
         let mut glazed = Vec::new();
         for (_, body) in through {
-            let geometry = match body.visual.mesh {
-                Mesh::Fragment(number) => self.fragments.get(&number).map(|(_, g)| g),
-                mesh => kinds
-                    .iter()
-                    .position(|&kind| kind == mesh)
-                    .map(|index| &self.meshes[index]),
-            };
-            if let Some(geometry) = geometry {
+            if let Some(geometry) = find(&self.meshes, &self.fragments, &kinds, body) {
                 glazed.push((geometry, instances.len() as u32));
                 let look = body.visual;
                 instances.push(instance(model(body), look.color, -look.opacity));
@@ -495,7 +587,11 @@ impl Renderer {
         let (width, height) = (frame.size.0.max(1) as f32, frame.size.1.max(1) as f32);
         let screen = Mat4::from_translation(Vec3::new(-1.0, 1.0, 0.5))
             * Mat4::from_scale(Vec3::new(2.0 / width, -2.0 / height, 1.0));
-        queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&globals(screen)));
+        queue.write_buffer(
+            &self.screen,
+            0,
+            bytemuck::cast_slice(&globals(screen, Light::NONE)),
+        );
         let text: Vec<Instance> = frame
             .quads
             .iter()
@@ -509,6 +605,33 @@ impl Renderer {
             .collect();
         queue.write_buffer(&self.text, 0, bytemuck::cast_slice(&text));
 
+        if light != Light::NONE {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ombres"),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadows,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.cast);
+            pass.set_bind_group(0, &self.cast_bind, &[]);
+            pass.set_vertex_buffer(1, self.instances.slice(..));
+            for (geometry, (start, end)) in self.meshes.iter().zip(&ranges) {
+                if end > start {
+                    pass.set_vertex_buffer(0, geometry.buffer.slice(..));
+                    pass.draw(0..geometry.count, *start..*end);
+                }
+            }
+            for &(geometry, index) in &pieces {
+                pass.set_vertex_buffer(0, geometry.buffer.slice(..));
+                pass.draw(0..geometry.count, index..index + 1);
+            }
+        }
         if frame.photo {
             let mut pass = self.pass(encoder, target, wgpu::LoadOp::Clear(SKY));
             self.backdrop.draw(&mut pass);

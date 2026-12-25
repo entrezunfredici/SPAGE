@@ -4,6 +4,7 @@ mod app;
 mod backdrop;
 mod build;
 mod camera;
+mod glide;
 mod hud;
 mod live;
 mod menu;
@@ -18,7 +19,9 @@ mod replay;
 mod scene;
 mod screenshot;
 mod settings;
+mod shadow;
 mod sizes;
+mod sketch;
 mod sound;
 mod storage;
 mod sun;
@@ -49,7 +52,8 @@ Commandes dans la fenêtre :
   molette         régler ; Tab maintenu : choisir le réglage
   T               écrire les dimensions (Tab : suivante, Entrée : valider,
                   Échap : annuler)
-  C               dessiner le contour d'une forme sur mesure (creuse ou non)
+  C               dessiner une forme sur mesure, face par face : points, arcs,
+                  stylo, cercles, trous (1 à 5, molette : face suivante)
   B               percer : le clic droit creuse un trou de la forme choisie,
                   de la profondeur de sa hauteur
   X G F           efforts en couleur, grille, lancer une boule

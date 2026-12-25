@@ -378,6 +378,7 @@ impl Brush {
             Mode::X => self.resize(0, notches),
             Mode::Y => self.resize(1, notches),
             Mode::Z => self.resize(2, notches),
+            Mode::Scale if self.is_fixed() => {}
             Mode::Scale => {
                 let largest = self.size.max_element();
                 let factor = resized(largest, notches) / largest;
@@ -413,8 +414,16 @@ impl Brush {
         }
     }
 
+    /// Forme sur mesure dessinée à sa taille, qui ne se règle pas.
+    pub fn is_fixed(&self) -> bool {
+        self.form == Form::Custom && self.outline.plan().fixed
+    }
+
     /// Change la dimension de cet axe de `notches` pas.
     pub fn resize(&mut self, axis: usize, notches: i32) {
+        if self.is_fixed() {
+            return;
+        }
         self.size[axis] = resized(self.size[axis], notches);
     }
 

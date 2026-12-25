@@ -21,10 +21,11 @@ use physics_structures::Fixing;
 use crate::build::{Brush, Mode};
 use crate::camera::Camera;
 use crate::hud;
+use crate::live::Live;
 use crate::menu::{Menu, Outcome, Page};
 use crate::mesh::Vertex;
 use crate::outline::Drawing;
-use crate::photo::Photo;
+use crate::photo::{Engine, Photo};
 use crate::physics::{Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
@@ -85,6 +86,10 @@ struct Graphics {
     renderer: Renderer,
     /// Une photo remplace la scène.
     photo: bool,
+    /// La lumière en direct remplace l'affichage ordinaire.
+    light: bool,
+    /// Son calcul, créé à la première demande.
+    live: Option<Live>,
 }
 
 impl Graphics {
@@ -106,7 +111,11 @@ impl Graphics {
             ..Default::default()
         }))?;
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                // La lumière en direct a de grands tampons.
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))?;
         let size = window.inner_size();
         let config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -121,6 +130,8 @@ impl Graphics {
             config,
             renderer,
             photo: false,
+            light: false,
+            live: None,
         })
     }
 
@@ -149,18 +160,18 @@ impl Graphics {
         bodies: &[Drawn],
         fragments: &BTreeMap<u64, Arc<[Vertex]>>,
         camera: &Camera,
-        ghost: Option<Drawn>,
+        (ghost, highlight): (Option<Drawn>, Option<Drawn>),
         (lines, crosshair): (&[String], bool),
         drawing: Option<&Drawing>,
-    ) {
+    ) -> Result<(), Box<dyn Error>> {
         use wgpu::CurrentSurfaceTexture as Current;
         let frame = match self.surface.get_current_texture() {
             Current::Success(frame) | Current::Suboptimal(frame) => frame,
             Current::Outdated | Current::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return;
+                return Ok(());
             }
-            _ => return,
+            _ => return Ok(()),
         };
         let view = frame
             .texture
@@ -173,13 +184,39 @@ impl Graphics {
         let (width, height) = (size.0 as f32, size.1 as f32);
         let mut quads = hud::layout(lines, width, height, crosshair);
         quads.extend(drawing.into_iter().flat_map(|d| d.quads(width, height)));
+        let light = self.light && !self.photo;
+        let mut result = Ok(());
+        let mut shown: Vec<Drawn> = Vec::new();
+        if light {
+            let live = self
+                .live
+                .get_or_insert_with(|| Live::new(&self.device, self.config.format));
+            // Envoyé à part, pour en mesurer la durée.
+            let mut work = self.device.create_command_encoder(&Default::default());
+            result = live.compute(
+                &self.device,
+                &self.queue,
+                &mut work,
+                bodies,
+                fragments,
+                camera,
+                size,
+            );
+            result = result.and_then(|()| live.send(&self.device, &self.queue, work));
+        } else {
+            // Rallumée plus tard, elle ne repartira pas d'une vieille image.
+            self.live = None;
+            shown.extend(bodies);
+        }
+        shown.extend(highlight);
         let content = Frame {
             view_projection: camera.view_projection(width / height),
             eye: camera.eye,
-            bodies,
+            bodies: &shown,
             ghost,
             quads: &quads,
             photo: self.photo,
+            live: self.live.as_ref(),
             size,
         };
         self.renderer
@@ -187,6 +224,7 @@ impl Graphics {
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);
+        result
     }
 }
 
@@ -724,6 +762,7 @@ impl App {
                 self.sizes = Some(Sizes::new(&self.brush));
             }
             KeyCode::KeyI => self.shoot = true,
+            KeyCode::KeyL => self.settings.live = !self.settings.live,
             KeyCode::KeyH => self.settings.help = !self.settings.help,
             KeyCode::KeyX => self.settings.stress = !self.settings.stress,
             KeyCode::KeyV => {
@@ -881,6 +920,7 @@ impl App {
             KeyCode::Digit0 | KeyCode::Home => playback.time = 0.0,
             KeyCode::KeyO => self.open(Page::Settings),
             KeyCode::KeyI => self.shoot = true,
+            KeyCode::KeyL => self.settings.live = !self.settings.live,
             _ => {}
         }
     }
@@ -1092,7 +1132,7 @@ impl ApplicationHandler for App {
                         None => hud::lines(&self.view, &status),
                     },
                 };
-                let (mut bodies, fragments): (Vec<_>, _) = match &self.playback {
+                let (bodies, fragments): (Vec<_>, _) = match &self.playback {
                     Some(playback) => (recording.at(playback.time), recording.meshes()),
                     None => (
                         self.view.drawn(self.settings.stress).collect(),
@@ -1109,18 +1149,32 @@ impl ApplicationHandler for App {
                     let size = (graphics.config.width, graphics.config.height);
                     // L'ancienne d'abord : elle occupe les mêmes fils.
                     self.photo = None;
-                    match Photo::new(&bodies, fragments, &self.camera, size, compute()) {
+                    match Photo::new(
+                        &bodies,
+                        fragments,
+                        &self.camera,
+                        size,
+                        Engine::Card,
+                        compute(),
+                    ) {
                         Ok(photo) => self.photo = Some(photo),
                         Err(error) => eprintln!("photo impossible : {error}"),
                     }
                 }
-                let lines = match &self.photo {
+                let mut lines = match &self.photo {
                     Some(photo) => photo.lines(),
                     None => lines,
                 };
-                if ghost.is_some() {
-                    bodies.extend(self.placing.as_ref().and_then(Pending::highlight));
+                let light = self.settings.live;
+                if let Some(live) = self.graphics.as_ref().and_then(|g| g.live.as_ref())
+                    && light
+                    && self.photo.is_none()
+                    && self.menu.is_none()
+                {
+                    lines.push(live.line());
                 }
+                let highlight = self.placing.as_ref().filter(|_| ghost.is_some());
+                let highlight = highlight.and_then(Pending::highlight);
                 if let Some(graphics) = &mut self.graphics {
                     let drawing = self.drawing.as_ref().filter(|_| self.menu.is_none());
                     let aiming = self.menu.is_none()
@@ -1129,12 +1183,23 @@ impl ApplicationHandler for App {
                         && self.photo.is_none();
                     let text = (&lines[..], aiming);
                     graphics.show(self.photo.as_mut());
-                    graphics.draw(&bodies, fragments, &self.camera, ghost, text, drawing);
+                    graphics.light = light;
+                    let added = (ghost, highlight);
+                    if let Err(error) =
+                        graphics.draw(&bodies, fragments, &self.camera, added, text, drawing)
+                    {
+                        eprintln!("lumière en direct impossible : {error}");
+                        self.settings.live = false;
+                        self.message = "LUMIERE EN DIRECT IMPOSSIBLE".into();
+                    }
                     graphics.window.request_redraw();
                 }
                 self.frames += 1;
                 if self.frame_limit.is_some_and(|limit| self.frames >= limit) {
                     println!("{} images affichées", self.frames);
+                    if let Some(live) = self.graphics.as_ref().and_then(|g| g.live.as_ref()) {
+                        println!("{}", live.line());
+                    }
                     event_loop.exit();
                 }
             }
@@ -1152,7 +1217,7 @@ impl ApplicationHandler for App {
     }
 }
 
-pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
+pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut scene = Scene::new(kind)?;
@@ -1172,7 +1237,10 @@ pub fn run(kind: Kind, frame_limit: Option<u64>) -> Result<(), Box<dyn Error>> {
         drawing: None,
         last_fixing: Fixing::Resting,
         message: String::new(),
-        settings: Settings::default(),
+        settings: Settings {
+            live,
+            ..Settings::default()
+        },
         menu: Some(Menu::new(Page::Home)),
         cursor: (0.0, 0.0),
         recording: Recording::default(),

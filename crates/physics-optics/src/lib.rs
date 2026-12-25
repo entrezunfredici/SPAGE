@@ -10,6 +10,7 @@
 
 mod catalog;
 mod error;
+mod facets;
 mod fresnel;
 mod geometry;
 mod radiation;
@@ -19,7 +20,9 @@ mod source;
 mod spectral;
 
 pub use error::OpticsError;
-pub use fresnel::reflectance;
+pub use facets::Finish;
+pub use fresnel::{normal_extinction, reflectance};
+pub use geometry::{Solid, Volume};
 pub use radiation::{Spectrum, blackbody_exitance, blackbody_radiance};
 pub use scene::{Crossing, Outcome, Report, Scene, Sky, Sun, Surface};
 pub use source::{Emitter, Source};

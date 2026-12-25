@@ -19,6 +19,7 @@ pub enum Choice {
     Help,
     Stress,
     Eco,
+    Live,
     SaveScenario,
     SaveReplay,
     /// Voir les sauvegardes.
@@ -99,6 +100,7 @@ impl Menu {
                 Choice::Help,
                 Choice::Stress,
                 Choice::Eco,
+                Choice::Live,
                 Choice::SaveScenario,
                 Choice::SaveReplay,
                 Choice::Browse,
@@ -149,6 +151,10 @@ impl Menu {
                 settings.stress = !settings.stress;
                 Outcome::Stay
             }
+            Choice::Live => {
+                settings.live = !settings.live;
+                Outcome::Stay
+            }
             Choice::Eco => {
                 settings.eco = !settings.eco;
                 Outcome::Eco
@@ -171,7 +177,7 @@ impl Menu {
                 settings.precision = Precision::new(1);
                 Outcome::Precision
             }
-            Choice::Precision | Choice::Help | Choice::Stress | Choice::Eco => {
+            Choice::Precision | Choice::Help | Choice::Stress | Choice::Eco | Choice::Live => {
                 self.adjust(1, settings)
             }
             Choice::Resume => Outcome::Resume,
@@ -210,6 +216,7 @@ impl Menu {
                     "MODE ECO: NON (AU JEU SEULEMENT)".to_string()
                 }
                 Choice::Eco => format!("MODE ECO: {}", yes(settings.eco)),
+                Choice::Live => format!("LUMIERE EN DIRECT: {}", yes(settings.live)),
                 Choice::SaveScenario => "SAUVEGARDER LE SCENARIO DE DEPART".to_string(),
                 Choice::SaveReplay => "SAUVEGARDER LE REPLAY".to_string(),
                 Choice::Browse => "OUVRIR UNE SAUVEGARDE".to_string(),
@@ -234,6 +241,10 @@ impl Menu {
             Choice::Precision => {
                 lines.push("BASSE: PLUS FLUIDE, LES PIECES PEUVENT TREMBLER".into());
                 lines.push("HAUTE: PLUS FIDELE, PLUS LENT".into());
+            }
+            Choice::Live => {
+                lines.push("VRAIES OMBRES ET REFLETS, UN PEU DE GRAIN".into());
+                lines.push("DEMANDE BEAUCOUP A LA CARTE GRAPHIQUE".into());
             }
             Choice::Eco => {
                 lines.push("MOINS DE CALCUL POUR LES TAS DE DEBRIS".into());

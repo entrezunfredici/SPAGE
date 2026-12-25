@@ -5,6 +5,7 @@ mod backdrop;
 mod build;
 mod camera;
 mod hud;
+mod live;
 mod menu;
 mod mesh;
 mod outline;
@@ -20,6 +21,7 @@ mod settings;
 mod sizes;
 mod storage;
 mod sun;
+mod tracer;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -52,6 +54,8 @@ Commandes dans la fenêtre :
   I               photo : lumière calculée rayon par rayon, scène figée
                   (Entrée : enregistrer en PNG, I ou Échap : fermer)
   V               corps physique (pousse) ou caméra libre (traverse)
+  L               lumière en direct : ombres et reflets calculés, ou affichage
+                  ordinaire
   1 2 3 4 5       scènes mur, tour, formes, chantier, mou
   Retour / P / H  recommencer / pause / aide
 
@@ -59,7 +63,9 @@ Options :
   --screenshot <fichier.png>  image sans ouvrir de fenêtre
   --photo <fichier.png>       photo sans ouvrir de fenêtre (960 x 540)
   --passes <n>                passes de la photo (défaut 64)
+  --processeur                photo calculée sans la carte graphique
   --seconds <s>               temps simulé avant la capture (défaut 0)
+  --direct                    commencer avec la lumière en direct
   --frames <n>                fermer après n images
 ";
 
@@ -67,6 +73,8 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut kind = Kind::Site;
     let (mut picture, mut passes) = (None::<PathBuf>, 64_u32);
+    let mut live = false;
+    let mut engine = photo::Engine::Card;
     let (mut image, mut seconds, mut frames) = (None::<PathBuf>, 0.0_f64, None::<u64>);
     while let Some(arg) = args.next() {
         let ok = match arg.as_str() {
@@ -108,6 +116,14 @@ fn main() -> ExitCode {
                 .filter(|&value| value > 0)
                 .map(|value| passes = value)
                 .is_some(),
+            "--direct" => {
+                live = true;
+                true
+            }
+            "--processeur" => {
+                engine = photo::Engine::Processor;
+                true
+            }
             "--seconds" => args
                 .next()
                 .and_then(|value| value.parse().ok())
@@ -126,7 +142,7 @@ fn main() -> ExitCode {
     }
 
     let result = if image.is_none() && picture.is_none() {
-        app::run(kind, frames)
+        app::run(kind, frames, live)
     } else {
         Scene::new(kind).map_err(Into::into).and_then(|mut scene| {
             for _ in 0..(seconds / TIME_STEP).round() as u64 {
@@ -137,7 +153,7 @@ fn main() -> ExitCode {
                 screenshot::save(&view, &camera, &Brush::default(), true, &path)?;
             }
             if let Some(path) = picture {
-                photo::save(&view, &camera, passes, &path)?;
+                photo::save(&view, &camera, passes, engine, &path)?;
             }
             Ok(())
         })

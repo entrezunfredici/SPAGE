@@ -382,6 +382,11 @@ Voir la [fiche](../knowledge/physics/waves/geometrical-optics.md). Dans `crates/
 | Spectre du corps noir à `5772 K`, sous 0,4, 0,7 et 2 µm | Intégrale de Planck | 5 σ | `0,1219`, `0,4882`, `0,9392` |
 | Or, argent, cuivre, aluminium, fer de face, à 610, 550 et 450 nm | Seconde mesure publiée (base refractiveindex.info) | `0,1` | Respecté |
 | Indice à 589 nm de neuf verres et cristaux | Tables de pierres ; valeurs usuelles pour les verres, la silice, le sel et le diamant | `2e-3` (corindon `8e-3`, verres `1e-2`) | Respecté |
+| Métal satiné et brossé : lois de tirage, réciprocité, limite du poli | Théorie des facettes | Voir `facets.rs` | Respecté |
+| Soleil visé et trouvé au hasard, cuivre satiné et brossé | Même luminance | 5 σ | Respecté |
+| Photo sur carte graphique (`f32`), trois scènes, 160 × 90 : matières, formes, maillage creux et verres | Processeur (`f64`) | Image `1 %` ; carreau de 10 × 10 pixels `3 %` + 5 σ | Image `2,5e-4` au plus ; tous les carreaux respectés |
+| Lumière en direct, 960 × 540, douze formes mates : caméra puis corps en mouvement, puis 400 images à l'arrêt | Photo, 1500 passes | Écart quadratique : un tiers d'une passe brute du processeur (`36` niveaux sur 255) ; `2` à l'arrêt | `1,4` ; `1,6` ; `0,5` |
+| Même suite, métaux et verres | Photo, 1500 passes | Un tiers de `42` ; `6` à l'arrêt (`2` fixé d'abord, non tenu : taches de lumière des verres) | `7,7` ; `6,3` ; `4,5` |
 | Bilan de puissance de chaque éclairement | Puissance émise | `1e-12` relatif | Respecté |
 | 1, 2 et 8 fils | Mêmes valeurs | Exact | Respecté |
 

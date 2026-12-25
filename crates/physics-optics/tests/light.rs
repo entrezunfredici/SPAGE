@@ -10,8 +10,8 @@ use engine_core::{
     Sphere,
 };
 use physics_optics::{
-    Emitter, OpticsError, Outcome, Report, Scene, Sky, Source, Spectral, Spectrum, Sun, Surface,
-    blackbody_exitance, blackbody_radiance,
+    Emitter, Finish, OpticsError, Outcome, Report, Scene, Sky, Source, Spectral, Spectrum, Sun,
+    Surface, blackbody_exitance, blackbody_radiance,
 };
 
 const GREEN: f64 = 550e-9;
@@ -265,6 +265,7 @@ fn a_metal_mirror_reflects_and_heats_by_fresnel() {
     let silver = Surface::Metal {
         index: Spectral::constant(0.06),
         extinction: Spectral::constant(3.586),
+        finish: Finish::POLISHED,
     };
     let mut scene = space();
     scene
@@ -384,15 +385,20 @@ fn everything_at_the_same_temperature_looks_the_same() {
     let metal = Surface::Metal {
         index: Spectral::constant(2.0),
         extinction: Spectral::constant(3.0),
+        finish: Finish::POLISHED,
     };
-    for (i, surface) in [glass(1.5, 2.0), metal, matte(0.6)].into_iter().enumerate() {
+    let brushed = metal.clone().finished(Finish::brushed(0.1, 0.6).unwrap());
+    for (i, surface) in [glass(1.5, 2.0), metal, matte(0.6), brushed]
+        .into_iter()
+        .enumerate()
+    {
         let body = scene
             .add(&sphere(1.0), DVec3::X * 2.5 * i as f64, UPRIGHT, surface)
             .unwrap();
         scene.set_temperature(body, temperature).unwrap();
     }
     let expected = blackbody_radiance(GREEN, temperature);
-    for x in [0.0, 0.7, 2.5, 3.3, 5.0] {
+    for x in [0.0, 0.7, 2.5, 3.3, 5.0, 7.5, 8.1] {
         let sky = Sky {
             glow: |_, wavelength| blackbody_radiance(wavelength, temperature),
             sun: None,
@@ -479,6 +485,14 @@ fn aiming_at_the_sun_gives_the_same_light_as_finding_it_by_chance() {
     scene
         .add(&sphere(0.4), DVec3::new(0.9, 0.3, 0.4), UPRIGHT, matte(0.8))
         .unwrap();
+    let copper = |finish| Surface::measured("Cu").unwrap().finished(finish);
+    for (x, surface) in [
+        (-1.0, copper(Finish::satin(0.35).unwrap())),
+        (-1.9, copper(Finish::brushed(0.03, 0.3).unwrap())),
+    ] {
+        let at = DVec3::new(x, -0.3, 0.4);
+        scene.add(&sphere(0.4), at, UPRIGHT, surface).unwrap();
+    }
     let (toward, half_angle) = (DVec3::new(0.3, -0.2, 1.0).normalize(), 0.35f64);
     let aimed = Sky {
         glow: |_, _| 0.2,
@@ -501,6 +515,9 @@ fn aiming_at_the_sun_gives_the_same_light_as_finding_it_by_chance() {
         DVec3::new(0.7, 0.4, 0.0),
         DVec3::new(0.9, 0.0, 0.4),
         DVec3::new(0.1, 0.0, 0.6),
+        // Cuivre satiné et brossé, de face et vers le haut.
+        DVec3::new(-1.0, -0.5, 0.7),
+        DVec3::new(-1.9, -0.5, 0.7),
     ] {
         let look = |seed| {
             let ray = (eye, target - eye);

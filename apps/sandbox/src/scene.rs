@@ -332,16 +332,24 @@ const SOFT_MESH: u64 = u64::MAX;
 /// Solide déformable et sa peau.
 struct Soft {
     coupling: Coupling,
+    /// Maillage fin (précision maximale, SimulMax) plutôt que grossier (Optimix).
+    fine: bool,
     /// Triangles de la surface, sens direct vu de l'extérieur.
     faces: Vec<[usize; 3]>,
     color: [f32; 3],
 }
 
 impl Soft {
-    /// Bloc de 1 × 1 × 0,3 m posé sur le sol, en mousse (E = 100 kPa).
-    fn block() -> Self {
+    /// Bloc de 1 × 1 × 0,3 m posé sur le sol, en mousse (E = 15 kPa).
+    ///
+    /// Maillage symétrique, qui ne dérive pas de côté sous une charge centrée (le découpage de
+    /// Kuhn y dérivait de `2,5e-3` de l'enfoncement). Grossier en Optimix (96 tétraèdres,
+    /// 6,8 ms par pas) ; fin en SimulMax (768 tétraèdres, ~100 ms par pas, plus lent que le
+    /// temps réel). Mesures : `current-state.md`.
+    fn block(fine: bool) -> Self {
         let size = DVec3::new(1.0, 1.0, 0.3);
-        let block = TetMesh::block(size, (4, 4, 2)).expect("maillage du bloc");
+        let divisions = if fine { (4, 4, 2) } else { (2, 2, 1) };
+        let block = TetMesh::symmetric_block(size, divisions).expect("maillage du bloc");
         let rest: Vec<DVec3> = block
             .rest()
             .iter()
@@ -401,6 +409,7 @@ impl Soft {
             .collect();
         Self {
             coupling,
+            fine,
             faces,
             color: [0.85, 0.45, 0.65],
         }
@@ -598,7 +607,7 @@ impl Scene {
             kind,
             journal: Vec::new(),
             started: false,
-            soft: (kind == Kind::Soft).then(Soft::block),
+            soft: (kind == Kind::Soft).then(|| Soft::block(false)),
         };
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
@@ -658,8 +667,15 @@ impl Scene {
     }
 
     /// Change la précision du calcul, aussi en cours de simulation.
+    ///
+    /// Au niveau maximal, le bloc mou passe au maillage fin ; le changer le remet au repos
+    /// (les pièces qu'il portait retombent dessus).
     pub fn set_precision(&mut self, precision: Precision) {
         let effort = precision.effort();
+        let fine = precision.level() == Precision::LEVELS;
+        if self.soft.as_ref().is_some_and(|soft| soft.fine != fine) {
+            self.soft = Some(Soft::block(fine));
+        }
         self.structures.set_detail(effort.detail);
         self.simulation
             .set_contact_effort(effort.iterations, effort.separations, effort.slop);
@@ -1357,6 +1373,29 @@ mod tests {
         for _ in 0..steps {
             scene.step().unwrap();
         }
+    }
+
+    #[test]
+    fn the_soft_block_is_meshed_finely_only_at_maximal_precision() {
+        let tets = |scene: &Scene| {
+            scene
+                .soft
+                .as_ref()
+                .unwrap()
+                .coupling
+                .solid
+                .mesh()
+                .tets()
+                .len()
+        };
+        let mut scene = Scene::new(Kind::Soft).unwrap();
+        assert_eq!(tets(&scene), 96);
+        scene.set_precision(Precision::new(Precision::LEVELS));
+        assert_eq!(tets(&scene), 768);
+        scene.set_precision(Precision::new(Precision::LEVELS));
+        assert_eq!(tets(&scene), 768);
+        scene.set_precision(Precision::default());
+        assert_eq!(tets(&scene), 96);
     }
 
     #[test]

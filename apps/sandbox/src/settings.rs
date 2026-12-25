@@ -123,6 +123,8 @@ pub struct Settings {
     pub stress: bool,
     /// Mode éco, choisi par le joueur ; il ne s'applique qu'au jeu.
     pub eco: bool,
+    /// Lumière en direct (`live.rs`) à la place de l'affichage ordinaire.
+    pub live: bool,
 }
 
 impl Settings {
@@ -140,6 +142,7 @@ impl Default for Settings {
             help: true,
             stress: false,
             eco: false,
+            live: false,
         }
     }
 }

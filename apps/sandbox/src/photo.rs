@@ -1,5 +1,6 @@
 //! Photo : la scène figée, éclairée par la lumière du moteur (`physics-optics`).
-//! L'image se précise passe après passe, sur son propre fil.
+//! L'image se précise passe après passe, sur son propre fil : par la carte graphique
+//! (`tracer.rs`), ou à défaut par le processeur.
 //!
 //! Métaux, verres et cristaux ont leurs propriétés optiques **mesurées**, quand elles
 //! existent. Le reste est déduit de l'apparence : bois, pierres et décor mats, métaux
@@ -9,11 +10,12 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use engine_core::{Compute, DQuat, DVec3, Plane, Sphere};
-use physics_optics::{OpticsError, Scene, Sky, Spectral, Sun, Surface};
+use physics_optics::{Finish, OpticsError, Scene, Sky, Spectral, Sun, Surface};
 use physics_structures::Family;
 
 use crate::build::Mesh;
@@ -22,9 +24,10 @@ use crate::mesh::{self, Vertex};
 use crate::scene::{Drawn, View, Visual, compute};
 use crate::screenshot::{SIZE, write_png};
 use crate::sun;
+use crate::tracer::Tracer;
 
 /// Longueurs d'onde qui tiennent lieu de rouge, vert et bleu.
-const COLOURS: [f64; 3] = [610e-9, 550e-9, 450e-9];
+pub const COLOURS: [f64; 3] = [610e-9, 550e-9, 450e-9];
 /// Sol uni : le damier de l'affichage ordinaire n'est qu'un repère.
 const GROUND: [f32; 3] = [0.42, 0.47, 0.36];
 /// Plus sombre que le ciel de l'affichage ordinaire, car il éclaire aussi la scène.
@@ -38,6 +41,8 @@ const GLASS_INDEX: f64 = 1.5;
 const TINT_DEPTH: f64 = 0.3;
 /// Passes après lesquelles l'image ne change plus de façon visible.
 const PASSES: u32 = 4096;
+/// Durée visée d'un lot de passes sur la carte graphique.
+const BATCH: Duration = Duration::from_millis(40);
 
 /// Couleurs affichées (sRVB) et intensités, comme dans l'ombrage ordinaire.
 fn linear(color: [f32; 3]) -> [f64; 3] {
@@ -66,6 +71,7 @@ fn substance(name: &str) -> Option<&'static str> {
         "ALUMINIUM" | "ALU 6061" | "ALU 2014" => "Al",
         "POTASSIUM" => "K",
         "CALCIUM" => "Ca",
+        "SCANDIUM" => "Sc",
         "TITANE" | "ALLIAGE TITANE" => "Ti",
         "VANADIUM" => "V",
         "CHROME" => "Cr",
@@ -76,23 +82,44 @@ fn substance(name: &str) -> Option<&'static str> {
         "NICKEL" => "Ni",
         "CUIVRE" => "Cu",
         "LAITON" => "CuZn30",
+        "ZINC" => "Zn",
         "RUBIDIUM" => "Rb",
+        "YTTRIUM" => "Y",
         "ZIRCONIUM" => "Zr",
         "NIOBIUM" => "Nb",
         "MOLYBDENE" => "Mo",
+        "RUTHENIUM" => "Ru",
         "RHODIUM" => "Rh",
         "PALLADIUM" => "Pd",
         "ARGENT" => "Ag",
         "INDIUM" => "In",
         "CESIUM" => "Cs",
+        "LANTHANE" => "La",
+        "PRASEODYME" => "Pr",
+        "NEODYME" => "Nd",
+        "SAMARIUM" => "Sm",
+        "EUROPIUM" => "Eu",
+        "GADOLINIUM" => "Gd",
+        "TERBIUM" => "Tb",
+        "DYSPROSIUM" => "Dy",
+        "HOLMIUM" => "Ho",
+        "ERBIUM" => "Er",
+        "THULIUM" => "Tm",
+        "YTTERBIUM" => "Yb",
         "LUTECIUM" => "Lu",
+        "HAFNIUM" => "Hf",
+        "TANTALE" => "Ta",
         "TUNGSTENE" => "W",
+        "RHENIUM" => "Re",
         "OSMIUM" => "Os",
         "IRIDIUM" => "Ir",
         "PLATINE" => "Pt",
         "OR" => "Au",
         "PLOMB" => "Pb",
         "BISMUTH" => "Bi",
+        "THORIUM" => "Th",
+        "URANIUM" => "U",
+        "AMERICIUM" => "Am",
         "VERRE" | "VERRE TREMPE" => "verre",
         "BOROSILICATE" => "borosilicate",
         "SILICE FONDUE" => "silice",
@@ -118,20 +145,35 @@ fn gem_index(name: &str) -> f64 {
     }
 }
 
+/// État de surface habituel d'une pièce de ce métal : un choix de présentation. Les
+/// métaux purs et le laiton sont polis.
+fn finish(name: &str) -> Result<Finish, OpticsError> {
+    match name {
+        "ACIER INOX" => Finish::brushed(0.05, 0.25),
+        "ACIER" => Finish::brushed(0.1, 0.3),
+        "ACIER CR-MO" | "CUPRONICKEL" | "BRONZE" => Finish::satin(0.2),
+        "ALU 6061" | "ALU 2014" => Finish::satin(0.25),
+        "ALLIAGE TITANE" | "ZINC" => Finish::satin(0.3),
+        "PLOMB" => Finish::satin(0.4),
+        "FONTE" => Finish::satin(0.5),
+        _ => Ok(Finish::POLISHED),
+    }
+}
+
 fn surface(look: &Visual) -> Result<Surface, OpticsError> {
     let name = look.material.map_or("", |material| material.name);
     let metallic = look.material.is_some_and(|m| m.family.metallic());
     let measured = substance(name).and_then(Surface::measured);
     if metallic {
         if let Some(metal) = measured {
-            return Ok(metal);
+            return Ok(metal.finished(finish(name)?));
         }
-        // Avec n = 1, la part réfléchie de face vaut k² / (4 + k²) : `k` est choisi
-        // pour qu'elle soit la couleur affichée.
-        let extinction = linear(look.color).map(|r| 2.0 * (r / (1.0 - r).max(1e-3)).sqrt());
+        // Sans mesure : la part réfléchie de face est la couleur affichée.
+        let extinction = linear(look.color).map(physics_optics::normal_extinction);
         return Ok(Surface::Metal {
             index: Spectral::constant(1.0),
             extinction: spectral(extinction)?,
+            finish: finish(name)?,
         });
     }
     if look.opacity >= 1.0 {
@@ -166,26 +208,30 @@ fn triangles(vertices: &[Vertex], scale: DVec3) -> Vec<[DVec3; 3]> {
         .collect()
 }
 
-/// Les corps affichés, le sol et leurs propriétés optiques.
-fn optics(
+/// Le sol puis les corps affichés, avec leurs propriétés optiques. Rend aussi la place
+/// dans `bodies` de chaque corps retenu.
+pub fn optics(
     bodies: &[Drawn],
     fragments: &BTreeMap<u64, Arc<[Vertex]>>,
-) -> Result<Scene, Box<dyn std::error::Error>> {
+) -> Result<(Scene, Vec<usize>), Box<dyn std::error::Error>> {
+    let mut placed = Vec::new();
     let mut scene = Scene::new(1.0)?;
     let ground = Plane::new(DVec3::Z)?;
     scene.add(&ground, DVec3::ZERO, DQuat::IDENTITY, matte(GROUND)?)?;
-    for body in bodies {
+    for (index, body) in bodies.iter().enumerate() {
         let look = body.visual;
         let (at, turn, scale) = (body.position, body.orientation, look.scale);
         let surface = surface(&look)?;
         let vertices: Arc<[Vertex]> = match look.mesh {
             Mesh::Sphere => {
                 scene.add(&Sphere::new(scale.x)?, at, turn, surface)?;
+                placed.push(index);
                 continue;
             }
             Mesh::Cylinder => {
                 let shape = engine_core::Cylinder::new(scale.z, scale.x)?;
                 scene.add(&shape, at, turn, surface)?;
+                placed.push(index);
                 continue;
             }
             Mesh::Cube => mesh::cube().into(),
@@ -198,25 +244,55 @@ fn optics(
             },
         };
         // Un éclat réduit à une surface ne se voit pas, il n'arrête pas la photo.
-        if let Err(error) = scene.add_mesh(&triangles(&vertices, scale), at, turn, surface) {
-            eprintln!("corps absent de la photo : {error}");
+        match scene.add_mesh(&triangles(&vertices, scale), at, turn, surface) {
+            Ok(_) => placed.push(index),
+            Err(error) => eprintln!("corps absent de la photo : {error}"),
         }
     }
-    Ok(scene)
+    Ok((scene, placed))
 }
 
 /// Point de vue figé.
-#[derive(Clone, Copy)]
-struct Lens {
-    eye: DVec3,
-    forward: DVec3,
+#[derive(Clone, Copy, PartialEq)]
+pub struct Lens {
+    pub eye: DVec3,
+    pub forward: DVec3,
     /// Vecteurs d'un demi-écran vers la droite et vers le haut.
-    right: DVec3,
-    up: DVec3,
+    pub right: DVec3,
+    pub up: DVec3,
+}
+
+/// Éclairage, par couleur.
+pub struct Light {
+    pub sky: [f64; 3],
+    /// Luminance du soleil.
+    pub sun: [f64; 3],
+    pub direction: DVec3,
+    pub half_angle: f64,
+}
+
+impl Light {
+    pub fn new() -> Self {
+        Self {
+            sky: linear(SKY),
+            // Éclairement π × SUNLIGHT, réparti sur le disque.
+            sun: SUNLIGHT.map(|light| light / sun::HALF_ANGLE.sin().powi(2)),
+            direction: sun::direction(),
+            half_angle: sun::HALF_ANGLE,
+        }
+    }
+}
+
+/// Qui calcule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// La carte graphique, ou le processeur si elle ne peut pas.
+    Card,
+    Processor,
 }
 
 impl Lens {
-    fn new(camera: &Camera, (width, height): (u32, u32)) -> Self {
+    pub fn new(camera: &Camera, (width, height): (u32, u32)) -> Self {
         let forward = camera.forward();
         let half = (f64::from(FIELD_OF_VIEW) / 2.0).tan();
         let right = forward.cross(DVec3::Z).normalize();
@@ -243,6 +319,41 @@ struct Sum {
 struct Shared {
     stop: AtomicBool,
     sum: Mutex<Sum>,
+    /// Carte utilisée, une fois prête.
+    card: OnceLock<String>,
+}
+
+impl Shared {
+    fn sum(&self) -> MutexGuard<'_, Sum> {
+        self.sum.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Calcule sur la carte jusqu'à la fin ou l'arrêt.
+    fn on_card(&self, tracer: &Tracer) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut done, mut batch) = (0, 1);
+        while done < PASSES && !self.stopped() {
+            let start = Instant::now();
+            let count = batch.min(PASSES - done);
+            tracer.expose(done, count)?;
+            done += count;
+            // Des lots assez courts pour que l'image et l'affichage restent fluides.
+            let time = start.elapsed();
+            if time < BATCH / 2 {
+                batch *= 2;
+            } else if time > BATCH {
+                batch = (batch / 2).max(1);
+            }
+            let pixels = tracer.read()?;
+            let mut sum = self.sum();
+            sum.pixels = pixels;
+            sum.passes = done;
+        }
+        Ok(())
+    }
 }
 
 /// Photo en cours de calcul ; l'abandonner arrête le fil.
@@ -263,28 +374,41 @@ impl Photo {
         fragments: &BTreeMap<u64, Arc<[Vertex]>>,
         camera: &Camera,
         size: (u32, u32),
+        engine: Engine,
         compute: Compute,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let size = (size.0.max(1), size.1.max(1));
-        let scene = optics(bodies, fragments)?;
+        let (scene, _) = optics(bodies, fragments)?;
         let lens = Lens::new(camera, size);
-        let sun = {
-            // Éclairement π × SUNLIGHT, réparti sur le disque.
-            let radiance = SUNLIGHT.map(|light| light / sun::HALF_ANGLE.sin().powi(2));
-            Sun::new(sun::direction(), sun::HALF_ANGLE, spectral(radiance)?)?
-        };
-        let glow = spectral(linear(SKY))?;
+        let light = Light::new();
+        let sun = Sun::new(light.direction, light.half_angle, spectral(light.sun)?)?;
+        let glow = spectral(light.sky)?;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             sum: Mutex::new(Sum {
                 pixels: vec![[0.0; 3]; size.0 as usize * size.1 as usize],
                 passes: 0,
             }),
+            card: OnceLock::new(),
         });
         let theirs = shared.clone();
         let worker = std::thread::Builder::new()
             .name("photo".into())
             .spawn(move || {
+                if engine == Engine::Card {
+                    let on_card = Tracer::new(&scene, &lens, &light, size).and_then(|tracer| {
+                        let _ = theirs.card.set(tracer.name.clone());
+                        theirs.on_card(&tracer)
+                    });
+                    match on_card {
+                        Ok(()) => return,
+                        Err(error) => eprintln!("photo sur le processeur : {error}"),
+                    }
+                    // Repartir de zéro : les deux calculs ne se mélangent pas.
+                    let mut sum = theirs.sum();
+                    sum.pixels.fill([0.0; 3]);
+                    sum.passes = 0;
+                }
                 let sky = Sky {
                     glow: |_, wavelength| glow.at(wavelength),
                     sun: Some(sun),
@@ -295,7 +419,7 @@ impl Photo {
                     else {
                         return;
                     };
-                    let mut sum = theirs.sum.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut sum = theirs.sum();
                     for (total, new) in sum.pixels.iter_mut().zip(rows.iter().flatten()) {
                         for (t, n) in total.iter_mut().zip(new) {
                             *t += n;
@@ -324,11 +448,7 @@ impl Photo {
 
     /// Image actuelle, en octets RVBA (sRVB), et nombre de passes.
     pub fn image(&self) -> (Vec<u8>, u32) {
-        let sum = self
-            .shared
-            .sum
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let sum = self.shared.sum();
         let share = 1.0 / sum.passes.max(1) as f32;
         let byte = |value: f32| {
             let v = (value * share).clamp(0.0, 1.0);
@@ -359,11 +479,7 @@ impl Photo {
     }
 
     pub fn passes(&self) -> u32 {
-        self.shared
-            .sum
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .passes
+        self.shared.sum().passes
     }
 
     /// Attend `passes` passes, ou la fin du calcul.
@@ -404,17 +520,19 @@ pub fn save(
     view: &View,
     camera: &Camera,
     passes: u32,
+    engine: Engine,
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bodies: Vec<Drawn> = view.drawn(false).collect();
     let start = std::time::Instant::now();
-    let photo = Photo::new(&bodies, view.fragments(), camera, SIZE, compute())?;
+    let photo = Photo::new(&bodies, view.fragments(), camera, SIZE, engine, compute())?;
     photo.wait(passes.min(PASSES));
     let (pixels, done) = photo.image();
     println!(
-        "{} corps, {done} passes en {:.2} s",
+        "{} corps, {done} passes en {:.2} s ({})",
         bodies.len(),
-        start.elapsed().as_secs_f64()
+        start.elapsed().as_secs_f64(),
+        photo.shared.card.get().map_or("processeur", String::as_str)
     );
     write_png(File::create(path)?, &pixels, SIZE)
 }
@@ -457,7 +575,7 @@ fn expose(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::scene::{Kind, Scene as Site};
     use physics_structures::{MATERIALS, Material};
@@ -465,7 +583,15 @@ mod tests {
     fn photo(kind: Kind, size: (u32, u32), camera: &Camera) -> Photo {
         let view = Site::new(kind).unwrap().view();
         let bodies: Vec<Drawn> = view.drawn(false).collect();
-        Photo::new(&bodies, view.fragments(), camera, size, Compute::new()).unwrap()
+        Photo::new(
+            &bodies,
+            view.fragments(),
+            camera,
+            size,
+            Engine::Processor,
+            Compute::new(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -510,7 +636,15 @@ mod tests {
     fn the_photographed_sun_is_where_the_screen_draws_it() {
         let camera = toward_the_sun();
         let size = (120, 90);
-        let photo = Photo::new(&[], &BTreeMap::new(), &camera, size, Compute::new()).unwrap();
+        let photo = Photo::new(
+            &[],
+            &BTreeMap::new(),
+            &camera,
+            size,
+            Engine::Processor,
+            Compute::new(),
+        )
+        .unwrap();
         photo.wait(1);
         let (image, _) = photo.image();
         let (center, radius) = sun::ball(camera.eye);
@@ -581,6 +715,7 @@ mod tests {
                 &fragments,
                 &Camera::new(),
                 (9, 9),
+                Engine::Processor,
                 Compute::serial(),
             )
             .unwrap();
@@ -604,7 +739,15 @@ mod tests {
         let (bodies, fragments) = glazing();
         let camera = Camera::new();
         let size = crate::screenshot::SIZE;
-        let photo = Photo::new(&bodies, &fragments, &camera, size, compute()).unwrap();
+        let photo = Photo::new(
+            &bodies,
+            &fragments,
+            &camera,
+            size,
+            Engine::Processor,
+            compute(),
+        )
+        .unwrap();
         photo.wait(8);
         let (sent, _) = photo.image();
         let frame = crate::render::Frame {
@@ -614,6 +757,7 @@ mod tests {
             ghost: None,
             quads: &[],
             photo: true,
+            live: None,
             size,
         };
         let shown = crate::screenshot::render(&fragments, &frame, Some(&sent)).unwrap();
@@ -639,6 +783,7 @@ mod tests {
             ghost: None,
             quads: &[],
             photo: false,
+            live: None,
             size,
         };
         let shown = crate::screenshot::render(&BTreeMap::new(), &frame, None).unwrap();
@@ -702,24 +847,26 @@ mod tests {
             }
         }
         // Aucune faute de frappe dans les noms de `substance`.
-        assert_eq!(measured, 52);
+        assert_eq!(measured, 74);
     }
 
     #[test]
     fn a_metal_without_measurement_reflects_its_displayed_colour() {
-        let zinc = look("ZINC", Mesh::Cube, DVec3::ONE);
-        let Ok(Surface::Metal { index, extinction }) = surface(&zinc) else {
-            panic!("le zinc est un métal");
+        let tin = look("ETAIN", Mesh::Cube, DVec3::ONE);
+        let Ok(Surface::Metal {
+            index, extinction, ..
+        }) = surface(&tin)
+        else {
+            panic!("l'étain est un métal");
         };
-        for (l, expected) in COLOURS.into_iter().zip(linear(zinc.color)) {
+        for (l, expected) in COLOURS.into_iter().zip(linear(tin.color)) {
             let found = physics_optics::reflectance(1.0, 1.0, index.at(l), extinction.at(l)).0;
             assert!((found - expected).abs() < 1e-12, "{found} / {expected}");
         }
     }
 
-    #[test]
-    #[ignore = "long ; écrit une image si MATIERES est défini"]
-    fn a_gallery_of_materials() {
+    /// Boules de métal, puis de verre et de pierre, posées sur le sol.
+    pub fn gallery() -> Vec<Drawn> {
         let rows = [
             [
                 "OR", "CUIVRE", "ARGENT", "LAITON", "ACIER", "CESIUM", "CHROME",
@@ -740,8 +887,127 @@ mod tests {
                 });
             }
         }
+        bodies
+    }
+
+    /// Moyennes par carreau et par couleur de `BATCHES` lots de passes successifs.
+    fn batches(photo: &Photo, size: (u32, u32), tile: u32) -> Vec<Vec<f64>> {
+        const BATCHES: u32 = 8;
+        let across = size.0 / tile;
+        let tiles = (across * (size.1 / tile) * 3) as usize;
+        let (mut before, mut passes) = (vec![0.0; tiles], 0);
+        (0..BATCHES)
+            .map(|_| {
+                photo.wait(passes + 384);
+                let sum = photo.shared.sum();
+                let mut now = vec![0.0; tiles];
+                for (i, pixel) in sum.pixels.iter().enumerate() {
+                    let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+                    let slot = (y / tile * across + x / tile) as usize * 3;
+                    for (total, &light) in now[slot..].iter_mut().zip(pixel) {
+                        *total += f64::from(light) / f64::from(tile * tile);
+                    }
+                }
+                let count = f64::from(sum.passes - passes);
+                let batch = now.iter().zip(&before).map(|(a, b)| (a - b) / count);
+                let batch = batch.collect();
+                (before, passes) = (now, sum.passes);
+                batch
+            })
+            .collect()
+    }
+
+    /// Le processeur, en `f64`, est la référence. Tolérances fixées d'avance : 1 % sur
+    /// l'image, et par carreau 3 % plus cinq fois l'écart-type du tirage.
+    #[test]
+    #[ignore = "demande une carte graphique ; long sans --release"]
+    fn the_graphics_card_agrees_with_the_processor() {
+        let view = Site::new(Kind::Shapes).unwrap().view();
+        // Un creux entre deux pyramides : un maillage non convexe, en verre puis mat,
+        // et une bille de métal à moitié dans la vitre.
+        let mut hollow = glazing();
+        let mut pair = mesh::pyramid(5);
+        pair.extend(mesh::pyramid(5).into_iter().map(|mut vertex| {
+            vertex[0] += 2.5;
+            vertex
+        }));
+        hollow.1.insert(4, pair.into());
+        let mut glass = hollow.0[3];
+        glass.visual.mesh = Mesh::Fragment(4);
+        glass.position.y = -1.6;
+        let mut matte = glass;
+        matte.visual.opacity = 1.0;
+        matte.position = DVec3::new(0.6, -1.6, 0.3);
+        let ball = look("OR", Mesh::Sphere, DVec3::splat(0.2));
+        let ball = Drawn {
+            position: DVec3::new(0.0, -0.5, 0.9),
+            orientation: DQuat::IDENTITY,
+            visual: ball,
+        };
+        hollow.0.extend([glass, matte, ball]);
+        let scenes = [
+            ("matières", gallery(), BTreeMap::new()),
+            (
+                "formes",
+                view.drawn(false).collect(),
+                view.fragments().clone(),
+            ),
+        ];
+        let scenes = scenes
+            .into_iter()
+            .chain([("maillages", hollow.0, hollow.1)]);
+        let size = (160, 90);
+        for (name, bodies, fragments) in scenes {
+            let [card, processor] = [Engine::Card, Engine::Processor].map(|engine| {
+                let camera = Camera::new();
+                let photo =
+                    Photo::new(&bodies, &fragments, &camera, size, engine, compute()).unwrap();
+                let found = batches(&photo, size, 10);
+                assert_eq!(photo.shared.card.get().is_some(), engine == Engine::Card);
+                found
+            });
+            // Moyenne d'un carreau et variance de cette moyenne.
+            let estimate = |batches: &[Vec<f64>], i: usize| {
+                let n = batches.len() as f64;
+                let mean = batches.iter().map(|b| b[i]).sum::<f64>() / n;
+                let spread = batches.iter().map(|b| (b[i] - mean).powi(2)).sum::<f64>();
+                (mean, spread / (n * (n - 1.0)))
+            };
+            let (mut sums, mut worst, mut failed) = ([0.0; 2], 0.0_f64, 0);
+            for i in 0..card[0].len() {
+                let (found, a) = estimate(&card, i);
+                let (expected, b) = estimate(&processor, i);
+                let gap = (found - expected).abs();
+                let allowed = 0.03 * expected + 5.0 * (a + b).sqrt();
+                worst = worst.max(gap / expected);
+                if gap > allowed {
+                    failed += 1;
+                    let (x, y) = (i / 3 % 16, i / 48);
+                    println!("{name} ({x}, {y}) {} : {found:.4} / {expected:.4}", i % 3);
+                }
+                sums[0] += found;
+                sums[1] += expected;
+            }
+            let whole = sums[0] / sums[1] - 1.0;
+            println!("{name} : image {whole:+.2e}, pire carreau {worst:.2e}");
+            assert!(whole.abs() < 0.01 && failed == 0, "{failed} carreaux");
+        }
+    }
+
+    #[test]
+    #[ignore = "long ; écrit une image si MATIERES est défini"]
+    fn a_gallery_of_materials() {
+        let bodies = gallery();
         let passes = std::env::var("PASSES").map_or(16, |n| n.parse().unwrap());
-        let photo = Photo::new(&bodies, &BTreeMap::new(), &Camera::new(), SIZE, compute()).unwrap();
+        let photo = Photo::new(
+            &bodies,
+            &BTreeMap::new(),
+            &Camera::new(),
+            SIZE,
+            Engine::Card,
+            compute(),
+        )
+        .unwrap();
         photo.wait(passes);
         if let Some(path) = std::env::var_os("MATIERES") {
             write_png(File::create(path).unwrap(), &photo.image().0, SIZE).unwrap();

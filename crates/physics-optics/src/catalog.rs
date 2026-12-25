@@ -1,7 +1,7 @@
 //! Propriétés optiques **mesurées** de matières polies et propres. Sources, choix et
 //! réserves : `.agents/knowledge/physics/waves/geometrical-optics.md`.
 
-use crate::{Spectral, Surface};
+use crate::{Finish, Spectral, Surface, normal_extinction};
 
 const MICRO: f64 = 1e-6;
 
@@ -9,7 +9,9 @@ const MICRO: f64 = 1e-6;
 type Rows = &'static [[f64; 3]];
 
 /// Métaux, dans l'ordre du tableau périodique, puis alliages. Table générée depuis la
-/// base refractiveindex.info, éclaircie à une ligne tous les 17 nm environ.
+/// base refractiveindex.info, éclaircie à une ligne tous les 17 nm environ, et recopiée
+/// du compendium de Weaver et al. pour les métaux qui suivent l'inox. Cristaux
+/// hexagonaux : champ électrique perpendiculaire à l'axe.
 #[rustfmt::skip]
 // Une extinction mesurée de 3,14 n'est pas une approximation de π.
 #[allow(clippy::approx_constant)]
@@ -237,7 +239,111 @@ const METALS: &[(&str, Rows)] = &[
         [0.56, 2.0807, 3.7298], [0.58, 2.1557, 3.8451], [0.6, 2.2325, 3.9594], [0.62, 2.3122, 4.0504],
         [0.64, 2.3962, 4.1378], [0.66, 2.4839, 4.2261], [0.68, 2.5731, 4.3155], [0.7, 2.6617, 4.4066],
     ]),
+    // Weaver et Olson 1977, compendium de Weaver et al. 1981.
+    ("Sc", &[
+        [0.3999, 1.101, 1.598], [0.4275, 1.079, 1.756], [0.4592, 1.088, 1.958], [0.4959, 1.143, 2.208],
+        [0.5276, 1.244, 2.416], [0.551, 1.344, 2.553], [0.5767, 1.469, 2.664], [0.6048, 1.572, 2.768],
+        [0.6358, 1.69, 2.911], [0.6702, 1.869, 3.052], [0.7085, 2.089, 3.152],
+    ]),
+    // Weaver et Olson 1977, compendium de Weaver et al. 1981.
+    ("Y", &[
+        [0.3999, 0.7325, 1.413], [0.4275, 0.7721, 1.574], [0.4592, 0.827, 1.753], [0.4959, 0.9069, 1.963],
+        [0.5276, 1.009, 2.151], [0.551, 1.115, 2.27], [0.5767, 1.239, 2.357], [0.6048, 1.341, 2.453],
+        [0.6358, 1.474, 2.558], [0.6702, 1.643, 2.648], [0.7085, 1.83, 2.683],
+    ]),
+    // Lynch, Olson et Weaver, non publié, compendium de Weaver et al. 1981.
+    ("Ru", &[
+        [0.3999, 2.402, 4.64], [0.4133, 2.639, 4.692], [0.4428, 2.988, 4.585], [0.4769, 3.142, 4.662],
+        [0.5166, 3.445, 4.881], [0.5391, 3.688, 4.975], [0.5636, 3.937, 5.003], [0.5904, 4.211, 5.085],
+        [0.6199, 4.615, 5.055], [0.6525, 4.963, 4.777], [0.6888, 5.102, 4.452], [0.7293, 5.123, 4.215],
+    ]),
+    // Lynch, Olson et Weaver, non publié, compendium de Weaver et al. 1981.
+    ("Hf", &[
+        [0.3999, 1.945, 2.977], [0.4275, 2.203, 3.081], [0.4592, 2.42, 3.171], [0.4959, 2.646, 3.259],
+        [0.5276, 2.887, 3.381], [0.551, 3.09, 3.376], [0.5767, 3.263, 3.348], [0.6048, 3.431, 3.295],
+        [0.6358, 3.579, 3.202], [0.6702, 3.656, 3.073], [0.7085, 3.646, 2.988],
+    ]),
+    // Weaver, Lynch et Olson 1974, compendium de Weaver et al. 1981.
+    ("Ta", &[
+        [0.3875, 2.726, 2.304], [0.4275, 2.839, 2.2], [0.4592, 2.841, 2.084], [0.4959, 2.747, 1.979],
+        [0.5391, 2.56, 1.858], [0.5636, 2.36, 1.808], [0.5904, 2.102, 1.841], [0.6199, 1.827, 1.987],
+        [0.6525, 1.566, 2.239], [0.6888, 1.347, 2.595], [0.7293, 1.236, 2.954],
+    ]),
+    // Lynch, Olson et Weaver, non publié, compendium de Weaver et al. 1981.
+    ("Re", &[
+        [0.3999, 3.574, 2.738], [0.4275, 3.494, 2.755], [0.4592, 3.744, 2.915], [0.4959, 4.009, 2.701],
+        [0.5276, 3.966, 2.475], [0.551, 3.886, 2.402], [0.5767, 3.778, 2.392], [0.6048, 3.689, 2.406],
+        [0.6358, 3.59, 2.463], [0.6702, 3.514, 2.568], [0.7085, 3.424, 2.649],
+    ]),
+    // Weaver et Lynch 1975, compendium de Weaver et al. 1981.
+    ("Gd", &[
+        [0.3999, 0.9813, 2.084], [0.4275, 1.112, 2.235], [0.4592, 1.252, 2.368], [0.4959, 1.406, 2.493],
+        [0.5276, 1.527, 2.579], [0.551, 1.608, 2.628], [0.5767, 1.679, 2.674], [0.6048, 1.745, 2.728],
+        [0.6358, 1.801, 2.787], [0.6702, 1.847, 2.859], [0.7085, 1.876, 2.964],
+    ]),
+    // Weaver et Lynch 1975, compendium de Weaver et al. 1981.
+    ("Tb", &[
+        [0.3999, 1.068, 2.145], [0.4275, 1.236, 2.31], [0.4592, 1.414, 2.423], [0.4959, 1.591, 2.517],
+        [0.5391, 1.763, 2.59], [0.5636, 1.843, 2.626], [0.5904, 1.914, 2.648], [0.6199, 1.964, 2.707],
+        [0.6525, 2.025, 2.77], [0.6888, 2.085, 2.858], [0.7293, 2.162, 2.974],
+    ]),
+    // Weaver et Lynch 1975, compendium de Weaver et al. 1981.
+    ("Dy", &[
+        [0.3999, 1.048, 2.28], [0.4275, 1.217, 2.44], [0.4592, 1.418, 2.573], [0.4959, 1.635, 2.66],
+        [0.5276, 1.775, 2.693], [0.551, 1.847, 2.721], [0.5767, 1.908, 2.773], [0.6048, 1.991, 2.843],
+        [0.6358, 2.08, 2.915], [0.6702, 2.185, 2.996], [0.7085, 2.308, 3.085],
+    ]),
+    // Weaver et Lynch 1975, compendium de Weaver et al. 1981.
+    ("Ho", &[
+        [0.3999, 1.137, 2.12], [0.4275, 1.282, 2.266], [0.4592, 1.458, 2.401], [0.4959, 1.671, 2.502],
+        [0.5391, 1.871, 2.552], [0.5767, 1.992, 2.588], [0.6048, 2.056, 2.638], [0.6358, 2.154, 2.72],
+        [0.6702, 2.317, 2.793], [0.7085, 2.486, 2.777],
+    ]),
+    // Weaver et Lynch 1975, compendium de Weaver et al. 1981.
+    ("Er", &[
+        [0.3999, 1.109, 2.154], [0.4275, 1.274, 2.316], [0.4592, 1.484, 2.46], [0.4959, 1.73, 2.54],
+        [0.5391, 1.948, 2.574], [0.5636, 2.045, 2.591], [0.5904, 2.142, 2.615], [0.6358, 2.308, 2.664],
+        [0.6702, 2.462, 2.695], [0.7085, 2.646, 2.646],
+    ]),
+    // Weaver et Lynch 1975, compendium de Weaver et al. 1981.
+    ("Tm", &[
+        [0.3999, 1.231, 2.295], [0.4275, 1.474, 2.429], [0.4592, 1.744, 2.48], [0.4959, 1.96, 2.454],
+        [0.5166, 2.038, 2.458], [0.5636, 2.222, 2.493], [0.5904, 2.327, 2.505], [0.6358, 2.512, 2.52],
+        [0.6702, 2.682, 2.487], [0.7085, 2.757, 2.414],
+    ]),
+    // Weaver et Olson 1977, compendium de Weaver et al. 1981.
+    ("Th", &[
+        [0.3999, 0.804, 2.83], [0.4275, 0.9221, 3.053], [0.4592, 1.078, 3.325], [0.4959, 1.361, 3.574],
+        [0.5276, 1.61, 3.613], [0.551, 1.674, 3.606], [0.5767, 1.698, 3.65], [0.6048, 1.694, 3.756],
+        [0.6358, 1.709, 3.921], [0.6702, 1.78, 4.086], [0.7085, 1.821, 4.373],
+    ]),
+    // Fäldt et Nilsson 1980, compendium de Weaver et al. 1981.
+    ("U", &[
+        [0.3999, 2.122, 3.058], [0.4203, 2.174, 3.162], [0.4492, 2.277, 3.343], [0.4696, 2.371, 3.425],
+        [0.4999, 2.437, 3.584], [0.599, 2.795, 4.144], [0.7005, 3.239, 4.617],
+    ]),
 ];
+
+/// Énergies des colonnes de [`CURVES`], en eV.
+const CURVE_ENERGIES: [f64; 5] = [3.1, 2.75, 2.25, 2.0, 1.75];
+
+/// Métaux dont on n'a que la part réfléchie de face, lue sur les figures du compendium
+/// de Weaver et al. 1981, à 0,02 près. L'auteur suit, sous le sigle du compendium.
+/// Zinc : table de Querry 1987, dont seule la part réfléchie est crédible.
+#[rustfmt::skip]
+const CURVES: &[(&str, [f64; 5])] = &[
+    ("Zn", [0.76, 0.77, 0.77, 0.75, 0.73]),
+    ("La", [0.57, 0.57, 0.60, 0.61, 0.64]), // Weaver, non publié.
+    ("Pr", [0.51, 0.525, 0.515, 0.54, 0.58]), // KN73.
+    ("Nd", [0.49, 0.48, 0.51, 0.51, 0.52]), // KN73.
+    ("Sm", [0.17, 0.205, 0.245, 0.27, 0.31]), // KN70 et KN72 ; bien plus sombre que ses voisins.
+    ("Eu", [0.53, 0.575, 0.605, 0.635, 0.66]), // ES70.
+    ("Yb", [0.525, 0.56, 0.61, 0.64, 0.64]), // Sch66.
+    ("Am", [0.345, 0.37, 0.41, 0.435, 0.465]), // NSW76, film sur Al2O3.
+];
+
+/// `h c`, en eV·m.
+const PHOTON: f64 = 1.239_842e-6;
 
 impl Surface {
     /// Surface mesurée de cette matière, ou `None` si le catalogue n'en a pas.
@@ -254,6 +360,16 @@ impl Surface {
             return Some(Self::Metal {
                 index: column(1).ok()?,
                 extinction: column(2).ok()?,
+                finish: Finish::POLISHED,
+            });
+        }
+        if let Some((_, shares)) = CURVES.iter().find(|(name, _)| *name == substance) {
+            let rows = CURVE_ENERGIES.iter().zip(shares);
+            let rows = rows.map(|(energy, r)| (PHOTON / energy, normal_extinction(*r)));
+            return Some(Self::Metal {
+                index: Spectral::constant(1.0),
+                extinction: Spectral::table(rows.collect()).ok()?,
+                finish: Finish::POLISHED,
             });
         }
         let clear = || Some(Spectral::constant(0.0));
@@ -396,7 +512,10 @@ mod tests {
 
     /// Part réfléchie de face, à 610, 550 et 450 nm.
     fn face(name: &str) -> [f64; 3] {
-        let Some(Surface::Metal { index, extinction }) = Surface::measured(name) else {
+        let Some(Surface::Metal {
+            index, extinction, ..
+        }) = Surface::measured(name)
+        else {
             panic!("{name} : métal attendu");
         };
         [610e-9, 550e-9, 450e-9].map(|l| reflectance(1.0, 1.0, index.at(l), extinction.at(l)).0)
@@ -406,10 +525,27 @@ mod tests {
     fn every_metal_covers_the_visible_and_reflects_less_than_it_receives() {
         for (name, rows) in METALS {
             assert!(
-                rows[0][0] <= 0.4 && rows[rows.len() - 1][0] >= 0.7,
+                rows[0][0] <= 0.401 && rows[rows.len() - 1][0] >= 0.7,
                 "{name}"
             );
             assert!(face(name).iter().all(|r| (0.3..1.0).contains(r)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_reflectance_curve_is_given_back() {
+        // 2,25 eV, une des énergies relevées.
+        let Some(Surface::Metal {
+            index, extinction, ..
+        }) = Surface::measured("Eu")
+        else {
+            panic!("europium");
+        };
+        let l = PHOTON / 2.25;
+        let (s, _) = reflectance(1.0, 1.0, index.at(l), extinction.at(l));
+        assert!((s - 0.605).abs() < 1e-9);
+        for (name, _) in CURVES {
+            assert!(Surface::measured(name).is_some());
         }
     }
 

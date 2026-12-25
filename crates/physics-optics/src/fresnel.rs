@@ -46,6 +46,14 @@ pub fn reflectance(cosine: f64, from: f64, index: f64, extinction: f64) -> (f64,
     )
 }
 
+/// Extinction d'un métal d'indice `n = 1` qui réfléchit la part `reflectance` de la
+/// lumière reçue de face dans le vide : `k = 2 √(R / (1 − R))`. Pour un métal dont on
+/// ne connaît que `R`, limité à 0,999.
+pub fn normal_extinction(reflectance: f64) -> f64 {
+    let share = reflectance.clamp(0.0, 0.999);
+    2.0 * (share / (1.0 - share)).sqrt()
+}
+
 /// Direction réfléchie ; `normal` unitaire, du côté d'où vient le rayon.
 pub(crate) fn reflect(direction: DVec3, normal: DVec3) -> DVec3 {
     (direction - 2.0 * direction.dot(normal) * normal).normalize()

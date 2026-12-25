@@ -60,8 +60,11 @@ impl Span {
     }
 }
 
+/// Volume dans son propre repère. Un autre programme de rendu peut le relire par
+/// [`crate::Scene::solids`].
 #[derive(Debug, Clone)]
-enum Volume {
+pub enum Volume {
+    /// Rayon.
     Sphere(f64),
     /// Demi-hauteur et rayon, axe `z`.
     Cylinder(f64, f64),
@@ -84,7 +87,32 @@ pub(crate) struct Piece {
     reach: f64,
 }
 
+/// Volume convexe, ou maillé, d'un corps placé dans une scène.
+#[derive(Debug, Clone, Copy)]
+pub struct Solid<'a> {
+    /// Corps auquel il appartient.
+    pub body: usize,
+    /// Origine de son repère.
+    pub center: DVec3,
+    /// Orientation de son repère.
+    pub rotation: DQuat,
+    /// Rayon d'une boule autour du centre qui le contient ; infini s'il est illimité.
+    pub reach: f64,
+    /// Sa forme.
+    pub volume: &'a Volume,
+}
+
 impl Piece {
+    pub(crate) fn solid(&self, body: usize) -> Solid<'_> {
+        Solid {
+            body,
+            center: self.center,
+            rotation: self.rotation,
+            reach: self.reach,
+            volume: &self.volume,
+        }
+    }
+
     fn new(center: DVec3, rotation: DQuat, volume: Volume, reach: f64) -> Self {
         Self {
             center,

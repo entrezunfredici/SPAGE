@@ -42,6 +42,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             (548.6e-9, 3.586),
             (616.8e-9, 4.152),
         ])?,
+        finish: physics_optics::Finish::POLISHED,
     };
     scene.add(&ball, DVec3::new(-1.5, 1.4, 1.0), still, silver)?;
     let red = paint(0.05, 0.08, 0.7)?;

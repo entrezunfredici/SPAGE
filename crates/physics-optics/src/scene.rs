@@ -3,9 +3,10 @@
 use engine_core::{Compute, DQuat, DVec3, Shape};
 
 use crate::{
-    OpticsError, Source, Spectral, blackbody_radiance,
+    Finish, OpticsError, Source, Spectral, blackbody_radiance,
+    facets::Facets,
     fresnel::{reflect, reflectance, refract},
-    geometry::{Piece, Span},
+    geometry::{Piece, Solid, Span},
     random::Random,
 };
 
@@ -26,13 +27,15 @@ pub enum Surface {
         /// Coefficient d'absorption `α` (1/m) : il reste `exp(−α d)` après `d`.
         absorption: Spectral,
     },
-    /// Métal poli, d'indice complexe `n + i k`. Ce qui n'est pas réfléchi est
-    /// absorbé en surface.
+    /// Métal d'indice complexe `n + i k`. Ce qui n'est pas réfléchi est absorbé en
+    /// surface.
     Metal {
         /// Partie réelle `n`.
         index: Spectral,
         /// Partie imaginaire `k`.
         extinction: Spectral,
+        /// Poli, satiné ou brossé.
+        finish: Finish,
     },
     /// Surface mate opaque : renvoie la part `albedo` également dans toutes les
     /// directions (loi de Lambert), absorbe le reste.
@@ -43,6 +46,14 @@ pub enum Surface {
 }
 
 impl Surface {
+    /// La même matière avec cet état de surface ; sans effet hors des métaux.
+    pub fn finished(mut self, wanted: Finish) -> Self {
+        if let Self::Metal { finish, .. } = &mut self {
+            *finish = wanted;
+        }
+        self
+    }
+
     fn check(&self) -> Result<(), OpticsError> {
         let positive = |x: f64| x.is_finite() && x > 0.0;
         let not_negative = |x: f64| x.is_finite() && x >= 0.0;
@@ -51,7 +62,9 @@ impl Surface {
                 index.all(positive) && absorption.all(not_negative),
                 "indice positif et absorption positive ou nulle",
             ),
-            Self::Metal { index, extinction } => (
+            Self::Metal {
+                index, extinction, ..
+            } => (
                 index.all(positive) && extinction.all(not_negative),
                 "indice positif et extinction positive ou nulle",
             ),
@@ -71,6 +84,7 @@ impl Surface {
 #[derive(Debug, Clone)]
 struct Body {
     surface: Surface,
+    orientation: DQuat,
     temperature: f64,
 }
 
@@ -98,6 +112,31 @@ pub struct Crossing {
     pub from: Option<usize>,
     /// Corps rencontré ; `None` pour le milieu ambiant.
     pub to: Option<usize>,
+}
+
+/// Point où la lumière est renvoyée dans toutes les directions, vu par un rayon.
+#[derive(Clone, Copy)]
+enum Scatter {
+    Matte { normal: DVec3, albedo: f64 },
+    Rough(Facets),
+}
+
+impl Scatter {
+    /// Vers `toward` : part renvoyée par stéradian, cosinus compris, et poids donné à
+    /// la visée directe d'un soleil d'angle solide `sun`. Le reste, `1 − poids`, va
+    /// au soleil trouvé en poursuivant le rayon.
+    fn toward(&self, toward: DVec3, sun: f64) -> (f64, f64) {
+        match self {
+            Self::Matte { normal, albedo } => {
+                let slope = normal.dot(toward).max(0.0);
+                (albedo * slope / std::f64::consts::PI, 1.0)
+            }
+            Self::Rough(facets) => {
+                let (share, density) = facets.toward(toward);
+                (share, 1.0 / (1.0 + density * sun))
+            }
+        }
+    }
 }
 
 /// Soleil : disque lumineux à l'infini, de luminance uniforme.
@@ -192,7 +231,7 @@ impl Scene {
         let orientation = Self::check_pose(position, orientation)?;
         let pieces = Piece::from_shape(shape, position, orientation)
             .ok_or(OpticsError::InvalidBody("forme sans surface calculable"))?;
-        self.insert(pieces, surface)
+        self.insert(pieces, orientation, surface)
     }
 
     /// Ajoute un corps limité par des triangles, comme [`Self::add`]. La surface
@@ -210,7 +249,7 @@ impl Scene {
         let piece = Piece::from_mesh(triangles, position, orientation).ok_or(
             OpticsError::InvalidBody("maillage sans volume, ou tourné vers l'intérieur"),
         )?;
-        self.insert(vec![piece], surface)
+        self.insert(vec![piece], orientation, surface)
     }
 
     fn check_pose(position: DVec3, orientation: DQuat) -> Result<DQuat, OpticsError> {
@@ -221,11 +260,17 @@ impl Scene {
         }
     }
 
-    fn insert(&mut self, pieces: Vec<Piece>, surface: Surface) -> Result<usize, OpticsError> {
+    fn insert(
+        &mut self,
+        pieces: Vec<Piece>,
+        orientation: DQuat,
+        surface: Surface,
+    ) -> Result<usize, OpticsError> {
         surface.check()?;
         let body = self.bodies.len();
         self.bodies.push(Body {
             surface,
+            orientation,
             temperature: 0.0,
         });
         self.pieces
@@ -244,6 +289,16 @@ impl Scene {
             .ok_or(OpticsError::InvalidInput("corps inconnu"))?
             .temperature = temperature;
         Ok(())
+    }
+
+    /// Volumes des corps, dans l'ordre d'ajout : de quoi refaire le calcul ailleurs.
+    pub fn solids(&self) -> impl Iterator<Item = Solid<'_>> {
+        self.pieces.iter().map(|(body, piece)| piece.solid(*body))
+    }
+
+    /// Surface et orientation de chaque corps, dans l'ordre des numéros.
+    pub fn surfaces(&self) -> impl Iterator<Item = (&Surface, DQuat)> {
+        self.bodies.iter().map(|b| (&b.surface, b.orientation))
     }
 
     /// Première surface rencontrée. `direction` est normalisée ; `None` si le
@@ -352,12 +407,13 @@ impl Scene {
 
     /// Suit un rayon jusqu'à sa fin. À chaque surface, le hasard choisit entre
     /// réflexion et passage selon leurs parts de puissance. `visit` reçoit chaque
-    /// point de passage et, sur une surface mate, sa normale et sa part réfléchie.
+    /// point de passage et, sur une surface mate ou dépolie, sa façon de renvoyer la
+    /// lumière.
     fn walk(
         &self,
         (mut origin, mut direction, wavelength): (DVec3, DVec3, f64),
         random: &mut Random,
-        mut visit: impl FnMut(DVec3, Option<(DVec3, f64)>),
+        mut visit: impl FnMut(DVec3, Option<Scatter>),
     ) -> Outcome {
         let mut spans = Vec::with_capacity(self.pieces.len());
         for _ in 0..MAX_EVENTS {
@@ -387,11 +443,35 @@ impl Scene {
             };
             let draw = random.uniform();
             let beyond = crossing.to.map(|body| (body, &self.bodies[body].surface));
-            let matte = match beyond {
-                Some((_, Surface::Matte { albedo })) => Some((normal, albedo.at(wavelength))),
+            let scatter = match beyond {
+                Some((_, Surface::Matte { albedo })) => Some(Scatter::Matte {
+                    normal,
+                    albedo: albedo.at(wavelength),
+                }),
+                Some((
+                    body,
+                    Surface::Metal {
+                        index,
+                        extinction,
+                        finish,
+                    },
+                )) if *finish != Finish::POLISHED => Some(Scatter::Rough(Facets::new(
+                    direction,
+                    normal,
+                    self.bodies[body].orientation,
+                    *finish,
+                    (inside, index.at(wavelength), extinction.at(wavelength)),
+                ))),
                 _ => None,
             };
-            visit(origin, matte);
+            visit(origin, scatter);
+            if let (Some(Scatter::Rough(facets)), Some((body, _))) = (scatter, beyond) {
+                match facets.scatter(random) {
+                    Some((out, chance)) if draw < chance => direction = out,
+                    _ => return Outcome::Absorbed(body),
+                }
+                continue;
+            }
             direction = match beyond {
                 Some((body, Surface::Matte { albedo })) => {
                     if draw >= albedo.at(wavelength) {
@@ -399,7 +479,12 @@ impl Scene {
                     }
                     random.lambert(normal)
                 }
-                Some((body, Surface::Metal { index, extinction })) => {
+                Some((
+                    body,
+                    Surface::Metal {
+                        index, extinction, ..
+                    },
+                )) => {
                     if draw >= mirror(index.at(wavelength), extinction.at(wavelength)) {
                         return Outcome::Absorbed(body);
                     }
@@ -434,13 +519,13 @@ impl Scene {
         Ok((points, outcome))
     }
 
-    /// Luminance que renverrait une surface mate blanche éclairée par le soleil
-    /// seul, vu par un point du disque tiré au hasard.
+    /// Luminance renvoyée par un point éclairé par le soleil seul, vu par un point du
+    /// disque tiré au hasard.
     fn sunlight(
         &self,
         sun: &Sun,
         point: DVec3,
-        normal: DVec3,
+        scatter: Scatter,
         wavelength: f64,
         random: &mut Random,
     ) -> f64 {
@@ -449,11 +534,11 @@ impl Scene {
         let side = sun.direction.any_orthonormal_vector();
         let across = cos * side + sin * sun.direction.cross(side);
         let toward = (z * sun.direction + (1.0 - z * z).sqrt() * across).normalize();
-        let slope = normal.dot(toward);
-        if slope <= 0.0 || !matches!(self.next(point, toward, &mut Vec::new()), (None, None)) {
+        let (share, weight) = scatter.toward(toward, sun.solid_angle());
+        if share <= 0.0 || !matches!(self.next(point, toward, &mut Vec::new()), (None, None)) {
             return 0.0;
         }
-        sun.radiance.at(wavelength) * sun.solid_angle() * slope / std::f64::consts::PI
+        sun.radiance.at(wavelength) * sun.solid_angle() * share * weight
     }
 
     fn check_ray(
@@ -517,7 +602,7 @@ impl Scene {
     /// Le trajet est suivi à l'envers : par réciprocité, un rayon absorbé par un
     /// corps ramène la luminance du corps noir à la température de ce corps. Le
     /// soleil, trop petit pour être touché au hasard, est visé directement depuis
-    /// chaque surface mate ; à travers un corps transparent ou par reflet, il reste
+    /// chaque surface mate ou dépolie ; à travers un corps transparent ou par reflet, il reste
     /// au hasard, d'où des points brillants isolés près des verres.
     pub fn radiance(
         &self,
@@ -537,13 +622,13 @@ impl Scene {
                 let mut random = Random::new(seed, sample as u64);
                 let mut aim = Random::new(!seed, sample as u64);
                 let mut lit = 0.0;
-                // Le dernier départ vient d'une surface mate, qui a déjà compté le
-                // soleil vu sans obstacle.
-                let mut counted = false;
-                let outcome = self.walk(ray, &mut random, |point, matte| {
-                    counted = matte.is_some();
-                    if let (Some(sun), Some((normal, albedo))) = (&sky.sun, matte) {
-                        lit += albedo * self.sunlight(sun, point, normal, wavelength, &mut aim);
+                // Dernier départ : une surface mate ou dépolie a déjà compté, en tout
+                // ou en partie, le soleil vu sans obstacle.
+                let mut last = None;
+                let outcome = self.walk(ray, &mut random, |point, scatter| {
+                    last = scatter;
+                    if let (Some(sun), Some(scatter)) = (&sky.sun, scatter) {
+                        lit += self.sunlight(sun, point, scatter, wavelength, &mut aim);
                     }
                 });
                 let end = match outcome {
@@ -554,8 +639,13 @@ impl Scene {
                         let sun = sky
                             .sun
                             .as_ref()
-                            .filter(|sun| !counted && sun.direction.dot(direction) >= sun.cosine)
-                            .map_or(0.0, |sun| sun.radiance.at(wavelength));
+                            .filter(|sun| sun.direction.dot(direction) >= sun.cosine)
+                            .map_or(0.0, |sun| {
+                                let counted = last.map_or(0.0, |scatter: Scatter| {
+                                    scatter.toward(direction, sun.solid_angle()).1
+                                });
+                                (1.0 - counted) * sun.radiance.at(wavelength)
+                            });
                         sun + (sky.glow)(direction, wavelength)
                     }
                     Outcome::Trapped => 0.0,

@@ -17,7 +17,7 @@ use crate::scene::View;
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 540;
 pub const SIZE: (u32, u32) = (WIDTH, HEIGHT);
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 pub fn save(
     scene: &View,
@@ -46,6 +46,7 @@ pub fn save(
         ghost: scene.preview(brush, camera.eye, camera.forward()),
         quads: &quads,
         photo: false,
+        live: None,
         size: SIZE,
     };
     let pixels = render(scene.fragments(), &frame, None)?;
@@ -69,7 +70,17 @@ pub fn render(
     if let Some(pixels) = photo {
         renderer.set_photo(&device, &queue, pixels, SIZE);
     }
+    capture(&device, &queue, |encoder, view| {
+        renderer.draw(&device, &queue, encoder, view, frame);
+    })
+}
 
+/// Ce que `draw` dessine dans une image de taille [`SIZE`], en octets RVBA (sRVB).
+pub fn capture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draw: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let size = wgpu::Extent3d {
         width: WIDTH,
         height: HEIGHT,
@@ -96,7 +107,7 @@ pub fn render(
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    renderer.draw(&device, &queue, &mut encoder, &view, frame);
+    draw(&mut encoder, &view);
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {

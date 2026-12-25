@@ -10,6 +10,7 @@ use glam::{Mat4, Quat, Vec3};
 use crate::backdrop::Backdrop;
 use crate::build::{MAX_SIDES, MIN_SIDES, Mesh};
 use crate::hud::Quad;
+use crate::live::Live;
 use crate::mesh::{self, Vertex};
 use crate::outline::Outline;
 use crate::scene::Drawn;
@@ -91,6 +92,9 @@ pub struct Frame<'a> {
     pub quads: &'a [Quad],
     /// Montrer l'image de [`Renderer::set_photo`] à la place de la scène.
     pub photo: bool,
+    /// La lumière en direct tient lieu de sol, de ciel et de scène ; `bodies` ne
+    /// contient alors que ce qui s'y ajoute.
+    pub live: Option<&'a Live>,
     pub size: (u32, u32),
 }
 
@@ -416,7 +420,7 @@ impl Renderer {
             if let Some(ghost) = frame.ghost.filter(|g| g.visual.mesh == kind) {
                 instances.push(instance(model(&ghost), ghost.visual.color, GHOST));
             }
-            if kind == Mesh::Sphere {
+            if kind == Mesh::Sphere && frame.live.is_none() {
                 let (center, radius) = sun::ball(frame.eye);
                 let model = Mat4::from_scale_rotation_translation(
                     Vec3::splat(radius as f32),
@@ -445,9 +449,11 @@ impl Renderer {
             pieces.push((geometry, instances.len() as u32));
             instances.push(instance(model(ghost), ghost.visual.color, GHOST));
         }
-        let ground = instances.len() as u32;
-        instances.push(instance(Mat4::IDENTITY, [0.42, 0.47, 0.36], CHECKER));
-        ranges.push((ground, ground + 1));
+        if frame.live.is_none() {
+            let ground = instances.len() as u32;
+            instances.push(instance(Mat4::IDENTITY, [0.42, 0.47, 0.36], CHECKER));
+            ranges.push((ground, ground + 1));
+        }
         // Les corps transparents en dernier, du plus loin au plus proche, pour que
         // les couleurs se mélangent dans l'ordre. Le tri porte sur les centres :
         // il peut se tromper entre deux grandes pièces qui s'imbriquent.
@@ -506,6 +512,10 @@ impl Renderer {
             self.backdrop.draw(&mut pass);
         } else {
             let mut pass = self.pass(encoder, target, wgpu::LoadOp::Clear(SKY));
+            if let Some(live) = frame.live {
+                live.draw(&mut pass);
+                pass.set_pipeline(&self.pipeline);
+            }
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(1, self.instances.slice(..));
             for (geometry, (start, end)) in self.meshes.iter().zip(ranges) {

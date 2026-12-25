@@ -19,6 +19,7 @@ mod scene;
 mod screenshot;
 mod settings;
 mod sizes;
+mod sound;
 mod storage;
 mod sun;
 mod tracer;
@@ -48,7 +49,9 @@ Commandes dans la fenêtre :
   molette         régler ; Tab maintenu : choisir le réglage
   T               écrire les dimensions (Tab : suivante, Entrée : valider,
                   Échap : annuler)
-  C               dessiner le contour d'une forme sur mesure
+  C               dessiner le contour d'une forme sur mesure (creuse ou non)
+  B               percer : le clic droit creuse un trou de la forme choisie,
+                  de la profondeur de sa hauteur
   X G F           efforts en couleur, grille, lancer une boule
   Ctrl gauche     courir, pour percuter
   I               photo : lumière calculée rayon par rayon, scène figée
@@ -65,6 +68,7 @@ Options :
   --passes <n>                passes de la photo (défaut 64)
   --processeur                photo calculée sans la carte graphique
   --seconds <s>               temps simulé avant la capture (défaut 0)
+  --son <fichier.wav>         son des chocs pendant --seconds, sans fenêtre
   --direct                    commencer avec la lumière en direct
   --frames <n>                fermer après n images
 ";
@@ -72,6 +76,7 @@ Options :
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut kind = Kind::Site;
+    let mut track = None::<PathBuf>;
     let (mut picture, mut passes) = (None::<PathBuf>, 64_u32);
     let mut live = false;
     let mut engine = photo::Engine::Card;
@@ -110,6 +115,10 @@ fn main() -> ExitCode {
                 picture = args.next().map(PathBuf::from);
                 picture.is_some()
             }
+            "--son" => {
+                track = args.next().map(PathBuf::from);
+                track.is_some()
+            }
             "--passes" => args
                 .next()
                 .and_then(|value| value.parse().ok())
@@ -141,14 +150,19 @@ fn main() -> ExitCode {
         }
     }
 
-    let result = if image.is_none() && picture.is_none() {
+    let result = if image.is_none() && picture.is_none() && track.is_none() {
         app::run(kind, frames, live)
     } else {
         Scene::new(kind).map_err(Into::into).and_then(|mut scene| {
-            for _ in 0..(seconds / TIME_STEP).round() as u64 {
-                scene.step()?;
+            let camera = Camera::new();
+            if let Some(path) = track {
+                sound::save(&mut scene, &camera, seconds, &path)?;
+            } else {
+                for _ in 0..(seconds / TIME_STEP).round() as u64 {
+                    scene.step()?;
+                }
             }
-            let (view, camera) = (scene.view(), Camera::new());
+            let view = scene.view();
             if let Some(path) = image {
                 screenshot::save(&view, &camera, &Brush::default(), true, &path)?;
             }

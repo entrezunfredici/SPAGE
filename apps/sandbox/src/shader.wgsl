@@ -14,7 +14,7 @@ struct Input {
     @location(3) m1: vec4<f32>,
     @location(4) m2: vec4<f32>,
     @location(5) m3: vec4<f32>,
-    // `a` : 1 damier du sol, 2 texte sans éclairage, 3 aperçu en trame,
+    // `a` : 0 corps, 0,25 morceau d'un objet, 1 damier du sol, 2 texte sans éclairage, 3 aperçu en trame,
     // négatif : corps transparent d'opacité `-a`.
     @location(6) color: vec4<f32>,
 };
@@ -69,7 +69,7 @@ fn fragment(input: Output) -> @location(0) vec4<f32> {
         let cell = floor(input.world.x) + floor(input.world.y);
         let even = abs(cell - 2.0 * floor(cell / 2.0)) < 0.5;
         color = color * select(0.8, 1.0, even);
-    } else if (input.color.a >= 0.0) {
+    } else if (input.color.a >= 0.0 && input.color.a < 0.1) {
         // Une bande sombre rend la rotation visible.
         if (abs(input.local.x) < 0.12 && input.local.z > 0.0) {
             color = color * 0.55;

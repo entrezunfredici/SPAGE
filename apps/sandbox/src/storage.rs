@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use engine_core::DVec3;
+use engine_core::{DQuat, DVec3};
 use physics_structures::{Fixing, Material};
 
 use crate::build::{Brush, FORMS, Form, MAX_SIDES, MIN_SIDES};
@@ -71,6 +71,13 @@ pub enum Op {
     },
     /// Retrait de la pièce de ce rang, dans l'ordre de pose.
     Remove(usize),
+    /// Trou de la forme du pinceau, percé dans la pièce de ce rang.
+    Drill {
+        brush: Brush,
+        rank: usize,
+        position: DVec3,
+        turn: DQuat,
+    },
     /// Boule lancée.
     Ball { position: DVec3, velocity: DVec3 },
 }
@@ -98,6 +105,12 @@ fn form_text(brush: &Brush) -> String {
         Form::Custom => format!("{name}={}", brush.outline.text()),
         _ => name.into(),
     }
+}
+
+/// Nombre de côtés permis.
+fn sides(text: &str) -> Option<u32> {
+    let count = text.parse().ok()?;
+    (MIN_SIDES..=MAX_SIDES).contains(&count).then_some(count)
 }
 
 fn form_of(text: &str) -> Option<(Form, Outline)> {
@@ -142,6 +155,28 @@ impl Scenario {
                     ]),
                 ),
                 Op::Remove(rank) => format!("retrait\t{rank}\n"),
+                Op::Drill {
+                    brush,
+                    rank,
+                    position: at,
+                    turn: q,
+                } => format!(
+                    "trou\t{}\t{}\t{rank}\t{}\n",
+                    form_text(brush),
+                    brush.sides,
+                    numbers(&[
+                        at.x,
+                        at.y,
+                        at.z,
+                        q.x,
+                        q.y,
+                        q.z,
+                        q.w,
+                        brush.size.x,
+                        brush.size.y,
+                        brush.size.z,
+                    ]),
+                ),
                 Op::Ball { position, velocity } => format!(
                     "boule\t{}\n",
                     numbers(&[
@@ -198,11 +233,7 @@ impl Scenario {
                         form,
                         outline,
                         material: Material::named(word(2)?).ok_or_else(bad)?,
-                        sides: word(4)?
-                            .parse()
-                            .ok()
-                            .filter(|n| (MIN_SIDES..=MAX_SIDES).contains(n))
-                            .ok_or_else(bad)?,
+                        sides: sides(word(4)?).ok_or_else(bad)?,
                         size: DVec3::new(v[3], v[4], v[5]),
                         angles: DVec3::new(v[6], v[7], v[8]),
                         snap: false,
@@ -211,6 +242,26 @@ impl Scenario {
                         brush,
                         position: DVec3::new(v[0], v[1], v[2]),
                         fixings: Fixings::parse(word(3)?).ok_or_else(bad)?,
+                    });
+                }
+                "trou" => {
+                    let v = values(4, 10)?;
+                    let (form, outline) = form_of(word(1)?).ok_or_else(bad)?;
+                    let turn = DQuat::from_xyzw(v[3], v[4], v[5], v[6]);
+                    if !turn.is_normalized() {
+                        return Err(bad());
+                    }
+                    found.ops.push(Op::Drill {
+                        brush: Brush {
+                            form,
+                            outline,
+                            sides: sides(word(2)?).ok_or_else(bad)?,
+                            size: DVec3::new(v[7], v[8], v[9]),
+                            ..Brush::default()
+                        },
+                        rank: word(3)?.parse().map_err(|_| bad())?,
+                        position: DVec3::new(v[0], v[1], v[2]),
+                        turn,
                     });
                 }
                 "retrait" => {
@@ -452,6 +503,7 @@ mod tests {
             "boule\t1\t2",
             "boule\t1\t2\t3\t4\t5\tNaN",
             "scene\tlune",
+            "trou\tPAVE\t6\t0\t0\t0\t0\t0\t0\t0\t0\t1\t1\t1",
             "inconnu",
         ] {
             let text = format!("{SCENARIO}\n{line}\n");

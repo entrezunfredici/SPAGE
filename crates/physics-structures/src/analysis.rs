@@ -153,11 +153,18 @@ impl Factored {
         let size = matrix.len();
         let mut swaps = Vec::with_capacity(size);
         let mut skipped = vec![false; size];
+        // Fin de chaque ligne : au-delà, que des zéros. Une pièce ne touche que ses
+        // voisines, et soustraire un multiple de zéro ne change rien.
+        let mut ends: Vec<usize> = matrix
+            .iter()
+            .map(|row| row.iter().rposition(|&v| v != 0.0).map_or(0, |k| k + 1))
+            .collect();
         for pivot in 0..size {
             let best = (pivot..size)
                 .max_by(|&a, &b| matrix[a][pivot].abs().total_cmp(&matrix[b][pivot].abs()))
                 .unwrap_or(pivot);
             matrix.swap(pivot, best);
+            ends.swap(pivot, best);
             swaps.push(best);
             let head = matrix[pivot][pivot];
             if head.abs() < 1e-14 {
@@ -165,13 +172,15 @@ impl Factored {
                 continue;
             }
             let (upper, lower) = matrix.split_at_mut(pivot + 1);
-            let source = &upper[pivot];
-            for row in lower.iter_mut() {
+            let end = ends[pivot];
+            let source = &upper[pivot][pivot..end];
+            for (row, last) in lower.iter_mut().zip(&mut ends[pivot + 1..]) {
                 let factor = row[pivot] / head;
                 if factor != 0.0 {
-                    for column in pivot..size {
-                        row[column] -= factor * source[column];
+                    for (value, known) in row[pivot..end].iter_mut().zip(source) {
+                        *value -= factor * known;
                     }
+                    *last = end.max(*last);
                     row[pivot] = factor;
                 } else if row[pivot] != 0.0 {
                     // Quotient sous-normal arrondi à zéro : rien à éliminer.
@@ -271,17 +280,27 @@ fn assemble(
                     .sum();
             }
         }
+        // `Bᵀ W B`, sans les termes nuls, qui font presque toute la somme : les
+        // autres sont ajoutés dans le même ordre, donc mêmes bits.
         for p in 0..12 {
             let Some(row) = index(link, p) else {
                 continue;
             };
-            for q in 0..12 {
-                let Some(column) = index(link, q) else {
-                    continue;
-                };
-                for r in 0..6 {
-                    for s in 0..6 {
-                        matrix[row][column] += block[r][p] * weights[r][s] * block[s][q];
+            let mut terms = [(0, 0.0); 36];
+            let mut count = 0;
+            for r in (0..6).filter(|&r| block[r][p] != 0.0) {
+                for (s, weight) in weights[r].iter().enumerate() {
+                    if *weight != 0.0 {
+                        terms[count] = (s, block[r][p] * weight);
+                        count += 1;
+                    }
+                }
+            }
+            for (q, column) in (0..12).filter_map(|q| Some((q, index(link, q)?))) {
+                let entry = &mut matrix[row][column];
+                for &(s, term) in &terms[..count] {
+                    if block[s][q] != 0.0 {
+                        *entry += term * block[s][q];
                     }
                 }
             }

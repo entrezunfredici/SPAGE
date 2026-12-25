@@ -12,4 +12,8 @@
 
 - Nouvelle règle : se renseigner auprès de sources académiques et les citer, y compris pour ce que les règles ne couvrent pas ([règles de recherche](rules/research.md)).
 
+## 25 décembre 2026
+
+- Cinq règles de performance pour tout nouveau système physique du jeu : budget, coût au repos et au loin, version simplifiée, scène de charge, comparaison avant et après ([règles de performance](rules/performance.md)). La procédure d'ajout d'un modèle les reprend.
+
 Consigner ici les changements qui modifient la façon de contribuer. Suivre les jalons du moteur dans l'[historique du projet](project/history.md).

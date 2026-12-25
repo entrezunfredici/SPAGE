@@ -1,6 +1,8 @@
 //! Impulsions de contact avec rotation et frottement de Coulomb.
 //! Voir `.agents/knowledge/physics/mechanics/contacts.md`.
 
+use std::collections::BTreeMap;
+
 use glam::{DMat3, DQuat, DVec3};
 
 use crate::{Collider, Compute};
@@ -335,21 +337,26 @@ pub(crate) fn iterate(
     tolerance: Tolerance<'_>,
     limit: usize,
 ) -> f64 {
-    iterate_from(compute, solids, constraints, tolerance, limit, 0)
+    iterate_from(compute, solids, constraints, tolerance, limit, &[])
 }
 
 /// Comme [`iterate`], sans reprendre les groupes dont toutes les contraintes
 /// sont de rang `< from` : déjà résolus à un tour précédent et inchangés depuis,
 /// les reprendre les modifierait sous leur tolérance selon que d'autres groupes
 /// ont demandé un tour de plus.
+///
+/// `known` : impulsions (poussée, frottement) des contraintes déjà résolues à
+/// l'entrée, les premières ; `from` est leur nombre. Un groupe qui n'a pas
+/// convergé ne gagne pas d'énergie par rapport à elles ([`restrain`]).
 pub(crate) fn iterate_from(
     compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     tolerance: Tolerance<'_>,
     limit: usize,
-    from: usize,
+    known: &[(f64, DVec3)],
 ) -> f64 {
+    let from = known.len();
     if constraints.len() <= from {
         return 0.0;
     }
@@ -362,6 +369,9 @@ pub(crate) fn iterate_from(
         let members = [(a, &solids[a]), (b, &solids[b])].into_iter();
         let (bound, limit) = tolerance.bound(members, constraints, limit);
         let change = settle_group(solids, constraints, &prepared, bound, limit);
+        if change > bound {
+            restrain(solids, constraints, |k| known.get(k).copied());
+        }
         return ratio(change, bound);
     }
     let mut islands = islands(solids, constraints, &prepared);
@@ -382,6 +392,13 @@ pub(crate) fn iterate_from(
             *bound,
             *limit,
         );
+        // Un groupe que la tolérance laisse de côté (limite nulle) n'a pas bougé.
+        if *limit > 0 && island.change > *bound {
+            let ranks = &island.ranks;
+            restrain(&mut island.solids, &mut island.constraints, |k| {
+                known.get(ranks[k]).copied()
+            });
+        }
     };
     if constraints.len() >= SHARED {
         compute.for_each_mut_from(2, &mut work, |_, item| solve(item));
@@ -396,6 +413,84 @@ pub(crate) fn iterate_from(
         island.write_back(solids, constraints);
     }
     worst
+}
+
+/// Empêche un groupe **non convergé** de gagner de l'énergie.
+///
+/// Avec `P` les impulsions ajoutées depuis `known` (zéro au départ) et `v` les
+/// vitesses obtenues, une solution exacte vérifie `P · v ≤ Σ P_n c` : une poussée
+/// n'agit qu'à sa vitesse visée `c ≤ 0`, le frottement s'oppose au glissement. Des
+/// poussées trop fortes donnent plus. On les multiplie alors toutes par le
+/// facteur `s < 1` qui rétablit l'égalité ; l'énergie échangée vaut
+/// `s Σ P_n c − ½ s² P · A P ≤ 0`. Les impulsions restent dans le cône de Coulomb,
+/// qui est convexe, et la quantité de mouvement est conservée.
+fn restrain(
+    solids: &mut [Solid],
+    constraints: &mut [Constraint],
+    known: impl Fn(usize) -> Option<(f64, DVec3)>,
+) {
+    let (mut power, mut wanted) = (0.0, 0.0);
+    let mut added: Vec<(f64, DVec3)> = Vec::with_capacity(constraints.len());
+    for (k, c) in constraints.iter().enumerate() {
+        let (push, drag) = known(k).unwrap_or_default();
+        let (push, drag) = (c.push - push, c.drag - drag);
+        power += (c.normal * push + drag).dot(c.relative(solids));
+        wanted += push.max(0.0) * c.target.min(0.0);
+        added.push((push, drag));
+    }
+    if power <= wanted {
+        return;
+    }
+    let totals = totals(constraints, &added);
+    // `P · A P` : ce que les impulsions ont changé à leur propre puissance.
+    let response: f64 = totals
+        .iter()
+        .map(|(&body, (linear, angular))| {
+            let s = &solids[body];
+            linear.length_squared() * s.inverse_mass + angular.dot(s.inverse_inertia * *angular)
+        })
+        .sum();
+    if response <= 0.0 {
+        return;
+    }
+    let excess = ((power - wanted) / response).min(1.0);
+    withdraw(solids, constraints, &totals, &added, excess);
+}
+
+/// Impulsion et moment reçus par chaque corps pour ces impulsions de contact.
+fn totals(constraints: &[Constraint], impulses: &[(f64, DVec3)]) -> Totals {
+    let mut totals = Totals::new();
+    for (c, &(push, drag)) in constraints.iter().zip(impulses) {
+        let impulse = c.normal * push + drag;
+        for (body, arm, impulse) in [(c.a, c.arm_a, impulse), (c.b, c.arm_b, -impulse)] {
+            let entry = totals.entry(body).or_default();
+            entry.0 += impulse;
+            entry.1 += arm.cross(impulse);
+        }
+    }
+    totals
+}
+
+/// Par corps : quantité de mouvement et moment cinétique reçus.
+type Totals = BTreeMap<usize, (DVec3, DVec3)>;
+
+/// Retire la fraction `part` de ces impulsions, aux corps comme aux cumuls.
+fn withdraw(
+    solids: &mut [Solid],
+    constraints: &mut [Constraint],
+    totals: &Totals,
+    impulses: &[(f64, DVec3)],
+    part: f64,
+) {
+    for (&body, &(linear, angular)) in totals {
+        let s = &mut solids[body];
+        s.velocity -= linear * (s.inverse_mass * part);
+        s.angular -= s.inverse_inertia * angular * part;
+    }
+    for (c, &(push, drag)) in constraints.iter_mut().zip(impulses) {
+        c.push = (c.push - push * part).max(0.0);
+        c.drag -= drag * part;
+    }
 }
 
 /// Un groupe : [`BURST`] passes, puis [`converge`] s'il n'a pas fini.
@@ -1305,21 +1400,42 @@ fn useful(
 /// empêche de nouveaux rapprochements. Pour un seul point c'est la loi
 /// `v⁺ = -e v⁻` ; à plusieurs points, contrairement à viser `-e v⁻` en chacun,
 /// cela ne crée pas d'énergie. `limit` et `effort` : voir [`elastic_limit`].
+///
+/// `known` : impulsions (poussée, frottement) que les contraintes avaient déjà
+/// avant cette compression, et dont le rebond a donc déjà été rendu ; vide pour un
+/// premier tour. Les contraintes d'un tour précédent doivent être passées avec les
+/// nouvelles : sans elles, une pièce coincée entre un corps lourd qui rebondit et
+/// le sol est envoyée **dans** le sol (`+5,3 kJ` en un pas sur une pièce de
+/// 0,47 kg, mesuré).
+///
+/// Le rebond d'un groupe ne lui laisse jamais plus d'énergie qu'avant la
+/// compression ([`cap_rebound`]).
 pub(crate) fn rebound(
     compute: &Compute,
     solids: &mut [Solid],
     constraints: &mut [Constraint],
     tolerance: Tolerance<'_>,
     (limit, effort): (usize, usize),
+    known: &[(f64, DVec3)],
 ) {
+    // Impulsions de ce tour ; poussée négative si un contact a été déchargé.
+    let fresh: Vec<(f64, DVec3)> = constraints
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match known.get(i) {
+            Some(&(push, drag)) => (c.push - push, c.drag - drag),
+            None => (c.push, c.drag),
+        })
+        .collect();
     if !constraints
         .iter()
-        .any(|c| c.restitution > 0.0 && c.push > 0.0)
+        .zip(&fresh)
+        .any(|(c, &(push, _))| c.restitution > 0.0 && push > 0.0)
     {
         return;
     }
-    for c in constraints.iter() {
-        c.apply(solids, c.normal * (c.restitution * c.push));
+    for (c, &(push, _)) in constraints.iter().zip(&fresh) {
+        c.apply(solids, c.normal * (c.restitution * push.max(0.0)));
     }
     // Nouvelle passe : les cumuls repartent de zéro, rien n'est repris.
     let kept: Vec<(f64, DVec3)> = constraints.iter().map(|c| (c.push, c.drag)).collect();
@@ -1329,16 +1445,106 @@ pub(crate) fn rebound(
     }
     // Seuls les groupes qui rebondissent : les autres gardent leurs impulsions,
     // rendues ci-dessous, sans être repris.
-    iterate(
+    iterate_from(
         compute,
         solids,
         constraints,
         Tolerance::ElasticOnly(&tolerance, effort),
         limit,
+        &vec![(0.0, DVec3::ZERO); known.len()],
     );
-    for (c, (push, drag)) in constraints.iter_mut().zip(kept) {
-        c.push += push * (1.0 + c.restitution);
+    cap_rebound(solids, constraints, &fresh);
+    for ((c, (push, drag)), (fresh, _)) in constraints.iter_mut().zip(kept).zip(fresh) {
+        let fresh = fresh.max(0.0);
+        c.push += fresh * (1.0 + c.restitution) + (push - fresh);
         c.drag += drag;
+    }
+}
+
+/// Un rebond rend au plus l'énergie que la compression a absorbée.
+///
+/// La loi de Poisson ne le garantit pas seule : des coefficients différents dans
+/// un même groupe, le frottement ou une résolution arrêtée trop tôt peuvent en
+/// créer (une pièce de 0,5 kg sous un bloc de 1,4 t reçoit d'abord un rebond de
+/// plusieurs kJ, que la résolution doit lui reprendre). Pour chaque groupe, on ne
+/// garde alors que la plus grande part `s < 1` du rebond qui ramène l'énergie
+/// d'avant la compression. Les vitesses sont entre celles de l'arrêt et celles du
+/// rebond complet : les bornes, convexes, restent respectées.
+///
+/// À l'entrée, les cumuls de `constraints` sont ceux de la seconde résolution et
+/// `fresh` les impulsions de la compression.
+fn cap_rebound(solids: &mut [Solid], constraints: &mut [Constraint], fresh: &[(f64, DVec3)]) {
+    let returned: Vec<(f64, DVec3)> = constraints
+        .iter()
+        .zip(fresh)
+        .map(|(c, &(push, _))| (c.push + c.restitution * push.max(0.0), c.drag))
+        .collect();
+    let (compressed, returned) = (totals(constraints, fresh), totals(constraints, &returned));
+    // Par groupe : `E(s) - E_avant = a s² + b s + c`, `s` la part rendue.
+    let group = groups(solids, constraints);
+    let mut of_body: BTreeMap<usize, usize> = BTreeMap::new();
+    for (c, &g) in constraints.iter().zip(&group) {
+        for body in [c.a, c.b] {
+            if solids[body].inverse_mass > 0.0 {
+                of_body.insert(body, g);
+            }
+        }
+    }
+    let count = group.iter().map(|&g| g + 1).max().unwrap_or(0);
+    let mut terms = vec![(0.0, 0.0, 0.0, 0.0); count];
+    for (&body, &g) in &of_body {
+        let s = &solids[body];
+        let change = |(linear, angular): (DVec3, DVec3)| {
+            (linear * s.inverse_mass, s.inverse_inertia * angular)
+        };
+        // Travail d'une impulsion à vitesse donnée : `P · v + L · ω`.
+        let work = |(p, l): (DVec3, DVec3), (v, w): (DVec3, DVec3)| p.dot(v) + l.dot(w);
+        let (squeeze, back) = (compressed[&body], returned[&body]);
+        let bounce = change(back);
+        let stopped = (s.velocity - bounce.0, s.angular - bounce.1);
+        let term = &mut terms[g];
+        term.0 += 0.5 * work(back, bounce);
+        term.1 += work(back, stopped);
+        // `E_arrêt - E_avant = P · v_arrêt - ½ P · A P`.
+        term.2 += work(squeeze, stopped) - 0.5 * work(squeeze, change(squeeze));
+        term.3 += 0.5 * work(squeeze, change(squeeze)) + 0.5 * work(back, bounce);
+    }
+    // Fraction du rebond à retirer, par groupe.
+    let parts: Vec<f64> = terms
+        .iter()
+        .map(|&(a, b, c, scale)| {
+            // Marge d'arrondi : un choc parfaitement élastique rend tout.
+            let slack = 1e-9 * scale;
+            if a <= 0.0 || a + b + c <= slack {
+                return 0.0;
+            }
+            if c >= 0.0 {
+                return 1.0;
+            }
+            // `c < 0 < a` : une seule racine positive.
+            let root = (b * b - 4.0 * a * c).sqrt();
+            let kept = if b > 0.0 {
+                -2.0 * c / (b + root)
+            } else {
+                (root - b) / (2.0 * a)
+            };
+            1.0 - kept.clamp(0.0, 1.0)
+        })
+        .collect();
+    if parts.iter().all(|&part| part == 0.0) {
+        return;
+    }
+    for (&body, &g) in &of_body {
+        let (linear, angular) = returned[&body];
+        let s = &mut solids[body];
+        s.velocity -= linear * (s.inverse_mass * parts[g]);
+        s.angular -= s.inverse_inertia * angular * parts[g];
+    }
+    for ((c, &g), &(push, _)) in constraints.iter_mut().zip(&group).zip(fresh) {
+        // Le cumul rend ensuite `e` fois la compression : on en retire la part.
+        let extra = c.restitution * push.max(0.0);
+        c.push = (c.push + extra) * (1.0 - parts[g]) - extra;
+        c.drag *= 1.0 - parts[g];
     }
 }
 
@@ -1468,6 +1674,139 @@ mod tests {
             }
         }
         (solids, constraints)
+    }
+
+    /// Une pièce légère déjà posée au sol, puis un corps lourd qui rebondit sur
+    /// elle : le rebond ne la fait pas entrer dans le sol, et ne crée pas
+    /// d'énergie, bien que le contact au sol date du tour précédent.
+    #[test]
+    fn a_later_rebound_keeps_the_contacts_already_found() {
+        let (mut solids, mut constraints) = piles(&[2], 0.0);
+        solids[2].inverse_mass = 1e-3;
+        solids[2].inverse_inertia = DMat3::from_diagonal(DVec3::splat(1e-2));
+        for c in &mut constraints[2..] {
+            c.restitution = 0.2;
+        }
+        let compute = Compute::serial();
+        let tolerance = Tolerance::Fixed(1e-12);
+        let before = energy(&solids);
+        // Premier tour : la pièce et le sol seulement.
+        iterate(
+            &compute,
+            &mut solids,
+            &mut constraints[..2],
+            tolerance,
+            4_000,
+        );
+        let known: Vec<(f64, DVec3)> = constraints[..2].iter().map(|c| (c.push, c.drag)).collect();
+        // Second tour : le corps lourd la touche.
+        iterate_from(
+            &compute,
+            &mut solids,
+            &mut constraints,
+            tolerance,
+            4_000,
+            &known,
+        );
+        rebound(
+            &compute,
+            &mut solids,
+            &mut constraints,
+            tolerance,
+            (4_000, 4_000),
+            &known,
+        );
+        let after = energy(&solids);
+        assert!(after <= before, "{before} J puis {after} J");
+        for c in &constraints {
+            let speed = c.relative(&solids).dot(c.normal);
+            assert!(speed >= -1e-9, "approche de {speed} m/s");
+        }
+        // Le corps lourd repart bien : le rebond a eu lieu.
+        assert!(solids[2].velocity.z > 0.1, "{}", solids[2].velocity);
+    }
+
+    /// Énergie cinétique des corps mobiles (le premier est le sol).
+    fn energy(solids: &[Solid]) -> f64 {
+        solids[1..]
+            .iter()
+            .map(|s| {
+                0.5 * s.velocity.length_squared() / s.inverse_mass
+                    + 0.5 * s.angular.dot(s.inverse_inertia.inverse() * s.angular)
+            })
+            .sum()
+    }
+
+    /// Une résolution arrêtée bien trop tôt, partie de poussées beaucoup trop
+    /// fortes, ne crée pas d'énergie et garde le cône de Coulomb.
+    #[test]
+    fn an_unconverged_group_gains_no_energy() {
+        for (friction, excess) in [(0.0, 100.0), (0.5, 100.0), (0.5, 1_000.0)] {
+            let (mut solids, mut constraints) = piles(&[6], friction);
+            let before = energy(&solids);
+            // Départ à chaud démesuré.
+            for c in &mut constraints {
+                c.push = excess;
+                c.drag = DVec3::X * (friction * excess);
+                c.clone().apply(&mut solids, c.normal * c.push + c.drag);
+            }
+            assert!(energy(&solids) > before);
+            let bound = Tolerance::Fixed(1e-12);
+            let compute = Compute::serial();
+            let left = iterate(&compute, &mut solids, &mut constraints, bound, 1);
+            assert!(left > 1.0, "le groupe a convergé : essai sans objet");
+            let after = energy(&solids);
+            assert!(after <= before * (1.0 + 1e-12), "{before} J puis {after} J");
+            assert!(
+                constraints
+                    .iter()
+                    .all(|c| c.push >= 0.0 && c.drag.length() <= c.friction * c.push + 1e-12)
+            );
+        }
+    }
+
+    /// Un rebond arrêté trop tôt, avec une seule face élastique, rend au plus
+    /// l'énergie absorbée ; un choc élastique simple la rend toute.
+    #[test]
+    fn a_rebound_returns_at_most_the_absorbed_energy() {
+        let compute = Compute::serial();
+        let bound = Tolerance::Fixed(1e-13);
+        for limit in [1, 2, 5, 4_000] {
+            let (mut solids, mut constraints) = piles(&[4], 0.5);
+            solids[4].inverse_mass = 1e-3;
+            for c in &mut constraints[6..] {
+                c.restitution = 0.9;
+            }
+            let before = energy(&solids);
+            iterate(&compute, &mut solids, &mut constraints, bound, 4_000);
+            rebound(
+                &compute,
+                &mut solids,
+                &mut constraints,
+                bound,
+                (limit, limit),
+                &[],
+            );
+            let after = energy(&solids);
+            assert!(
+                after <= before * (1.0 + 1e-8),
+                "{limit} : {before} J puis {after} J"
+            );
+            assert!(constraints.iter().all(|c| c.push >= -1e-9));
+        }
+        let (mut solids, mut constraints) = piles(&[1], 0.0);
+        constraints.iter_mut().for_each(|c| c.restitution = 1.0);
+        let before = energy(&solids);
+        iterate(&compute, &mut solids, &mut constraints, bound, 4_000);
+        rebound(
+            &compute,
+            &mut solids,
+            &mut constraints,
+            bound,
+            (4_000, 4_000),
+            &[],
+        );
+        assert!((energy(&solids) - before).abs() <= 1e-9 * before);
     }
 
     fn bits(solids: &[Solid], constraints: &[Constraint]) -> Vec<u64> {
@@ -1624,7 +1963,15 @@ mod tests {
         let old = constraints.len();
         more[..solids.len()].clone_from_slice(&solids);
         more_c[..old].clone_from_slice(&constraints);
-        iterate_from(&Compute::new(), &mut more, &mut more_c, first, 4_000, old);
+        let known: Vec<(f64, DVec3)> = more_c[..old].iter().map(|c| (c.push, c.drag)).collect();
+        iterate_from(
+            &Compute::new(),
+            &mut more,
+            &mut more_c,
+            first,
+            4_000,
+            &known,
+        );
         assert_eq!(bits(&more[..solids.len()], &[]), before);
         assert_eq!(bits(&[], &more_c[..old]), kept);
         assert!(more_c[old..].iter().any(|c| c.push > 0.0));

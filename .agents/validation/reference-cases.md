@@ -391,3 +391,33 @@ Voir la [fiche](../knowledge/physics/waves/geometrical-optics.md). Dans `crates/
 | 1, 2 et 8 fils | Mêmes valeurs | Exact | Respecté |
 
 Refusés : maillage sans volume ou tourné vers l'intérieur, indice nul, absorption négative, part réfléchie hors de `[0, 1]`, pose non finie, forme plate, source sans puissance ou sans direction, aucun paquet.
+
+## Son des chocs
+
+[Fiche](../knowledge/physics/waves/impact-sound.md) ; `crates/physics-acoustics/tests/`.
+
+| Cas | Référence | Tolérance | Résultat |
+| --- | --- | --- | --- |
+| Boule libre : torsion d'ordre 2 (cinq fois) et respiration | Lamb (1882), équations résolues dans le test | `2e-3` | Respecté |
+| Barre élancée : première flexion, deux plans | Euler-Bernoulli | `5e-3` | Respecté |
+| Degré croissant ; taille doublée | Fréquences qui baissent ; moitié | `1e-9` | Respecté |
+| Barre frappée au nœud de la première flexion | Mode muet | `1e-2` | Respecté |
+| Efficacités de rayonnement, ordres 0 et 1 | Formules exactes de la sphère | `1e-9` | Respecté |
+| Choc de deux boules d'acier | Formule de Hertz | `1e-12` | `61 µs` |
+| Boule rigide poussée | Impulsion d'un dipôle (Kirchhoff) | `0,05` | Respecté |
+| Poussée longue | Somme de 400 poussées brèves | `1e-2` du maximum | Respecté |
+| Pavé sans perte interne | Énergie émise = énergie reçue | `0,1` | Respecté |
+| Massif infini, `ν` de 0 à 0,5 | Intégrale de Lamb, refaite par le test ; `67 %` en onde de surface à `ν = 0,25` | `2e-4` ; `1e-2` | Respecté |
+| Barre posée : contact souple ; au nœud de la flexion | Perte comme la charge^(2/3) ; nulle | `1e-2` ; `1e-3` | Respecté |
+| Contact qui dissipe | `η k φ² / 2ω` | `2e-2` | Respecté |
+| Force en demi-sinusoïde, valeur par valeur | Son du choc de même forme | `2e-2` du maximum | Respecté |
+| Sol et mur, source à 2 m | Trois sources images | `1e-9 m`, `1e-12` | Respecté |
+| Mur de 16 blocs | Mur d'un seul bloc | `1e-9` | Respecté |
+| Deux murs parallèles, 6 rebonds | Deux suites par nombre de rebonds | Exact | Respecté |
+| Bord d'un grand mur, à 20 m (60 à 4000 Hz) et 4 m (dès 500 Hz) | Intégrale de Fresnel | `1 dB` | `0,8 dB` au pire |
+| Paroi sans bord | Loi de masse | `1e-2` | Respecté |
+| Petite plaque dans les graves ; boîte fermée | Rien de caché ; aucun contournement | `2e-2` ; exact | Respecté |
+| Mur de 200 blocs, contourné | Mur d'un seul bloc | `3e-2` | Respecté |
+| Dalle lancée à 2 m/s, `μ = 0,5` (bac à sable) | `v − μ g t` et poids | `0,15 m/s` ; `10 %` | Respecté |
+
+Refusés : matière impossible, surface ouverte ou retournée, choc non fini ou sans durée. Pas de comparaison à un enregistrement.

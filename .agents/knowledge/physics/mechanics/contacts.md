@@ -20,7 +20,11 @@ Une impulsion `P` en un point donne `v_A += P/m_A` et `ω_A += I_A⁻¹ (r_A × 
 
 - **Normale** : `P_n ≥ 0` cumulée, pour atteindre la vitesse visée.
 - **Frottement de Coulomb** : adhérence si l'impulsion qui annule le glissement vérifie `|P_t| ≤ μ P_n` ; sinon impulsion `μ P_n` **opposée au glissement**. `μ` d'une paire = `√(μ_A μ_B)`.
-- **Rebond de Poisson** : compression jusqu'à arrêter le rapprochement, puis on rend `e` fois l'impulsion de compression. Pour un point, c'est `v⁺ = -e v⁻`.
+- **Rebond de Poisson** : compression jusqu'à arrêter le rapprochement, puis on rend `e` fois l'impulsion de compression. Pour un point, c'est `v⁺ = -e v⁻`. Quand de nouveaux contacts apparaissent d'un tour à l'autre (étape 4), le rebond porte sur **tous** les contacts du groupe et ne rend que la compression ajoutée pendant ce tour : sans les anciens, une pièce coincée est poussée à travers son appui.
+- **Garanties d'énergie** (formes écrites pour le projet, 25 décembre 2026) : elles n'agissent que si elles sont dépassées.
+  - *Groupe non convergé* : avec `P` les impulsions ajoutées, `c ≤ 0` les vitesses visées et `v` les vitesses obtenues, une solution exacte vérifie `P · v ≤ Σ P_n c`. Au-delà, toutes les impulsions sont multipliées par le `s < 1` qui rétablit l'égalité ; l'énergie échangée vaut alors `s Σ P_n c − ½ s² P · A P ≤ 0`. Le cône de Coulomb, convexe, reste respecté.
+  - *Rebond* : la loi de Poisson avec des `e` différents, du frottement ou une résolution arrêtée peut créer de l'énergie. Pour chaque groupe, on garde la plus grande part du rebond qui ne dépasse pas l'énergie d'avant la compression.
+  - *Écartement* : un corps déplacé de `Δx` contre la force `F` perd le travail `W = −F · Δx` sur sa vitesse le long de `Δx` : `v_d² → v_d² − 2 W / m`. Si cette vitesse ne suffit pas, le reste demeure créé.
 
 ## Formes
 

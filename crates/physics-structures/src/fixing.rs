@@ -52,6 +52,9 @@ pub enum Fixing {
     Weld,
     /// Ancrage dans des fondations (au sol seulement).
     Anchor,
+    /// La matière elle-même, entre les morceaux convexes d'une pièce creuse ou
+    /// percée. Ne se choisit pas à la pose.
+    Whole,
 }
 
 const ANY: f64 = 1e6;
@@ -67,7 +70,7 @@ fn weld_group(material: &Material) -> &'static str {
 }
 
 impl Fixing {
-    /// Toutes les fixations, dans l'ordre de choix.
+    /// Les fixations qu'on peut choisir, dans l'ordre.
     pub const ALL: [Self; 8] = [
         Self::Resting,
         Self::Glue,
@@ -90,6 +93,7 @@ impl Fixing {
             Self::Cement => "SCELLEMENT AU CIMENT",
             Self::Weld => "SOUDURE",
             Self::Anchor => "ANCRAGE EN FONDATION",
+            Self::Whole => "MATIERE",
         }
     }
 
@@ -111,6 +115,7 @@ impl Fixing {
             Self::Cement => (stone(x) && (stone(y) || y.metallic())) || (stone(y) && x.metallic()),
             Self::Weld => x.metallic() && y.metallic() && weld_group(a) == weld_group(b),
             Self::Anchor => false,
+            Self::Whole => a.name == b.name,
         }
     }
 
@@ -133,6 +138,8 @@ impl Fixing {
             Self::Weld => Strength::megapascals(410.0, ANY, 246.0),
             // Sol : estimation du projet.
             Self::Anchor => Strength::megapascals(0.1, 1.0, 0.1),
+            // Limitée par le matériau seul.
+            Self::Whole => Strength::megapascals(ANY, ANY, ANY),
         }
     }
 

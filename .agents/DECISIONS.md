@@ -28,6 +28,7 @@
 | [ADR 0025 — Un solveur d'ondes commun](design/adr/0025-scalar-waves.md) | Acceptée |
 | [ADR 0027 — La lumière par l'optique géométrique](design/adr/0027-geometrical-optics.md) | Acceptée |
 | [ADR 0026 — Frottement dans la résolution du solide déformable](design/adr/0026-friction-in-the-solve.md) | Option 4 retenue ; phase 1 faite, cible à 10 % atteinte (98,6 %) |
+| [ADR 0028 — Le son calculé par les vibrations des corps](design/adr/0028-impact-sound.md) | Acceptée |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

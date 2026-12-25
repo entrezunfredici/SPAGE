@@ -12,6 +12,7 @@ physics-dynamics.workspace = true
 physics-structures = { path = "../../crates/physics-structures" }
 physics-deformable = { path = "../../crates/physics-deformable" }
 physics-optics = { path = "../../crates/physics-optics" }
+physics-acoustics = { path = "../../crates/physics-acoustics" }
 physics-coupling = { path = "../../crates/physics-coupling" }
 glam.workspace = true
 wgpu = "30"
@@ -19,6 +20,7 @@ winit = "0.30"
 pollster = "1"
 bytemuck = "1"
 png = "0.18"
+cpal = "0.18"
 
 [lints]
 workspace = true

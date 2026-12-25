@@ -59,6 +59,26 @@ Ténacités lues : béton `0,2 à 1,4` (milieu retenu), acier `50` (nuance 4340)
 
 Limites : la répartition réelle de la contrainte n'est pas toujours une flexion uniforme (le facteur `6` varie) ; l'énergie n'est pas retirée du mouvement, la découpe n'en créant pas ; les métaux très mous (plomb, étain) deviennent presque incassables faute de modèle de pliage.
 
+## Matière continue : objets creux et percés
+
+La méthode des coupes demande des pièces **convexes**. Un objet creux ou percé est donc fait de plusieurs morceaux convexes, liés par une fixation propre, la **matière** (`Fixing::Whole`) :
+
+- **Résistance** : celle du matériau. Le seuil d'énergie `max(1, √(6 l A / V))` s'applique, `V` étant le volume des deux morceaux liés.
+- **Perçage** (`Structures::carve`) : différence exacte entre polyèdres convexes. Les morceaux se touchent face contre face ; la section d'une liaison est la partie commune des deux faces. La masse retirée est celle du volume percé. Les autres fixations sont partagées entre les morceaux qu'elles touchent encore.
+- **Section entière** : les morceaux n'existent que pour le calcul. Quand une coupe d'un morceau dépasse son seuil, elle est vérifiée sur tous les morceaux que le plan coupe **et** que la matière relie dans ce plan. Forces et moments sont sommés au centre commun :
+
+```text
+A = Σ Aᵢ        c = Σ Aᵢ cᵢ / A
+F = Σ Fᵢ        M = Σ (Mᵢ + (cᵢ - c) × Fᵢ)
+I = Σ (Iᵢ + Aᵢ dᵢ²)        dᵢ : distance de cᵢ à l'axe passant par c
+```
+
+  La pièce ne se fend que si ce taux dépasse aussi 1. Sans cela, une tranche de 3 mm laissée entre deux trous était calculée comme une lame isolée (jusqu'à 240 fois sa limite). `Aᵢ` et `Iᵢ` sont ceux du rectangle équivalent de chaque morceau. Deux bandes séparées par un trou ne sont pas réunies.
+
+Limites : **pas de concentration de contrainte** au bord d'un trou ni dans un angle rentrant (une théorie élastique donne 3 fois la contrainte moyenne au bord d'un trou rond dans une plaque tendue, Kirsch 1898, cité de mémoire) ; les morceaux autour d'un trou forment une **boucle**, donc la répartition des efforts est approchée ; un trou rond a 8 côtés ; une pellicule de moins de `1 mm` part avec le trou ; `64` morceaux au plus par objet ; une sphère ne se perce pas.
+
+Vérifié par `tests/carving.rs` : volume et masse après perçage, poutre en deux moitiés qui porte comme une poutre d'un bloc puis cède une fois percée, tranches minces qui ne se fissurent pas seules.
+
 ## Taux de travail d'une section rectangulaire
 
 | Symbole | Grandeur | Unité SI |
@@ -131,6 +151,7 @@ Mercure, francium et astate sont absents (liquide ou données incertaines). Gall
 
 | Fixation | Valeur | Origine |
 | --- | --- | --- |
+| Matière | résistance du matériau | objets creux ou percés, voir plus haut ; ne se choisit pas à la pose |
 | Colle | 0,7 / 0,7 MPa | seuil minimal cité pour un adhésif ; les colles courantes sont plus fortes |
 | Clous ou vis | 0,5 / 1,0 MPa | **estimation** |
 | Boulons | 8 / 4,8 MPa | boulons 8.8 (800 MPa) occupant **1 % de la section** (hypothèse) ; cisaillement 0,6 |
@@ -155,7 +176,7 @@ Chaque liaison est limitée par le plus faible des matériaux joints.
 - Un corps libre fait de plusieurs pièces n'a pas de calcul d'efforts pour ses appuis au sol autre que les contacts du moteur.
 - Coût mesuré (réglages du jeu, 27–28 novembre 2026) : `1 ms` par pas pour 20 pièces liées, `3 ms` pour 40, `8 ms` pour 80.
 
-**Module** — `crates/physics-structures` (`fracture.rs` pour la méthode des coupes). Implémenté.
+**Module** — `crates/physics-structures` (`fracture.rs` pour la méthode des coupes, `carve.rs` pour le perçage). Implémenté.
 
 ## Sources
 
@@ -169,5 +190,7 @@ Consultées le 28 novembre 2026.
 - Wikipédia : [ténacité](https://en.wikipedia.org/wiki/Fracture_toughness) (tableau des `K_Ic`), [mécanique de la rupture](https://en.wikipedia.org/wiki/Fracture_mechanics) (`G = K²/E` en contrainte plane).
 
 La condition d'énergie combine ces relations avec l'énergie élastique d'une poutre, appliquée sans source consultée ; ce n'est pas un modèle publié tel quel.
+
+Découpe de polygones pour la section commune : Sutherland et Hodgman (1974), *Reentrant polygon clipping*, **cité de mémoire, non consulté**.
 
 La méthode des raideurs et les formules de section sont des résultats classiques de résistance des matériaux, appliqués sans source consultée et vérifiés par des cas de statique.

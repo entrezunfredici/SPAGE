@@ -20,6 +20,7 @@ pub enum Choice {
     Stress,
     Eco,
     Live,
+    Sound,
     SaveScenario,
     SaveReplay,
     /// Voir les sauvegardes.
@@ -101,6 +102,7 @@ impl Menu {
                 Choice::Stress,
                 Choice::Eco,
                 Choice::Live,
+                Choice::Sound,
                 Choice::SaveScenario,
                 Choice::SaveReplay,
                 Choice::Browse,
@@ -155,6 +157,11 @@ impl Menu {
                 settings.live = !settings.live;
                 Outcome::Stay
             }
+            Choice::Sound => {
+                let level = i32::from(settings.sound) + notches;
+                settings.sound = level.clamp(0, i32::from(Settings::LOUDEST)) as u8;
+                Outcome::Stay
+            }
             Choice::Eco => {
                 settings.eco = !settings.eco;
                 Outcome::Eco
@@ -177,9 +184,16 @@ impl Menu {
                 settings.precision = Precision::new(1);
                 Outcome::Precision
             }
-            Choice::Precision | Choice::Help | Choice::Stress | Choice::Eco | Choice::Live => {
-                self.adjust(1, settings)
+            Choice::Sound if settings.sound == Settings::LOUDEST => {
+                settings.sound = 0;
+                Outcome::Stay
             }
+            Choice::Precision
+            | Choice::Help
+            | Choice::Stress
+            | Choice::Eco
+            | Choice::Live
+            | Choice::Sound => self.adjust(1, settings),
             Choice::Resume => Outcome::Resume,
             Choice::Home => Outcome::Home,
             Choice::Quit => Outcome::Quit,
@@ -217,6 +231,8 @@ impl Menu {
                 }
                 Choice::Eco => format!("MODE ECO: {}", yes(settings.eco)),
                 Choice::Live => format!("LUMIERE EN DIRECT: {}", yes(settings.live)),
+                Choice::Sound if settings.sound == 0 => "SON: COUPE".to_string(),
+                Choice::Sound => format!("SON: {}/{}", settings.sound, Settings::LOUDEST),
                 Choice::SaveScenario => "SAUVEGARDER LE SCENARIO DE DEPART".to_string(),
                 Choice::SaveReplay => "SAUVEGARDER LE REPLAY".to_string(),
                 Choice::Browse => "OUVRIR UNE SAUVEGARDE".to_string(),
@@ -245,6 +261,9 @@ impl Menu {
             Choice::Live => {
                 lines.push("VRAIES OMBRES ET REFLETS, UN PEU DE GRAIN".into());
                 lines.push("DEMANDE BEAUCOUP A LA CARTE GRAPHIQUE".into());
+            }
+            Choice::Sound => {
+                lines.push("CHOCS ET CASSURES, AU JEU SEULEMENT".into());
             }
             Choice::Eco => {
                 lines.push("MOINS DE CALCUL POUR LES TAS DE DEBRIS".into());
@@ -317,6 +336,22 @@ mod tests {
         assert_eq!(menu.adjust(1, &mut settings), Outcome::Stay);
         assert_eq!(menu.activate(&mut settings), Outcome::Precision);
         assert_eq!(settings.precision.level(), 1);
+    }
+
+    #[test]
+    fn the_volume_stays_in_range_and_wraps_on_enter() {
+        let mut settings = Settings::default();
+        let mut menu = Menu::new(Page::Settings);
+        menu.move_by(5);
+        for _ in 0..9 {
+            menu.adjust(1, &mut settings);
+        }
+        assert_eq!(settings.sound, Settings::LOUDEST);
+        menu.activate(&mut settings);
+        assert_eq!(settings.sound, 0);
+        menu.adjust(-1, &mut settings);
+        assert_eq!(settings.sound, 0);
+        assert!(menu.lines(&settings).iter().any(|l| l == "> SON: COUPE"));
     }
 
     #[test]

@@ -220,3 +220,19 @@ fn a_stack_falling_asleep_keeps_the_balance() {
     assert!(b.sleep <= 0.0 && b.sleep.abs() <= 1e-6, "{b:?}");
     assert!(b.residual.abs() <= 1e-6, "{b:?}");
 }
+
+/// Un cube qui remonte en recouvrant encore le sol : l'écarter vers le haut ne crée
+/// pas d'énergie, la hauteur gagnée est prise sur sa vitesse.
+#[test]
+fn pushing_an_overlap_apart_creates_no_energy() {
+    let (mut simulation, id) = one(DVec3::new(0.0, 0.0, 0.18), DVec3::Z, cube(0.0));
+    simulation
+        .add_static(Position(DVec3::ZERO), floor(0.0))
+        .unwrap();
+    let b = run(&mut simulation, 1);
+    let state = simulation.body(id).unwrap();
+    assert!((state.position().0.z - 0.2).abs() <= 1e-6, "resté enfoncé");
+    // `m g × 1,2 cm` environ, avant la correction : 1,2 J.
+    assert!(b.total.abs() <= 1e-9, "{b:?}");
+    assert!(state.velocity().0.z > 0.0);
+}

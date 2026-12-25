@@ -12,7 +12,11 @@ use engine_core::{
 };
 
 use crate::analysis::{Factors, solve_kept};
-use crate::fracture::{Cut, Detail, Motion, STRESSED, Spread, cuts, ratios, shatter};
+use crate::carve::{Section, Side, footprint, seam, sides, subtract};
+use crate::fracture::{
+    Cut, Detail, Motion, STRESSED, Spread, carried, cut_at, cuts, energy_threshold, ratios,
+    section, shatter,
+};
 use crate::{Effort, Fixing, Link, Load, Material, utilization};
 
 /// Identifiant d'une pièce, jamais réutilisé.
@@ -130,6 +134,18 @@ pub struct Fracture {
     pub utilization: f64,
 }
 
+/// Résultat d'un perçage.
+#[derive(Debug, Clone)]
+pub enum Carved {
+    /// L'outil ne touche pas la pièce.
+    Nothing,
+    /// La pièce aurait trop de morceaux ([`Structures::MOST_PIECES`]) : rien n'a
+    /// changé.
+    TooMany,
+    /// Morceaux entamés, chacun avec ce qui le remplace.
+    Done(Vec<(PartId, Vec<Fragment>)>),
+}
+
 /// Ce qui a cédé pendant un pas.
 #[derive(Debug, Clone, Default)]
 pub struct Report {
@@ -217,6 +233,30 @@ struct Piece {
 }
 
 impl Piece {
+    fn new(
+        shape: Arc<dyn Shape>,
+        material: &'static Material,
+        mass: f64,
+        vertices: Vec<DVec3>,
+    ) -> Self {
+        Self {
+            shape,
+            material,
+            mass,
+            offset: DVec3::ZERO,
+            rotation: DQuat::IDENTITY,
+            // Donné par le regroupement.
+            body: None,
+            resting: BTreeMap::new(),
+            current: BTreeMap::new(),
+            impacts: BTreeMap::new(),
+            cuts: cuts(&vertices, Detail::STANDARD, &material.cleavage()),
+            fine: OnceLock::new(),
+            vertices,
+            section: None,
+        }
+    }
+
     /// Plan de ce rang : les ordinaires, puis les fins.
     fn cut(&self, rank: usize) -> Option<&Cut> {
         self.cuts.get(rank).or_else(|| {
@@ -237,7 +277,11 @@ impl Piece {
 /// Efforts d'un ensemble : ses liaisons actives et son mouvement.
 struct Analysis {
     joints: Vec<usize>,
+    /// Les mêmes, placées dans le monde.
+    links: Vec<Link>,
     efforts: Vec<Effort>,
+    /// Par pièce, rangs (dans `links`) des liaisons qui la touchent, croissants.
+    around: Vec<Vec<usize>>,
     /// Centre, accélération, accélération et vitesse angulaires ; `None` ancré.
     motion: Option<(DVec3, DVec3, DVec3, DVec3)>,
 }
@@ -252,6 +296,28 @@ struct Joint {
     axes: [DVec3; 3],
     half: [f64; 2],
     utilization: f64,
+}
+
+impl Joint {
+    /// Liaison dont la section est donnée dans le monde.
+    fn new(
+        part: PartId,
+        support: Support,
+        fixing: Fixing,
+        section: &Section,
+        state: &State,
+    ) -> Self {
+        let back = state.orientation.inverse();
+        Self {
+            part,
+            support,
+            fixing,
+            center: back * (section.center - state.position),
+            axes: section.axes.map(|axis| back * axis),
+            half: section.half,
+            utilization: 0.0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -308,6 +374,14 @@ fn inertia(piece: &Piece, orientation: DQuat) -> DMat3 {
 fn parallel(mass: f64, arm: DVec3) -> DMat3 {
     let outer = DMat3::from_cols(arm * arm.x, arm * arm.y, arm * arm.z);
     (DMat3::IDENTITY * arm.length_squared() - outer) * mass
+}
+
+/// Sommets d'une pièce dans le monde.
+fn placed(vertices: &[DVec3], state: &State) -> Vec<DVec3> {
+    vertices
+        .iter()
+        .map(|&v| state.position + state.orientation * v)
+        .collect()
 }
 
 /// Étendue des sommets d'une face dans la base `(u, v)`.
@@ -404,6 +478,11 @@ impl Structures {
     /// Corps de la simulation qui porte la pièce (avec le reste de son ensemble).
     pub fn body(&self, id: PartId) -> Option<BodyId> {
         self.pieces.get(&id)?.body
+    }
+
+    /// Pièce de ce rang dans ce corps, comme les contacts la désignent.
+    pub fn part_at(&self, body: BodyId, rank: usize) -> Option<PartId> {
+        self.assemblies.get(&body)?.parts.get(rank).copied()
     }
 
     /// Vrai si la pièce dort avec son ensemble.
@@ -598,6 +677,240 @@ impl Structures {
         self.add_each(simulation, placed, &contacts)
     }
 
+    /// Pose une pièce faite de plusieurs morceaux convexes d'une même matière,
+    /// soudés par elle ([`Fixing::Whole`]) là où ils se touchent face contre
+    /// face. Chaque contact donne le rang du morceau concerné.
+    pub fn add_whole(
+        &mut self,
+        simulation: &mut Simulation,
+        parts: Vec<Placed>,
+        contacts: &[(usize, Touch, Fixing)],
+    ) -> Result<Vec<PartId>, SimulationError> {
+        let mut ids = Vec::new();
+        for (rank, part) in parts.into_iter().enumerate() {
+            let own: Vec<_> = contacts
+                .iter()
+                .filter(|contact| contact.0 == rank)
+                .map(|&(_, touch, fixing)| (touch, fixing))
+                .collect();
+            ids.push(self.add_each(simulation, part, &own)?);
+        }
+        if ids.len() > 1 {
+            let states = self.gather(simulation, &ids);
+            for (rank, &id) in ids.iter().enumerate() {
+                self.sew(&[id], &ids[..rank], &states);
+            }
+            self.regroup(simulation, states)?;
+        }
+        Ok(ids)
+    }
+
+    /// États de ces pièces et de toutes celles qui bougent avec elles.
+    fn gather(&self, simulation: &Simulation, ids: &[PartId]) -> BTreeMap<PartId, State> {
+        ids.iter()
+            .flat_map(|&id| self.group(id))
+            .filter_map(|id| Some((id, self.state(simulation, id)?)))
+            .collect()
+    }
+
+    /// Défait les corps de ces pièces et les refait d'après leurs liaisons.
+    fn regroup(
+        &mut self,
+        simulation: &mut Simulation,
+        states: BTreeMap<PartId, State>,
+    ) -> Result<(), SimulationError> {
+        let bodies: BTreeSet<BodyId> = states
+            .keys()
+            .filter_map(|id| self.pieces.get(id)?.body)
+            .collect();
+        for body in bodies {
+            simulation.remove_body(body);
+            self.assemblies.remove(&body);
+        }
+        self.rebuild(simulation, states)
+    }
+
+    /// Les morceaux de la même pièce que celui-ci, lui compris : ceux que la
+    /// matière relie encore. Dans l'ordre des identifiants.
+    pub fn whole(&self, id: PartId) -> Vec<PartId> {
+        let mut found = vec![id];
+        let mut index = 0;
+        while index < found.len() {
+            let current = found[index];
+            for joint in self.joints.iter().filter(|j| j.fixing == Fixing::Whole) {
+                let Support::Part(other) = joint.support else {
+                    continue;
+                };
+                let next = match (joint.part == current, other == current) {
+                    (true, _) => other,
+                    (_, true) => joint.part,
+                    _ => continue,
+                };
+                if !found.contains(&next) {
+                    found.push(next);
+                }
+            }
+            index += 1;
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// Morceaux au plus d'une pièce percée : le calcul des efforts croît comme
+    /// le cube de leur nombre.
+    pub const MOST_PIECES: usize = 64;
+
+    /// Faux pour une pièce sans sommets (une sphère), qu'on ne sait pas percer.
+    pub fn carvable(&self, id: PartId) -> bool {
+        self.pieces
+            .get(&id)
+            .is_some_and(|piece| !piece.vertices.is_empty())
+    }
+
+    /// Enlève d'une pièce (tous ses morceaux) la matière contenue dans des
+    /// polyèdres convexes, donnés par leurs sommets dans le monde. Ce qui n'est
+    /// plus relié se sépare ; chaque fixation est partagée entre les morceaux qui
+    /// la touchent encore.
+    pub fn carve(
+        &mut self,
+        simulation: &mut Simulation,
+        id: PartId,
+        tools: &[Vec<DVec3>],
+    ) -> Result<Carved, SimulationError> {
+        let whole = self.whole(id);
+        let mut states = self.gather(simulation, &[id]);
+        let mut cut: Vec<(PartId, Vec<Vec<DVec3>>)> = Vec::new();
+        for &part in &whole {
+            let (Some(piece), Some(state)) = (self.pieces.get(&part), states.get(&part)) else {
+                continue;
+            };
+            let mut solids = vec![placed(&piece.vertices, state)];
+            let mut touched = false;
+            for tool in tools {
+                solids = solids
+                    .into_iter()
+                    .flat_map(|solid| match subtract(&solid, tool) {
+                        Some(left) => {
+                            touched = true;
+                            left
+                        }
+                        None => vec![solid],
+                    })
+                    .collect();
+            }
+            if touched {
+                cut.push((part, solids));
+            }
+        }
+        if cut.is_empty() {
+            return Ok(Carved::Nothing);
+        }
+        let added: usize = cut.iter().map(|(_, solids)| solids.len()).sum();
+        if whole.len() - cut.len() + added > Self::MOST_PIECES {
+            return Ok(Carved::TooMany);
+        }
+
+        // Les corps d'abord : les pièces entamées vont disparaître.
+        let bodies: BTreeSet<BodyId> = states
+            .keys()
+            .filter_map(|id| self.pieces.get(id)?.body)
+            .collect();
+        let mut done = Vec::new();
+        for (part, solids) in cut {
+            let (Some(state), Some(piece)) = (states.remove(&part), self.pieces.remove(&part))
+            else {
+                continue;
+            };
+            let back = state.orientation.inverse();
+            let mut fragments = Vec::new();
+            for solid in solids {
+                let local: Vec<DVec3> =
+                    solid.iter().map(|&p| back * (p - state.position)).collect();
+                let hull = ConvexHull::new(local.clone())?;
+                let Some(volume) = hull.volume() else {
+                    continue;
+                };
+                let (shift, new) = (hull.center_offset(), PartId(self.next));
+                self.next += 1;
+                let vertices: Vec<DVec3> = local.iter().map(|&p| p - shift).collect();
+                let arm = state.orientation * shift;
+                states.insert(
+                    new,
+                    State {
+                        position: state.position + arm,
+                        velocity: state.velocity + state.angular.cross(arm),
+                        ..state
+                    },
+                );
+                let mass = volume * piece.material.density;
+                self.pieces.insert(
+                    new,
+                    Piece::new(Arc::new(hull), piece.material, mass, vertices.clone()),
+                );
+                fragments.push(Fragment {
+                    id: new,
+                    vertices,
+                    volume,
+                });
+            }
+            let ids: Vec<PartId> = fragments.iter().map(|f| f.id).collect();
+            let neighbours = self.unseam(part);
+            self.sew(&ids, &neighbours, &states);
+            for (rank, &new) in ids.iter().enumerate() {
+                self.sew(&[new], &ids[..rank], &states);
+            }
+            self.share_joints(part, &state, &ids, &states);
+            done.push((part, fragments));
+        }
+        for body in bodies {
+            simulation.remove_body(body);
+            self.assemblies.remove(&body);
+        }
+        self.rebuild(simulation, states)?;
+        Ok(Carved::Done(done))
+    }
+
+    /// Partage les fixations d'une pièce disparue entre ses morceaux.
+    fn share_joints(
+        &mut self,
+        id: PartId,
+        old: &State,
+        ids: &[PartId],
+        states: &BTreeMap<PartId, State>,
+    ) {
+        let concerned = |joint: &Joint| joint.part == id || joint.support == Support::Part(id);
+        let (shared, kept): (Vec<Joint>, _) = self.joints.iter().partition(|j| concerned(j));
+        self.joints = kept;
+        for joint in shared {
+            let mine = joint.part == id;
+            // La section est dans le repère de `joint.part`.
+            let Some(frame) = (if mine {
+                Some(old)
+            } else {
+                states.get(&joint.part)
+            }) else {
+                continue;
+            };
+            let section = Section {
+                center: frame.position + frame.orientation * joint.center,
+                axes: joint.axes.map(|axis| frame.orientation * axis),
+                half: joint.half,
+            };
+            for &new in ids {
+                let state = &states[&new];
+                let solid = placed(&self.pieces[&new].vertices, state);
+                let Some(part) = footprint(&solid, &section, mine) else {
+                    continue;
+                };
+                self.joints.push(if mine {
+                    Joint::new(new, joint.support, joint.fixing, &part, state)
+                } else {
+                    Joint::new(joint.part, Support::Part(new), joint.fixing, &part, frame)
+                });
+            }
+        }
+    }
+
     /// Comme [`Self::add`], avec une fixation propre à chaque contact. Une
     /// fixation que l'appui n'accepte pas laisse la pièce simplement posée.
     pub fn add_each(
@@ -661,26 +974,7 @@ impl Structures {
         let bodies: BTreeSet<BodyId> = gather.iter().filter_map(|p| self.pieces[p].body).collect();
         self.pieces.insert(
             id,
-            Piece {
-                shape: placed.shape,
-                material: placed.material,
-                mass: placed.mass,
-                offset: DVec3::ZERO,
-                rotation: DQuat::IDENTITY,
-                // Donné par le regroupement qui suit.
-                body: None,
-                resting: BTreeMap::new(),
-                current: BTreeMap::new(),
-                impacts: BTreeMap::new(),
-                cuts: cuts(
-                    &placed.vertices,
-                    Detail::STANDARD,
-                    &placed.material.cleavage(),
-                ),
-                fine: OnceLock::new(),
-                vertices: placed.vertices,
-                section: None,
-            },
+            Piece::new(placed.shape, placed.material, placed.mass, placed.vertices),
         );
         self.joints.extend(joints);
         for body in bodies {
@@ -972,7 +1266,6 @@ impl Structures {
             None => cut.sides.to_vec(),
         };
         let material = shards.unwrap_or(piece.material);
-        let cleavage = material.cleavage();
         let ids: Vec<PartId> = (self.next..).take(sides.len()).map(PartId).collect();
         self.next += ids.len() as u64;
         let mut fragments = Vec::new();
@@ -995,21 +1288,12 @@ impl Structures {
             });
             self.pieces.insert(
                 new,
-                Piece {
+                Piece::new(
                     shape,
                     material,
-                    mass: piece.mass * side.share,
-                    offset: DVec3::ZERO,
-                    rotation: DQuat::IDENTITY,
-                    body: None,
-                    resting: BTreeMap::new(),
-                    current: BTreeMap::new(),
-                    impacts: BTreeMap::new(),
-                    cuts: cuts(&side.vertices, Detail::STANDARD, &cleavage),
-                    fine: OnceLock::new(),
-                    vertices: side.vertices.clone(),
-                    section: None,
-                },
+                    piece.mass * side.share,
+                    side.vertices.clone(),
+                ),
             );
         }
 
@@ -1017,6 +1301,10 @@ impl Structures {
             self.joints
                 .retain(|joint| joint.part != id && joint.support != Support::Part(id));
         }
+        // Une matière continue suit les deux morceaux, pas seulement celui qui
+        // contient le milieu de la section.
+        let neighbours = self.unseam(id);
+        self.sew(&ids, &neighbours, states);
         for joint in &mut self.joints {
             if joint.part == id {
                 let index = usize::from(joint.center.dot(cut.normal) > cut.at);
@@ -1038,6 +1326,63 @@ impl Structures {
             material: piece.material,
             utilization: value,
         }))
+    }
+
+    /// Ôte les liaisons de matière d'une pièce ; retourne ses voisines.
+    fn unseam(&mut self, id: PartId) -> Vec<PartId> {
+        let mut neighbours = Vec::new();
+        self.joints.retain(|joint| {
+            let Support::Part(other) = joint.support else {
+                return true;
+            };
+            let far = match (joint.part == id, other == id) {
+                (true, _) => other,
+                (_, true) => joint.part,
+                _ => return true,
+            };
+            if joint.fixing == Fixing::Whole {
+                neighbours.push(far);
+            }
+            joint.fixing != Fixing::Whole
+        });
+        neighbours
+    }
+
+    /// Faces d'une pièce, dans le monde.
+    fn faces(&self, id: PartId, states: &BTreeMap<PartId, State>) -> Vec<Side> {
+        let (Some(piece), Some(state)) = (self.pieces.get(&id), states.get(&id)) else {
+            return Vec::new();
+        };
+        sides(&placed(&piece.vertices, state))
+    }
+
+    /// Lie par leur matière chacun de ces morceaux à chacun de ces voisins, là où
+    /// ils se touchent face contre face.
+    fn sew(&mut self, new: &[PartId], others: &[PartId], states: &BTreeMap<PartId, State>) {
+        if others.is_empty() {
+            return;
+        }
+        let far: Vec<_> = others
+            .iter()
+            .map(|&id| (id, self.faces(id, states)))
+            .collect();
+        for &id in new {
+            let Some(state) = states.get(&id) else {
+                continue;
+            };
+            let mine = self.faces(id, states);
+            for (other, theirs) in &far {
+                let whole = |id| self.pieces.get(id).map(|piece| piece.material.name);
+                if *other != id
+                    && whole(&id) == whole(other)
+                    && let Some(section) = seam(&mine, theirs)
+                {
+                    let support = Support::Part(*other);
+                    let joint = Joint::new(id, support, Fixing::Whole, &section, state);
+                    self.joints.push(joint);
+                }
+            }
+        }
     }
 
     /// Contacts du pas, rangés par pièce et par face, dans le repère de la pièce.
@@ -1158,7 +1503,8 @@ impl Structures {
                     self.pieces[&joint.part].material,
                     self.support_material(joint.support),
                 );
-                results.insert(j, utilization(effort, joint.half, &strength));
+                let value = utilization(effort, joint.half, &strength);
+                results.insert(j, value / self.toughness(joint));
             }
 
             // Sections intérieures de chaque pièce. Le lissage retient un moment
@@ -1181,6 +1527,19 @@ impl Structures {
                     for (value, other) in values.iter_mut().zip(confirmed) {
                         *value = value.min(other);
                     }
+                    // Un morceau soudé au reste d'un objet percé ne porte pas seul.
+                    if self.sewn(id) {
+                        for (rank, value) in values.iter_mut().enumerate() {
+                            let Some(cut) = piece.cut(rank).filter(|_| *value > 1.0) else {
+                                continue;
+                            };
+                            for (analysis, now) in [(&analysis, false), (&*now, true)] {
+                                let whole =
+                                    self.whole_ratio(assembly, &states, analysis, index, cut, now);
+                                *value = value.min(whole);
+                            }
+                        }
+                    }
                 }
                 let worst = values
                     .into_iter()
@@ -1199,6 +1558,17 @@ impl Structures {
                 piece.section = sections.get(id).copied();
             }
         }
+    }
+
+    /// Taux à atteindre pour qu'une liaison cède : 1, sauf dans la matière, où la
+    /// fissure doit aussi payer sa surface, comme dans une pièce d'un seul bloc.
+    fn toughness(&self, joint: &Joint) -> f64 {
+        let (Fixing::Whole, Support::Part(other)) = (joint.fixing, joint.support) else {
+            return 1.0;
+        };
+        let material = self.pieces[&joint.part].material;
+        let volume = (self.pieces[&joint.part].mass + self.pieces[&other].mass) / material.density;
+        energy_threshold(joint.half, volume, material.characteristic_length())
     }
 
     /// Liaison placée dans le monde, entre des pièces de cet ensemble.
@@ -1225,7 +1595,7 @@ impl Structures {
         &self,
         assembly: &Assembly,
         states: &[State],
-        mut joints: Vec<usize>,
+        joints: Vec<usize>,
         now: bool,
     ) -> Analysis {
         // Poids et contacts.
@@ -1255,29 +1625,38 @@ impl Structures {
         };
         // Un appui simple ne tire pas : on retire ceux qui devraient le faire
         // et on recalcule.
+        let (mut joints, mut links): (Vec<usize>, Vec<Link>) = joints
+            .into_iter()
+            .filter_map(|j| Some((j, self.link(assembly, states, j)?)))
+            .unzip();
         let efforts = loop {
-            let links: Vec<Link> = joints
-                .iter()
-                .filter_map(|&j| self.link(assembly, states, j))
-                .collect();
             let efforts = solve_kept(&mut assembly.factors.borrow_mut(), &loads, &links);
             let before = joints.len();
-            let lifting: Vec<usize> = joints
+            (joints, links) = joints
                 .iter()
+                .zip(&links)
                 .zip(&efforts)
-                .filter(|&(&j, effort)| {
-                    self.joints[j].fixing == Fixing::Resting && effort.normal > 0.0
+                .filter(|&((&j, _), effort)| {
+                    self.joints[j].fixing != Fixing::Resting || effort.normal <= 0.0
                 })
-                .map(|(&j, _)| j)
-                .collect();
-            joints.retain(|j| !lifting.contains(j));
+                .map(|((&j, &link), _)| (j, link))
+                .unzip();
             if joints.len() == before {
                 break efforts;
             }
         };
+        let mut around = vec![Vec::new(); assembly.parts.len()];
+        for (rank, link) in links.iter().enumerate() {
+            around[link.a].push(rank);
+            if let Some(b) = link.b.filter(|&b| b != link.a) {
+                around[b].push(rank);
+            }
+        }
         Analysis {
             joints,
+            links,
             efforts,
+            around,
             motion,
         }
     }
@@ -1291,47 +1670,8 @@ impl Structures {
         index: usize,
         now: bool,
     ) -> Vec<f64> {
-        let (id, state) = (assembly.parts[index], &states[index]);
-        let piece = &self.pieces[&id];
-        let back = state.orientation.inverse();
-        let mut actions: Vec<Spread> = piece.patches(now).map(Patch::spread).collect();
-        for (&j, effort) in analysis.joints.iter().zip(&analysis.efforts) {
-            let Some(found) = self.link(assembly, states, j) else {
-                continue;
-            };
-            let sign = if found.a == index {
-                1.0
-            } else if found.b == Some(index) {
-                -1.0
-            } else {
-                continue;
-            };
-            let point = back * (found.center - state.position);
-            // Étendue de la section fixée, selon les axes de la pièce.
-            let reach = (back * found.axes[0]).abs() * self.joints[j].half[0]
-                + (back * found.axes[1]).abs() * self.joints[j].half[1];
-            actions.push(Spread {
-                force: back * effort.force * sign,
-                couple: back * effort.moment * sign,
-                point,
-                low: point - reach,
-                high: point + reach,
-                foundation: false,
-            });
-        }
-        let (linear, angular, spin) = analysis.motion.map_or(
-            (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO),
-            |(center, linear, angular, spin)| {
-                let arm = state.position - center;
-                let here = linear + angular.cross(arm) + spin.cross(spin.cross(arm));
-                (here, angular, spin)
-            },
-        );
-        let local = Motion {
-            field: back * (self.gravity - linear),
-            angular: back * angular,
-            spin: back * spin,
-        };
+        let piece = &self.pieces[&assembly.parts[index]];
+        let (actions, local) = self.actions(assembly, states, analysis, index, now);
         let of = |cuts: &[Cut]| {
             ratios(
                 cuts,
@@ -1356,6 +1696,161 @@ impl Structures {
             values.extend(of(fine));
         }
         values
+    }
+
+    /// Vrai si la matière continue de l'autre côté d'une face de la pièce.
+    fn sewn(&self, id: PartId) -> bool {
+        self.joints.iter().any(|joint| {
+            joint.fixing == Fixing::Whole
+                && (joint.part == id || joint.support == Support::Part(id))
+        })
+    }
+
+    /// Taux de travail de la section **entière** de l'objet dans le plan d'une
+    /// coupe d'un de ses morceaux : celle de ce morceau et de tous ceux que le
+    /// plan coupe et que la matière relie dans ce plan. Les morceaux n'existent
+    /// que pour le calcul ; la matière, elle, travaille comme une seule poutre.
+    fn whole_ratio(
+        &self,
+        assembly: &Assembly,
+        states: &[State],
+        analysis: &Analysis,
+        index: usize,
+        cut: &Cut,
+        now: bool,
+    ) -> f64 {
+        let first = &states[index];
+        let normal = first.orientation * cut.normal;
+        let [u, v] = cut.basis.map(|axis| first.orientation * axis);
+        let at = normal.dot(first.position) + cut.at;
+        let seams: Vec<Link> = analysis
+            .joints
+            .iter()
+            .zip(&analysis.links)
+            .filter(|&(&j, _)| self.joints[j].fixing == Fixing::Whole)
+            .map(|(_, &link)| link)
+            .filter(|link| {
+                let reach = normal.dot(link.axes[0]).abs() * link.half[0]
+                    + normal.dot(link.axes[1]).abs() * link.half[1];
+                (normal.dot(link.center) - at).abs() < reach
+            })
+            .collect();
+
+        let (mut area, mut volume, mut held) = (0.0, 0.0, false);
+        let (mut force, mut moment) = (DVec3::ZERO, DVec3::ZERO);
+        let (mut first_moment, mut spread) = (DVec3::ZERO, [0.0; 2]);
+        let mut reached = vec![index];
+        let mut next = 0;
+        while let Some(&member) = reached.get(next) {
+            next += 1;
+            let (state, piece) = (&states[member], &self.pieces[&assembly.parts[member]]);
+            let back = state.orientation.inverse();
+            let Some(cut) = cut_at(
+                &piece.vertices,
+                back * normal,
+                [back * u, back * v],
+                at - normal.dot(state.position),
+            ) else {
+                continue;
+            };
+            let (actions, motion) = self.actions(assembly, states, analysis, member, now);
+            let effort = section(&cut, piece.mass, &motion, &actions);
+            // Sommes autour du centre du premier morceau, puis transport.
+            let middle = state.position + state.orientation * cut.middle - first.position;
+            let push = state.orientation * effort.force;
+            let own = 4.0 * cut.half[0] * cut.half[1];
+            force += push;
+            moment += state.orientation * effort.moment + middle.cross(push);
+            area += own;
+            first_moment += middle * own;
+            for (k, axis) in [u, v].into_iter().enumerate() {
+                spread[k] += own * (cut.half[k].powi(2) / 3.0 + middle.dot(axis).powi(2));
+            }
+            volume += piece.mass / piece.material.density;
+            held |= carried(&cut, &actions);
+            for link in &seams {
+                let far = match link.b {
+                    Some(b) if link.a == member => b,
+                    Some(b) if b == member => link.a,
+                    _ => continue,
+                };
+                if !reached.contains(&far) {
+                    reached.push(far);
+                }
+            }
+        }
+        if area <= 0.0 {
+            return f64::INFINITY;
+        }
+        let center = first_moment / area;
+        moment -= center.cross(force);
+        // Rectangle de mêmes moments quadratiques ; son aire diffère de la vraie
+        // si la section est creuse, d'où le facteur sur les efforts.
+        let half: [f64; 2] = std::array::from_fn(|k| {
+            let axis = [u, v][k];
+            (3.0 * (spread[k] / area - center.dot(axis).powi(2)).max(0.0)).sqrt()
+        });
+        let scale = 4.0 * half[0] * half[1] / area;
+        let hold = if held { 0.0 } else { scale };
+        let tension = force.dot(normal);
+        let effort = Effort {
+            normal: tension * scale,
+            shear: hold * (force - normal * tension).length(),
+            bending: [hold * moment.dot(u), hold * moment.dot(v)],
+            torsion: hold * moment.dot(normal),
+            force,
+            moment,
+        };
+        let material = self.pieces[&assembly.parts[index]].material;
+        let side = 0.5 * area.sqrt();
+        utilization(&effort, half, &material.strength)
+            / energy_threshold([side; 2], volume, material.characteristic_length())
+    }
+
+    /// Ce qui agit sur une pièce (contacts et liaisons) et son mouvement, dans
+    /// son repère.
+    fn actions(
+        &self,
+        assembly: &Assembly,
+        states: &[State],
+        analysis: &Analysis,
+        index: usize,
+        now: bool,
+    ) -> (Vec<Spread>, Motion) {
+        let (id, state) = (assembly.parts[index], &states[index]);
+        let piece = &self.pieces[&id];
+        let back = state.orientation.inverse();
+        let mut actions: Vec<Spread> = piece.patches(now).map(Patch::spread).collect();
+        for &rank in &analysis.around[index] {
+            let (found, effort) = (&analysis.links[rank], &analysis.efforts[rank]);
+            let sign = if found.a == index { 1.0 } else { -1.0 };
+            let point = back * (found.center - state.position);
+            // Étendue de la section fixée, selon les axes de la pièce.
+            let reach = (back * found.axes[0]).abs() * found.half[0]
+                + (back * found.axes[1]).abs() * found.half[1];
+            actions.push(Spread {
+                force: back * effort.force * sign,
+                couple: back * effort.moment * sign,
+                point,
+                low: point - reach,
+                high: point + reach,
+                foundation: false,
+            });
+        }
+        let (linear, angular, spin) = analysis.motion.map_or(
+            (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO),
+            |(center, linear, angular, spin)| {
+                let arm = state.position - center;
+                let here = linear + angular.cross(arm) + spin.cross(spin.cross(arm));
+                (here, angular, spin)
+            },
+        );
+        let local = Motion {
+            field: back * (self.gravity - linear),
+            angular: back * angular,
+            spin: back * spin,
+        };
+        (actions, local)
     }
 
     /// Corps libre : retire à chaque pièce sa masse fois son accélération, celle

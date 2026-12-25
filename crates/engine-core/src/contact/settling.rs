@@ -126,6 +126,8 @@ pub(super) fn settle(
             })
             .collect();
         let old = constraints.len();
+        // Impulsions des tours précédents, dont les rebonds sont déjà rendus.
+        let settled: Vec<(f64, DVec3)> = constraints.iter().map(|c| (c.push, c.drag)).collect();
         for (first, second) in candidates(items, solids, &boxes) {
             let (p, q) = (items[first], items[second]);
             let (a, b) = (p.body, q.body);
@@ -202,7 +204,7 @@ pub(super) fn settle(
             &mut constraints,
             tolerance,
             ITERATIONS,
-            old,
+            &settled,
         );
         // Position : chaque point finit au contact. Vitesse : un choc arrête
         // toute l'approche, puis rend la part élastique.
@@ -220,15 +222,16 @@ pub(super) fn settle(
                 &mut constraints,
                 Tolerance::ElasticOnly(&elastic, effort.iterations),
                 ITERATIONS,
-                old,
+                &settled,
             );
         }
         rebound(
             gaps.compute(),
             solids,
-            &mut constraints[old..],
+            &mut constraints,
             elastic,
             (ITERATIONS, effort.iterations),
+            &settled,
         );
         for ((total, s), (velocity, angular)) in bounced.iter_mut().zip(solids.iter()).zip(stopped)
         {

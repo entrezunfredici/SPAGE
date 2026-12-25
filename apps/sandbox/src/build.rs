@@ -4,7 +4,8 @@ use std::f64::consts::TAU;
 use std::sync::Arc;
 
 use engine_core::{
-    ConvexHull, Cuboid, Cylinder, DQuat, DVec3, Shape, SimulationError, Sphere, convex_triangles,
+    ConvexHull, Cuboid, Cylinder, DMat3, DQuat, DVec3, Shape, SimulationError, Sphere,
+    convex_triangles,
 };
 use physics_structures::{Family, MATERIALS, Material};
 
@@ -128,14 +129,25 @@ impl Mode {
 
 /// Tout ce qu'il faut pour créer et dessiner une forme.
 pub struct Model {
+    /// Enveloppe : la forme elle-même si elle est convexe.
     pub shape: Arc<dyn Shape>,
     pub mesh: Mesh,
     /// Échelle appliquée au maillage unité.
     pub scale: DVec3,
-    pub hitbox: Hitbox,
     /// Volume de matière en m³.
     pub volume: f64,
-    /// Sommets relatifs au centre, pour que la pièce puisse se fendre ; vide
+    /// Un seul morceau, sauf pour un contour creux.
+    pub parts: Vec<Solid>,
+}
+
+/// Morceau convexe d'un modèle.
+pub struct Solid {
+    pub shape: Arc<dyn Shape>,
+    /// Centre du morceau, depuis celui du modèle.
+    pub center: DVec3,
+    pub hitbox: Hitbox,
+    pub volume: f64,
+    /// Sommets relatifs au centre du morceau, pour qu'il puisse se fendre ; vide
     /// pour une sphère.
     pub vertices: Vec<DVec3>,
 }
@@ -150,20 +162,45 @@ fn ring(sides: u32, radius: f64, z: f64) -> impl Iterator<Item = DVec3> {
 
 /// Modèle d'un contour épaissi, de dimensions hors tout `size`.
 fn extruded(outline: Outline, size: DVec3) -> Result<Model, SimulationError> {
-    let mut vertices = outline.points(size);
-    let shape = ConvexHull::new(vertices.clone())?;
-    // La forme est recentrée sur son centre de masse.
-    for vertex in &mut vertices {
-        *vertex -= shape.center_offset();
-    }
+    let solids = outline.solids(size);
+    let parts = solids
+        .iter()
+        .map(|points| {
+            let shape = ConvexHull::new(points.clone())?;
+            let center = shape.center_offset();
+            let vertices: Vec<DVec3> = points.iter().map(|&p| p - center).collect();
+            Ok(Solid {
+                center,
+                hitbox: Hitbox::triangles(&convex_triangles(&vertices)),
+                volume: shape.volume().unwrap_or(0.0),
+                shape: Arc::new(shape),
+                vertices,
+            })
+        })
+        .collect::<Result<Vec<_>, SimulationError>>()?;
+    let shape: Arc<dyn Shape> = match &parts[..] {
+        [only] => only.shape.clone(),
+        _ => Arc::new(Envelope(solids.concat())),
+    };
     Ok(Model {
+        shape,
         mesh: Mesh::Custom(outline),
         scale: size,
-        hitbox: Hitbox::triangles(&convex_triangles(&vertices)),
-        volume: shape.volume().unwrap_or(0.0),
-        shape: Arc::new(shape),
-        vertices,
+        volume: parts.iter().map(|part| part.volume).sum(),
+        parts,
     })
+}
+
+/// Enveloppe convexe de points **sans** les recentrer : elle sert à placer une
+/// forme creuse, pas à la simuler.
+#[derive(Debug)]
+struct Envelope(Vec<DVec3>);
+
+impl Shape for Envelope {
+    fn support(&self, direction: DVec3) -> Option<DVec3> {
+        let points = self.0.iter().copied();
+        points.max_by(|a, b| a.dot(direction).total_cmp(&b.dot(direction)))
+    }
 }
 
 /// Construit un modèle ; pour la forme sur mesure, avec le contour par défaut
@@ -245,17 +282,26 @@ pub fn model(form: Form, size: DVec3, sides: u32) -> Result<Model, SimulationErr
         }
     };
     Ok(Model {
-        shape,
+        shape: shape.clone(),
         mesh,
         scale,
-        hitbox,
         volume,
-        vertices,
+        parts: vec![Solid {
+            shape,
+            center: DVec3::ZERO,
+            hitbox,
+            volume,
+            vertices,
+        }],
     })
 }
 
 /// Angle d'un cran de molette : 15 degrés.
 const TURN: f64 = TAU / 24.0;
+
+/// Côtés d'un trou rond. Chacun ajoute un morceau à l'objet percé, et leur nombre
+/// est limité.
+const ROUND_HOLE: u32 = 8;
 
 /// Pas de réglage des dimensions et de la grille, en mètres.
 const STEP: f64 = 0.1;
@@ -385,18 +431,65 @@ impl Brush {
         }
     }
 
+    /// L'outil qui perce un trou de cette forme : sommets de polyèdres convexes
+    /// autour de son centre. Un cylindre laisse passer une tige du même
+    /// diamètre. `None` pour une sphère : ses faces seraient trop nombreuses.
+    pub fn tool(&self) -> Option<Vec<Vec<DVec3>>> {
+        if self.form == Form::Cylinder {
+            // Côtés tangents au cylindre, et non dessinés dedans.
+            let half = self.size * 0.5;
+            let radius = half.x / (0.5 * TAU / f64::from(ROUND_HOLE)).cos();
+            let rings = [-half.z, half.z].map(|z| ring(ROUND_HOLE, radius, z));
+            return Some(vec![rings.into_iter().flatten().collect()]);
+        }
+        let model = self.model().ok()?;
+        let tool: Vec<Vec<DVec3>> = model
+            .parts
+            .iter()
+            .map(|part| part.vertices.iter().map(|&v| part.center + v).collect())
+            .collect();
+        tool.iter().all(|points| points.len() >= 4).then_some(tool)
+    }
+
+    /// Orientation du trou percé dans une face : la hauteur de la forme entre dans
+    /// la matière ; sur un mur, sa largeur reste horizontale.
+    pub fn drilling(&self, normal: DVec3) -> DQuat {
+        let across = DVec3::Z.cross(normal);
+        let right = if across.length() > 1e-6 {
+            across.normalize()
+        } else {
+            DVec3::X
+        };
+        let frame = DMat3::from_cols(right, normal.cross(right), normal);
+        DQuat::from_mat3(&frame).normalize() * self.orientation()
+    }
+
+    /// Centre du trou : la forme part de la surface et s'enfonce de toute sa
+    /// hauteur. Son dessus dépasse de 2 mm, pour ne pas laisser de pellicule.
+    pub fn sunk(&self, tool: &[Vec<DVec3>], turn: DQuat, point: DVec3, normal: DVec3) -> DVec3 {
+        let anchor = self.snapped(point, normal);
+        let heights = tool.iter().flatten().map(|&v| (turn * v).dot(normal));
+        let top = heights.fold(f64::NEG_INFINITY, f64::max);
+        anchor - normal * (top - 2e-3)
+    }
+
+    /// Point de la surface, ramené à la grille si elle est active.
+    fn snapped(&self, point: DVec3, normal: DVec3) -> DVec3 {
+        if !self.snap {
+            return point;
+        }
+        let rounded = (point / STEP).round() * STEP;
+        // Rester sur la surface après l'arrondi.
+        rounded - normal * normal.dot(rounded - point)
+    }
+
     pub fn mass(&self, volume: f64) -> f64 {
         self.material.density * volume
     }
 
     /// Centre où poser la forme contre la surface visée.
     pub fn center(&self, shape: &dyn Shape, point: DVec3, normal: DVec3) -> DVec3 {
-        let mut anchor = point;
-        if self.snap {
-            let rounded = (point / STEP).round() * STEP;
-            // Rester sur la surface après l'arrondi.
-            anchor = rounded - normal * normal.dot(rounded - point);
-        }
+        let anchor = self.snapped(point, normal);
         // Étendue de la forme du côté de la surface.
         let towards = self.orientation().inverse() * -normal;
         let reach = shape
@@ -439,14 +532,63 @@ mod tests {
         };
         let model = brush.model().unwrap();
         assert!((model.volume - 0.6 * 1.2 / 2.0 * 0.05).abs() <= 1e-12);
-        let low = (model.vertices.iter()).fold(DVec3::INFINITY, |low, &v| low.min(v));
+        let low = (model.parts[0].vertices.iter()).fold(DVec3::INFINITY, |low, &v| low.min(v));
         assert!(
             (low - DVec3::new(-0.2, -0.4, -0.025)).length() <= 1e-12,
             "{low}"
         );
         // Visée : la face du dessus est à la bonne hauteur.
-        let (distance, normal) = model.hitbox.hit(DVec3::Z, -DVec3::Z).unwrap();
+        let (distance, normal) = model.parts[0].hitbox.hit(DVec3::Z, -DVec3::Z).unwrap();
         assert!((distance - 0.975).abs() <= 1e-12 && (normal - DVec3::Z).length() <= 1e-12);
+    }
+
+    #[test]
+    fn a_hollow_shape_is_balanced_around_its_center() {
+        // Un L : 6 × 2 cases en bas, 2 × 6 au-dessus.
+        let nodes = [(0, 0), (6, 0), (6, 2), (2, 2), (2, 8), (0, 8)];
+        let brush = Brush {
+            form: Form::Custom,
+            outline: Outline::new(&nodes).unwrap(),
+            size: DVec3::new(0.6, 0.8, 0.1),
+            ..Brush::default()
+        };
+        let model = brush.model().unwrap();
+        assert_eq!(model.parts.len(), 2);
+        assert!((model.volume - 0.24 * 0.1).abs() <= 1e-12);
+        let sum: DVec3 = model.parts.iter().map(|p| p.center * p.volume).sum();
+        assert!(sum.length() <= 1e-12, "{sum}");
+        // Posé debout ou à plat, il touche la surface par son enveloppe.
+        let top = model.shape.support(DVec3::Y).unwrap().y;
+        let low = model.shape.support(-DVec3::Y).unwrap().y;
+        assert!((top - low - 0.8).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn a_drill_enters_the_surface_by_its_height() {
+        let brush = Brush {
+            form: Form::Cylinder,
+            size: DVec3::new(0.2, 0.2, 0.3),
+            snap: false,
+            ..Brush::default()
+        };
+        let tool = brush.tool().unwrap();
+        for normal in [DVec3::Z, -DVec3::Z, DVec3::X, -DVec3::Y] {
+            let point = DVec3::new(1.0, 2.0, 3.0);
+            let turn = brush.drilling(normal);
+            let center = brush.sunk(&tool, turn, point, normal);
+            let depths = tool[0]
+                .iter()
+                .map(|&v| (center + turn * v - point).dot(normal));
+            let (low, high) = depths.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), d| {
+                (a.min(d), b.max(d))
+            });
+            assert!((low + 0.298).abs() <= 1e-12 && (high - 0.002).abs() <= 1e-12);
+        }
+        let ball = Brush {
+            form: Form::Sphere,
+            ..brush
+        };
+        assert!(ball.tool().is_none());
     }
 
     #[test]
@@ -494,7 +636,7 @@ mod tests {
         brush.adjust(Mode::TurnZ, 1);
         let model = brush.model().unwrap();
         let center = brush.center(model.shape.as_ref(), DVec3::ZERO, DVec3::Z);
-        let lowest = model
+        let lowest = model.parts[0]
             .vertices
             .iter()
             .map(|&v| (center + brush.orientation() * v).z)

@@ -125,9 +125,13 @@ pub struct Settings {
     pub eco: bool,
     /// Lumière en direct (`live.rs`) à la place de l'affichage ordinaire.
     pub live: bool,
+    /// Volume du son, de 0 (coupé) à [`Self::LOUDEST`].
+    pub sound: u8,
 }
 
 impl Settings {
+    pub const LOUDEST: u8 = 5;
+
     /// Le mode éco agit : au jeu seulement, le laboratoire reste exact.
     pub fn eco_active(&self) -> bool {
         self.eco && self.play == Play::Game
@@ -143,6 +147,7 @@ impl Default for Settings {
             stress: false,
             eco: false,
             live: false,
+            sound: 3,
         }
     }
 }

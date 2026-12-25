@@ -65,6 +65,8 @@ struct Geometry {
 
 /// Valeurs de `color.a` comprises par l'ombrage.
 const LIT: f32 = 0.0;
+/// Morceau d'un objet : sans la bande sombre, qui montrerait la découpe.
+const PIECE: f32 = 0.25;
 const CHECKER: f32 = 1.0;
 const FLAT: f32 = 2.0;
 const GHOST: f32 = 3.0;
@@ -439,7 +441,7 @@ impl Renderer {
                 && let Some((_, geometry)) = self.fragments.get(&number)
             {
                 pieces.push((geometry, instances.len() as u32));
-                instances.push(instance(model(body), body.visual.color, LIT));
+                instances.push(instance(model(body), body.visual.color, PIECE));
             }
         }
         if let Some(ghost) = &frame.ghost

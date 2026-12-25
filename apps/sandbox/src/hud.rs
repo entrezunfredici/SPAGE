@@ -122,6 +122,8 @@ fn write(quads: &mut Vec<Quad>, x: f32, y: f32, text: &str) {
 pub struct Status<'a> {
     pub brush: &'a Brush,
     pub mode: Mode,
+    /// Le pinceau perce au lieu de poser.
+    pub drilling: bool,
     /// La liste des modes est ouverte (Tab maintenu).
     pub choosing: bool,
     /// Pose dont les fixations sont en cours de choix.
@@ -171,7 +173,11 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         // `+ 0.0` évite « -0.000 » pour une somme vide.
         .map(|f| format!("{} {:.3}", f.name(), scene.consumed(f) + 0.0))
         .collect();
-    let mut lines = vec![
+    let mut lines = Vec::new();
+    if status.drilling {
+        lines.push("MODE TROU: CLIC DROIT PERCE, HAUTEUR = PROFONDEUR   (B: QUITTER)".into());
+    }
+    lines.extend([
         format!(
             "MOLETTE: {}   (TAB MAINTENU POUR CHANGER)",
             status.mode.name()
@@ -187,7 +193,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
             material.density,
             brush.mass(volume)
         ),
-    ];
+    ]);
     // Trois familles par ligne, pour tenir dans une petite fenêtre.
     lines.extend(
         consumed
@@ -220,9 +226,9 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
             [
                 "CLIC DROIT: POSER   CLIC GAUCHE: RETIRER   CLIC MOLETTE: PIPETTE",
                 "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
-                "T: ECRIRE LES DIMENSIONS   C: DESSINER UNE FORME",
+                "T: ECRIRE LES DIMENSIONS   C: DESSINER UNE FORME   B: PERCER",
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
-                "L: LUMIERE EN DIRECT   I: PHOTO CALCULEE RAYON PAR RAYON",
+                "L: LUMIERE EN DIRECT   I: PHOTO CALCULEE   O: SON, REGLAGES",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
                 "1 2 3 4 5: SCENES",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
@@ -359,6 +365,7 @@ mod tests {
             let status = Status {
                 brush,
                 mode: Mode::Scale,
+                drilling: true,
                 choosing,
                 placing,
                 sizes: Some(&sizes),

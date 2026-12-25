@@ -1,0 +1,13 @@
+[package]
+name = "physics-acoustics"
+description = "Son des chocs : vibrations propres des solides, rayonnement et propagation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+
+[lints]
+workspace = true

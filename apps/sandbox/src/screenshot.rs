@@ -30,6 +30,7 @@ pub fn save(
     let status = hud::Status {
         brush,
         mode: Mode::Form,
+        drilling: false,
         choosing: false,
         placing: None,
         sizes: None,

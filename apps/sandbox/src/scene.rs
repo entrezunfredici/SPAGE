@@ -1,19 +1,24 @@
 //! Contenu du bac à sable : la simulation, les pièces et la construction. Aucun
 //! code de rendu ici, pour que la scène se teste sans fenêtre.
 
+#[cfg(test)]
+mod load;
+mod noise;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
     BodyId, Collider, ConvexHull, DMat3, DQuat, DVec3, Particle, Plane, Shape, Simulation,
-    SimulationError, convex_triangles,
+    SimulationError, convex_triangles, shape_gap,
 };
 use physics_coupling::Coupling;
 use physics_deformable::{Material as Rubber, Obstacle, Solid, TetMesh, Thermal};
 use physics_dynamics::UniformGravity;
 use physics_structures::{
-    Family, Fixing, Fracture, Material, PartId, Placed, Structures, Support, Touch,
+    Carved, Family, Fixing, Fracture, Fragment, Material, PartId, Placed, Structures, Support,
+    Touch,
 };
 
 use crate::build::{Brush, Form, Mesh, Model, model};
@@ -22,6 +27,7 @@ use crate::player::{Player, RADIUS};
 use crate::ray::Hitbox;
 use crate::replay::{Chunk, Pose, STEPS_PER_IMAGE};
 use crate::settings::Precision;
+use crate::sound::Noise;
 use crate::storage::{Fixings, Op, Scenario};
 
 /// Pas fixe de la physique, en secondes.
@@ -104,6 +110,8 @@ struct Object {
     /// Partagée avec les vues, sans copie.
     hitbox: Arc<Hitbox>,
     volume: f64,
+    /// En kg.
+    mass: f64,
     /// Réglages du joueur ; `None` pour le décor et les boules.
     brush: Option<Brush>,
 }
@@ -117,9 +125,13 @@ pub struct Aim {
     part: Option<PartId>,
 }
 
-/// Un appui touché par la pièce à poser, et sa fixation.
+/// Un objet touché par la pièce à poser, et sa fixation.
 struct Contact {
-    touch: Touch,
+    /// Sections de contact, avec le rang du morceau posé : plusieurs si l'un des
+    /// deux objets est creux ou percé.
+    touches: Vec<(usize, Touch)>,
+    /// L'objet d'appui, par le premier de ses morceaux.
+    lead: Support,
     /// Matière de l'appui, ou le sol.
     name: &'static str,
     choices: Vec<Fixing>,
@@ -251,7 +263,9 @@ impl Pending {
 
     /// Plaque de couleur sur la surface du contact réglé seul.
     pub fn highlight(&self) -> Option<Drawn> {
-        let touch = &self.contacts[self.focus?].touch;
+        // La plus grande section représente le contact.
+        let touches = self.contacts[self.focus?].touches.iter();
+        let (_, touch) = touches.max_by(|a, b| a.1.area().total_cmp(&b.1.area()))?;
         let [u, v, normal] = touch.axes();
         let [a, b] = touch.half();
         // Dépasse un peu, pour se voir entre les deux pièces.
@@ -290,6 +304,11 @@ pub enum Refusal {
     /// Rien à portée.
     NoTarget,
     Occupied,
+    /// Le pinceau est une sphère.
+    RoundTool,
+    /// La pièce visée est une sphère.
+    RoundTarget,
+    TooManyPieces,
 }
 
 impl Refusal {
@@ -297,6 +316,9 @@ impl Refusal {
         match self {
             Self::NoTarget => "RIEN A PORTEE",
             Self::Occupied => "EMPLACEMENT OCCUPE",
+            Self::RoundTool => "UNE SPHERE NE PERCE PAS: CHANGER DE FORME",
+            Self::RoundTarget => "ON NE PERCE PAS UNE SPHERE",
+            Self::TooManyPieces => "TROP DE TROUS DANS CET OBJET",
         }
     }
 }
@@ -307,6 +329,10 @@ pub struct Scene {
     objects: BTreeMap<PartId, Object>,
     /// Dernière rupture, pour l'affichage.
     broken: Option<String>,
+    /// Ce qui a tapé ou cassé depuis la dernière remise.
+    noises: Vec<Noise>,
+    /// Pas écoutés, pour espacer les bruits de glissement.
+    heard: u32,
     /// Maillages des morceaux, partagés avec les vues.
     fragments: BTreeMap<u64, Arc<[Vertex]>>,
     next_fragment: u64,
@@ -598,6 +624,8 @@ impl Scene {
             structures: Structures::new(GRAVITY, RESTITUTION, FRICTION),
             objects: BTreeMap::new(),
             broken: None,
+            noises: Vec::new(),
+            heard: 0,
             fragments: BTreeMap::new(),
             next_fragment: 0,
             player: None,
@@ -646,7 +674,7 @@ impl Scene {
                     let mut pending = scene.pending(brush, brush.model()?, position);
                     pending.set_all(fixings.common);
                     for contact in &mut pending.contacts {
-                        let support = scene.rank(contact.touch.support);
+                        let support = scene.rank(contact.lead);
                         if let Some(&(_, fixing)) =
                             fixings.others.iter().find(|(other, _)| *other == support)
                         {
@@ -658,6 +686,19 @@ impl Scene {
                 Op::Remove(rank) => {
                     if let Some(id) = scene.objects.keys().copied().nth(rank) {
                         scene.remove_part(id)?;
+                    }
+                }
+                Op::Drill {
+                    ref brush,
+                    rank,
+                    position,
+                    turn,
+                } => {
+                    if let Some(id) = scene.objects.keys().copied().nth(rank)
+                        && let Some(tool) = brush.tool()
+                    {
+                        // Un refus a déjà eu lieu à la construction.
+                        let _ = scene.bore(id, &tool, position, turn)?;
                     }
                 }
                 Op::Ball { position, velocity } => scene.ball(position, velocity)?,
@@ -696,49 +737,57 @@ impl Scene {
         }
     }
 
-    fn add(&mut self, spawn: Spawn, contacts: &[(Touch, Fixing)]) -> Result<(), SimulationError> {
+    fn add(
+        &mut self,
+        spawn: Spawn,
+        contacts: &[(usize, Touch, Fixing)],
+    ) -> Result<(), SimulationError> {
         let Model {
-            shape,
-            mesh,
-            scale,
-            hitbox,
-            volume,
-            vertices,
+            mesh, scale, parts, ..
         } = spawn.model;
-        let placed = Placed {
-            shape: shape.clone(),
-            position: spawn.position,
-            orientation: spawn.orientation,
-            velocity: spawn.velocity,
-            material: spawn.material,
-            mass: spawn.mass,
-            vertices,
-        };
-        // Un contour sur mesure a son propre maillage, en mètres.
-        let custom = matches!(mesh, Mesh::Custom(_)).then(|| convex_triangles(&placed.vertices));
-        let id = self
+        let volume: f64 = parts.iter().map(|part| part.volume).sum();
+        let placed = parts
+            .iter()
+            .map(|part| Placed {
+                shape: part.shape.clone(),
+                position: spawn.position + spawn.orientation * part.center,
+                orientation: spawn.orientation,
+                velocity: spawn.velocity,
+                material: spawn.material,
+                mass: spawn.mass * (part.volume / volume),
+                vertices: part.vertices.clone(),
+            })
+            .collect();
+        let ids = self
             .structures
-            .add_each(&mut self.simulation, placed, contacts)?;
-        let (mesh, scale) = match custom {
-            Some(triangles) => (self.keep_mesh(&triangles), DVec3::ONE),
-            None => (mesh, scale),
-        };
-        self.objects.insert(
-            id,
-            Object {
-                visual: Visual {
-                    mesh,
-                    scale,
-                    color: spawn.color,
-                    opacity: spawn.material.opacity(),
-                    material: Some(spawn.material),
+            .add_whole(&mut self.simulation, placed, contacts)?;
+        for (id, part) in ids.into_iter().zip(parts) {
+            // Un contour sur mesure a son propre maillage, en mètres.
+            let (mesh, scale) = match mesh {
+                Mesh::Custom(_) => {
+                    let triangles = convex_triangles(&part.vertices);
+                    (self.keep_mesh(&triangles), DVec3::ONE)
+                }
+                _ => (mesh, scale),
+            };
+            self.objects.insert(
+                id,
+                Object {
+                    visual: Visual {
+                        mesh,
+                        scale,
+                        color: spawn.color,
+                        opacity: spawn.material.opacity(),
+                        material: Some(spawn.material),
+                    },
+                    shape: part.shape,
+                    hitbox: Arc::new(part.hitbox),
+                    volume: part.volume,
+                    mass: spawn.mass * (part.volume / volume),
+                    brush: spawn.brush,
                 },
-                shape,
-                hitbox: Arc::new(hitbox),
-                volume,
-                brush: spawn.brush,
-            },
-        );
+            );
+        }
         Ok(())
     }
 
@@ -770,15 +819,26 @@ impl Scene {
         let position = brush.center(model.shape.as_ref(), aim.point, aim.normal);
         let orientation = brush.orientation();
 
-        // Refuser un recouvrement, d'après les boîtes englobantes.
+        // Refuser un recouvrement, d'après les boîtes englobantes,
+        // puis morceau par morceau : on peut poser dans un trou.
         let (low, high) = bounds(model.shape.as_ref(), position, orientation);
         let margin = DVec3::splat(5e-3);
+        let inside = |object: &Object, other: DVec3, turn: DQuat| {
+            let theirs = (object.shape.as_ref(), other, turn);
+            model.parts.iter().any(|part| {
+                let at = position + orientation * part.center;
+                shape_gap((part.shape.as_ref(), at, orientation), theirs)
+                    .is_some_and(|(distance, _)| distance < -2e-3)
+            })
+        };
         let overlaps = self.objects.iter().any(|(&id, object)| {
             // La surface visée est déjà évitée par la position choisie.
             Some(id) != aim.part
                 && self.placed(id).is_some_and(|(other, turn)| {
                     let (min, max) = bounds(object.shape.as_ref(), other, turn);
-                    (low + margin).cmplt(max).all() && (min + margin).cmplt(high).all()
+                    (low + margin).cmplt(max).all()
+                        && (min + margin).cmplt(high).all()
+                        && inside(object, other, turn)
                 })
         });
         let on_player = self
@@ -793,25 +853,38 @@ impl Scene {
 
     /// La pose à cet endroit, simplement posée sur tout ce qu'elle touche.
     fn pending(&self, brush: Brush, model: Model, position: DVec3) -> Pending {
-        let touches = self.structures.touching(
-            &self.simulation,
-            model.shape.as_ref(),
-            position,
-            brush.orientation(),
-        );
-        let choices = self.structures.choices(brush.material, &touches);
-        let contacts = touches
-            .into_iter()
-            .map(|touch| Contact {
-                touch,
-                name: match touch.support {
-                    Support::Ground => "SOL",
-                    Support::Part(id) => self.structures.material(id).map_or("?", |m| m.name),
-                },
-                choices: self.structures.choices(brush.material, &[touch]),
-                fixing: Fixing::Resting,
-            })
-            .collect();
+        let turn = brush.orientation();
+        let mut contacts: Vec<Contact> = Vec::new();
+        let mut all = Vec::new();
+        for (rank, part) in model.parts.iter().enumerate() {
+            let at = position + turn * part.center;
+            let found = self
+                .structures
+                .touching(&self.simulation, part.shape.as_ref(), at, turn);
+            for touch in found {
+                all.push(touch);
+                // Tous les morceaux d'un même objet font un seul contact.
+                let lead = match touch.support {
+                    Support::Part(id) => Support::Part(self.structures.whole(id)[0]),
+                    ground => ground,
+                };
+                if let Some(known) = contacts.iter_mut().find(|c| c.lead == lead) {
+                    known.touches.push((rank, touch));
+                    continue;
+                }
+                contacts.push(Contact {
+                    touches: vec![(rank, touch)],
+                    lead,
+                    name: match lead {
+                        Support::Ground => "SOL",
+                        Support::Part(id) => self.structures.material(id).map_or("?", |m| m.name),
+                    },
+                    choices: self.structures.choices(brush.material, &[touch]),
+                    fixing: Fixing::Resting,
+                });
+            }
+        }
+        let choices = self.structures.choices(brush.material, &all);
         Pending {
             brush,
             model,
@@ -845,7 +918,7 @@ impl Scene {
                 contact.fixing != common
                     && (contact.fixing != Fixing::Resting || contact.choices.contains(&common))
             })
-            .map(|contact| (self.rank(contact.touch.support), contact.fixing))
+            .map(|contact| (self.rank(contact.lead), contact.fixing))
             .collect();
         self.note(Op::Place {
             brush,
@@ -855,7 +928,10 @@ impl Scene {
         let contacts: Vec<_> = pending
             .contacts
             .iter()
-            .map(|contact| (contact.touch, contact.fixing))
+            .flat_map(|contact| {
+                let touches = contact.touches.iter();
+                touches.map(|&(part, touch)| (part, touch, contact.fixing))
+            })
             .collect();
         self.add(
             Spawn {
@@ -877,17 +953,84 @@ impl Scene {
         let Some(id) = self.aim(eye, direction).and_then(|aim| aim.part) else {
             return Ok(false);
         };
-        if let Some(rank) = self.objects.keys().position(|&other| other == id) {
+        if let Some(rank) = self.rank(Support::Part(id)) {
             self.note(Op::Remove(rank));
         }
         self.remove_part(id)
     }
 
+    /// Retire un objet entier : tous les morceaux que sa matière relie.
     fn remove_part(&mut self, id: PartId) -> Result<bool, SimulationError> {
-        if let Some(object) = self.objects.remove(&id) {
-            self.forget(object.visual.mesh);
+        let mut found = false;
+        for part in self.structures.whole(id) {
+            if let Some(object) = self.objects.remove(&part) {
+                self.forget(object.visual.mesh);
+            }
+            found |= self.structures.remove(&mut self.simulation, part)?;
         }
-        self.structures.remove(&mut self.simulation, id)
+        Ok(found)
+    }
+
+    /// Perce la pièce visée d'un trou de la forme du pinceau.
+    pub fn drill(
+        &mut self,
+        brush: &Brush,
+        eye: DVec3,
+        direction: DVec3,
+    ) -> Result<Result<(), Refusal>, SimulationError> {
+        let Some(tool) = brush.tool() else {
+            return Ok(Err(Refusal::RoundTool));
+        };
+        let Some(aim) = self.aim(eye, direction) else {
+            return Ok(Err(Refusal::NoTarget));
+        };
+        let Some(id) = aim.part else {
+            return Ok(Err(Refusal::NoTarget));
+        };
+        let turn = brush.drilling(aim.normal);
+        let position = brush.sunk(&tool, turn, aim.point, aim.normal);
+        let rank = self.rank(Support::Part(id));
+        let done = self.bore(id, &tool, position, turn)?;
+        if done.is_ok()
+            && let Some(rank) = rank
+        {
+            self.note(Op::Drill {
+                brush: *brush,
+                rank,
+                position,
+                turn,
+            });
+        }
+        Ok(done)
+    }
+
+    /// Enlève de l'objet dont fait partie `id` la matière contenue dans l'outil.
+    fn bore(
+        &mut self,
+        id: PartId,
+        tool: &[Vec<DVec3>],
+        position: DVec3,
+        turn: DQuat,
+    ) -> Result<Result<(), Refusal>, SimulationError> {
+        if !self.structures.carvable(id) {
+            return Ok(Err(Refusal::RoundTarget));
+        }
+        let placed: Vec<Vec<DVec3>> = tool
+            .iter()
+            .map(|points| points.iter().map(|&p| position + turn * p).collect())
+            .collect();
+        match self.structures.carve(&mut self.simulation, id, &placed)? {
+            Carved::Nothing => Ok(Err(Refusal::NoTarget)),
+            Carved::TooMany => Ok(Err(Refusal::TooManyPieces)),
+            Carved::Done(parts) => {
+                for (part, fragments) in parts {
+                    if let Some(whole) = self.objects.remove(&part) {
+                        self.replace(whole, fragments)?;
+                    }
+                }
+                Ok(Ok(()))
+            }
+        }
     }
 
     /// Réglages de la pièce visée, si elle a été construite.
@@ -964,6 +1107,7 @@ impl Scene {
             player.drive(&mut self.simulation, self.target, GRAVITY, TIME_STEP)?;
         }
         self.couple_soft();
+        let motions = self.motions();
         let before = self.simulation.step();
         let report = match self.structures.step(&mut self.simulation) {
             Ok(report) => report,
@@ -977,6 +1121,7 @@ impl Scene {
                 return Err(error);
             }
         };
+        self.listen(&motions);
         for broke in report.broken {
             let place = match broke.support {
                 Support::Ground => " AU SOL",
@@ -994,7 +1139,9 @@ impl Scene {
                 fracture.material.name,
                 100.0 * fracture.utilization
             ));
+            let pieces: Vec<PartId> = fracture.fragments.iter().map(|f| f.id).collect();
             self.shatter(fracture)?;
+            self.crack(&pieces);
         }
         let gone: Vec<PartId> = self
             .objects
@@ -1103,8 +1250,13 @@ impl Scene {
         let Some(whole) = self.objects.remove(&fracture.part) else {
             return Ok(());
         };
+        self.replace(whole, fracture.fragments)
+    }
+
+    /// Crée l'apparence des morceaux qui remplacent une pièce.
+    fn replace(&mut self, whole: Object, fragments: Vec<Fragment>) -> Result<(), SimulationError> {
         self.forget(whole.visual.mesh);
-        for fragment in fracture.fragments {
+        for fragment in fragments {
             let triangles = convex_triangles(&fragment.vertices);
             let mesh = self.keep_mesh(&triangles);
             self.objects.insert(
@@ -1120,6 +1272,7 @@ impl Scene {
                     shape: Arc::new(ConvexHull::new(fragment.vertices)?),
                     hitbox: Arc::new(Hitbox::triangles(&triangles)),
                     volume: fragment.volume,
+                    mass: whole.mass * (fragment.volume / whole.volume),
                     // Les éclats peuvent changer de matière.
                     brush: whole.brush.map(|brush| Brush {
                         material: self
@@ -1323,15 +1476,7 @@ impl View {
 
     /// La forme du pinceau, là où elle serait posée.
     pub fn preview(&self, brush: &Brush, eye: DVec3, direction: DVec3) -> Option<Drawn> {
-        let parts = self.parts.iter().map(|p| {
-            (
-                p.id,
-                p.drawn.position,
-                p.drawn.orientation,
-                p.hitbox.as_ref(),
-            )
-        });
-        let aim = nearest(eye, direction, parts)?;
+        let aim = self.aim(eye, direction)?;
         let model = brush.model().ok()?;
         Some(Drawn {
             position: brush.center(model.shape.as_ref(), aim.point, aim.normal),
@@ -1344,6 +1489,37 @@ impl View {
                 material: Some(brush.material),
             },
         })
+    }
+
+    /// Le trou que ferait le pinceau dans la pièce visée, un peu sorti de la
+    /// matière pour se voir.
+    pub fn drill_preview(&self, brush: &Brush, eye: DVec3, direction: DVec3) -> Option<Drawn> {
+        let aim = self.aim(eye, direction).filter(|aim| aim.part.is_some())?;
+        let (model, tool) = (brush.model().ok()?, brush.tool()?);
+        let turn = brush.drilling(aim.normal);
+        Some(Drawn {
+            position: brush.sunk(&tool, turn, aim.point, aim.normal) + aim.normal * 0.01,
+            orientation: turn,
+            visual: Visual {
+                mesh: model.mesh,
+                scale: model.scale,
+                color: [0.9, 0.1, 0.05],
+                opacity: 1.0,
+                material: None,
+            },
+        })
+    }
+
+    fn aim(&self, eye: DVec3, direction: DVec3) -> Option<Aim> {
+        let parts = self.parts.iter().map(|p| {
+            (
+                p.id,
+                p.drawn.position,
+                p.drawn.orientation,
+                p.hitbox.as_ref(),
+            )
+        });
+        nearest(eye, direction, parts)
     }
 
     /// Les pièces ; avec `stress`, les pièces liées sont colorées par leurs efforts.
@@ -1905,6 +2081,110 @@ mod tests {
         let drawn: std::collections::BTreeSet<u64> = drawn.collect();
         assert!(drawn.iter().eq(scene.fragments.keys()));
         assert_eq!(scene.view().asleep(), scene.len());
+    }
+
+    /// Un L debout dans un mur percé : posé, fixé, percé, retiré d'un seul geste,
+    /// et le scénario refait tout au bit près.
+    #[test]
+    fn hollow_and_pierced_objects_behave_as_one_and_are_saved() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let start = scene.len();
+        let wall = Brush {
+            material: Material::named("BETON").unwrap(),
+            size: DVec3::new(2.0, 0.2, 2.0),
+            snap: false,
+            ..Brush::default()
+        };
+        place(
+            &mut scene,
+            &wall,
+            DVec3::new(-3.0, 0.0, 0.0),
+            Fixing::Anchor,
+        );
+        // Un trou rond traversant à mi-hauteur.
+        let eye = DVec3::new(-3.0, -3.0, 1.0);
+        let round = Brush {
+            form: Form::Cylinder,
+            size: DVec3::new(0.5, 0.5, 0.5),
+            ..wall
+        };
+        assert_eq!(scene.drill(&round, eye, DVec3::Y).unwrap(), Ok(()));
+        // On voit à travers.
+        assert!(
+            scene
+                .aim(eye, DVec3::Y)
+                .is_none_or(|aim| aim.part.is_none())
+        );
+        let volume = scene.consumed(Family::Stone);
+        let hole = 8.0 * 0.25 * 0.25 * (std::f64::consts::PI / 8.0).tan() * 0.2;
+        assert!((volume - (0.8 - hole)).abs() <= 1e-9, "{volume}");
+        // Une tige du même diamètre, à un millimètre près, passe dedans.
+        let rod = Brush {
+            form: Form::Cylinder,
+            size: DVec3::new(0.48, 0.48, 0.1),
+            angles: DVec3::new(std::f64::consts::FRAC_PI_2, 0.0, 0.0),
+            ..wall
+        };
+        let model = rod.model().unwrap();
+        let at = DVec3::new(-3.0, 0.0, 1.0);
+        let touches = scene.pending(rod, model, at).contacts;
+        assert!(touches.len() <= 1, "le mur percé est un seul contact");
+
+        // Un L posé à plat devant le mur, puis percé.
+        let l = [(0, 0), (6, 0), (6, 2), (2, 2), (2, 8), (0, 8)];
+        let corner = Brush {
+            form: Form::Custom,
+            outline: Outline::new(&l).unwrap(),
+            size: DVec3::new(0.6, 0.8, 0.1),
+            material: Material::named("PIN").unwrap(),
+            ..wall
+        };
+        place(
+            &mut scene,
+            &corner,
+            DVec3::new(-5.5, 0.0, 0.0),
+            Fixing::Resting,
+        );
+        let id = *scene.objects.keys().last().unwrap();
+        assert_eq!(scene.structures.whole(id).len(), 2);
+        let square = Brush {
+            size: DVec3::splat(0.05),
+            ..wall
+        };
+        let above = scene.placed(id).unwrap().0 + DVec3::Z;
+        assert_eq!(scene.drill(&square, above, -DVec3::Z).unwrap(), Ok(()));
+        let ball = Brush {
+            form: Form::Sphere,
+            ..wall
+        };
+        let refused = scene.drill(&ball, above, -DVec3::Z).unwrap();
+        assert_eq!(refused, Err(Refusal::RoundTool));
+
+        let saved = scene.scenario(Precision::default());
+        let read = Scenario::parse(&saved.text()).unwrap();
+        assert_eq!(read.text(), saved.text());
+        let mut copy = Scene::from_scenario(&read).unwrap();
+        run(&mut scene, 240);
+        run(&mut copy, 240);
+        let poses = |scene: &Scene| -> Vec<_> {
+            let ids = scene.objects.keys();
+            ids.map(|&id| (id, scene.placed(id).unwrap())).collect()
+        };
+        assert_eq!(poses(&copy), poses(&scene));
+        // Rien n'a cédé et tout dort, sauf le mur, qui est fixe.
+        assert!(scene.take_broken().is_none());
+        let fixed = scene.objects.keys();
+        let fixed = fixed.filter(|&&id| scene.structures.anchored(id)).count();
+        assert_eq!(scene.view().asleep() + fixed, scene.len());
+
+        // Un clic retire l'objet entier.
+        let eye = DVec3::new(-3.9, -3.0, 0.3);
+        assert!(scene.remove(eye, DVec3::Y).unwrap());
+        assert_eq!(scene.consumed(Family::Stone), 0.0);
+        let id = *scene.objects.keys().last().unwrap();
+        let above = scene.placed(id).unwrap().0 + DVec3::Z;
+        assert!(scene.remove(above, -DVec3::Z).unwrap());
+        assert_eq!(scene.len(), start);
     }
 
     /// Les morceaux d'une très grande pièce s'endorment une fois tombés : avant,

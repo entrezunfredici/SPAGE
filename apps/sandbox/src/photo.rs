@@ -198,7 +198,7 @@ fn surface(look: &Visual) -> Result<Surface, OpticsError> {
 }
 
 /// Triangles d'un maillage d'affichage, à l'échelle du corps.
-fn triangles(vertices: &[Vertex], scale: DVec3) -> Vec<[DVec3; 3]> {
+pub fn triangles(vertices: &[Vertex], scale: DVec3) -> Vec<[DVec3; 3]> {
     let point = |v: &Vertex| scale * DVec3::new(v[0].into(), v[1].into(), v[2].into());
     vertices
         .as_chunks::<3>()

@@ -164,6 +164,24 @@ fn check_models<'a>(
     Ok(())
 }
 
+/// Un corps écarté d'un recouvrement contre les forces a gagné de l'énergie
+/// potentielle : `W = −F · Δx`. Elle est prise sur sa vitesse le long du
+/// déplacement, comme s'il avait parcouru `Δx` sous ces forces :
+/// `v_d² → v_d² − 2 W / m`, sans changer de sens. Le glissement et la rotation ne
+/// changent pas. Si cette vitesse ne suffit pas, le reste demeure créé.
+fn pay_for_lift(solid: &mut Solid, force: DVec3, from: DVec3) {
+    let shift = solid.end - from;
+    let work = -force.dot(shift);
+    let Some(along) = shift.try_normalize().filter(|_| work > 0.0) else {
+        return;
+    };
+    let speed = solid.velocity.dot(along);
+    let left = (speed * speed - 2.0 * work * solid.inverse_mass)
+        .max(0.0)
+        .sqrt();
+    solid.velocity += along * (left.copysign(speed) - speed);
+}
+
 impl Simulation {
     /// Démarre à `t = 0 s` avec un pas fixe, un premier corps et ses modèles de
     /// force. Une liste vide donne un mouvement libre.
@@ -1258,9 +1276,17 @@ impl Simulation {
             self.close_pins(&mut solids, next, &owners);
             let rounds = if self.pins.is_empty() { 1 } else { PIN_ROUNDS };
             for round in 0..rounds {
+                let overlapping: Vec<DVec3> = motions
+                    .iter()
+                    .zip(&solids)
+                    .map(|(_, solid)| solid.end)
+                    .collect();
                 if !contact::separate(&mut solids, &pulls, self.effort, gaps) && round + 1 == rounds
                 {
                     report.unconverged_steps += 1;
+                }
+                for ((solid, motion), from) in solids.iter_mut().zip(&motions).zip(overlapping) {
+                    pay_for_lift(solid, motion.force, from);
                 }
                 if !self.pins.is_empty() {
                     self.close_pins(&mut solids, next, &owners);

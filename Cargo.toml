@@ -8,6 +8,7 @@ members = [
     "crates/physics-coupling",
     "crates/physics-waves",
     "crates/physics-optics",
+    "crates/physics-acoustics",
     "apps/simulation-cli",
     "apps/sandbox",
     "benchmarks",
@@ -30,6 +31,18 @@ physics-dynamics = { path = "crates/physics-dynamics" }
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# Essais plus rapides : ces crates sont optimisées aussi en développement, sans
+# retirer les vérifications internes. Essais de `physics-deformable` : environ
+# 30 s au lieu de plusieurs minutes.
+[profile.dev.package.physics-deformable]
+opt-level = 2
+
+[profile.dev.package.engine-core]
+opt-level = 2
+
+[profile.dev.package.glam]
+opt-level = 2
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

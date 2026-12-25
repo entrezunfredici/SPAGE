@@ -75,6 +75,7 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | Couplage multiphysique | Échange entre deux solveurs déjà validés |
 | Ondes ([ADR 0025](../design/adr/0025-scalar-waves.md)) | Propagation scalaire commune au son, à la lumière et aux vagues longues : solveur fait, couplage et affichage à décider |
 | Lumière ([ADR 0027](../design/adr/0027-geometrical-optics.md)) | Solveur de rayons et mode photo du bac à sable faits, sur carte graphique ; lumière en direct débruitée en option ; remplacer le rendu actuel : à décider après essai |
+| Son ([ADR 0028](../design/adr/0028-impact-sound.md)) | Chocs, cassures, glissements, appuis qui étouffent, échos et murs qui assourdissent calculés dans le bac à sable ; longue réverbération à décider |
 | Électromagnétisme | Charge dans des champs uniformes |
 | Relativité | Modèles relativistes spécialisés, après le jalon G1 |
 | Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |

@@ -33,6 +33,7 @@ use crate::replay::{Playback, Recording};
 use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View, compute};
 use crate::settings::{Play, Precision, Settings};
 use crate::sizes::Sizes;
+use crate::sound::{Ear, Speaker};
 use crate::storage::{self, Saved, Scenario};
 
 /// Au-delà, la simulation ralentit au lieu de bloquer l'affichage.
@@ -63,6 +64,12 @@ enum Action {
         forward: DVec3,
     },
     Throw {
+        eye: DVec3,
+        forward: DVec3,
+    },
+    /// Percer la pièce visée d'un trou de la forme du pinceau.
+    Drill {
+        brush: Brush,
         eye: DVec3,
         forward: DVec3,
     },
@@ -242,6 +249,8 @@ struct App {
     placing: Option<Pending>,
     /// Dimensions en cours de saisie.
     sizes: Option<Sizes>,
+    /// Le clic droit perce au lieu de poser.
+    drilling: bool,
     /// Contour en cours de dessin : la souris est libre.
     drawing: Option<Drawing>,
     /// Dernière fixation choisie, proposée d'abord.
@@ -249,6 +258,8 @@ struct App {
     /// Dernier refus ou dernière rupture.
     message: String,
     settings: Settings,
+    /// Aucun si l'ordinateur n'a pas de sortie son.
+    speaker: Option<Speaker>,
     /// Menu ouvert : la simulation attend et les commandes de jeu sont coupées.
     menu: Option<Menu>,
     /// Position de la souris, en pixels de la fenêtre.
@@ -354,6 +365,15 @@ impl App {
                     eprintln!("pose refusée : {error}");
                 }
             }
+            Action::Drill {
+                brush,
+                eye,
+                forward,
+            } => match scene.drill(&brush, eye, forward) {
+                Ok(Ok(())) => {}
+                Ok(Err(refusal)) => self.message = refusal.message().into(),
+                Err(error) => eprintln!("trou refusé : {error}"),
+            },
             Action::Pick { eye, forward } => {
                 if let Some(brush) = scene.pick(eye, forward) {
                     self.brush = brush;
@@ -565,6 +585,9 @@ impl App {
     /// Si le fil a rendu la scène : exécuter les demandes en attente, rafraîchir
     /// la vue, puis relancer des pas.
     fn advance(&mut self) -> Result<(), Lost> {
+        if let Some(speaker) = &self.speaker {
+            speaker.set_level(self.settings.sound);
+        }
         let mut changed = false;
         if let Some(report) = self.physics.collect()? {
             changed = true;
@@ -573,6 +596,11 @@ impl App {
             self.steps += report.steps;
             if let Some(broken) = report.broken {
                 self.message = broken;
+            }
+            if self.settings.play == Play::Game
+                && let Some(speaker) = &self.speaker
+            {
+                speaker.play(report.noises, report.around, Ear::new(&self.camera));
             }
             if let Some(error) = report.error {
                 eprintln!("simulation arrêtée : {error}. Scène rechargée.");
@@ -756,6 +784,10 @@ impl App {
                 self.message.clear();
                 self.drawing = Some(Drawing::new(&self.brush));
                 self.capture(false);
+            }
+            KeyCode::KeyB if !self.is_placing() => {
+                self.drilling = !self.drilling;
+                self.message.clear();
             }
             KeyCode::KeyT if !self.is_placing() => {
                 self.message.clear();
@@ -998,10 +1030,18 @@ impl App {
             MouseButton::Right => {
                 self.message.clear();
                 let brush = self.brush;
-                self.actions.push(Action::Place {
-                    brush,
-                    eye,
-                    forward,
+                self.actions.push(if self.drilling {
+                    Action::Drill {
+                        brush,
+                        eye,
+                        forward,
+                    }
+                } else {
+                    Action::Place {
+                        brush,
+                        eye,
+                        forward,
+                    }
                 });
             }
             MouseButton::Middle => self.actions.push(Action::Pick { eye, forward }),
@@ -1111,11 +1151,13 @@ impl ApplicationHandler for App {
                         None
                     }
                     Some(pending) => Some(pending.drawn()),
+                    None if self.drilling => self.view.drill_preview(&self.brush, eye, forward),
                     None => self.view.preview(&self.brush, eye, forward),
                 };
                 let status = hud::Status {
                     brush: &self.brush,
                     mode: self.mode,
+                    drilling: self.drilling,
                     choosing: self.keys.contains(&KeyCode::Tab),
                     placing: self.placing.as_ref(),
                     sizes: self.sizes.as_ref(),
@@ -1234,6 +1276,7 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         mode: Mode::Form,
         placing: None,
         sizes: None,
+        drilling: false,
         drawing: None,
         last_fixing: Fixing::Resting,
         message: String::new(),
@@ -1241,6 +1284,9 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
             live,
             ..Settings::default()
         },
+        speaker: Speaker::open(Settings::default().sound)
+            .map_err(|error| eprintln!("pas de son : {error}"))
+            .ok(),
         menu: Some(Menu::new(Page::Home)),
         cursor: (0.0, 0.0),
         recording: Recording::default(),

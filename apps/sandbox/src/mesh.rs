@@ -138,18 +138,14 @@ pub fn polyhedron(triangles: &[[engine_core::DVec3; 3]]) -> Vec<Vertex> {
     out
 }
 
-/// Grand carré horizontal servant de sol.
 /// Contour épaissi, de dimensions unité, centré sur son centre de masse.
 pub fn custom(outline: &Outline) -> Vec<Vertex> {
-    let mut points = outline.points(engine_core::DVec3::ONE);
-    if let Ok(shape) = engine_core::ConvexHull::new(points.clone()) {
-        for point in &mut points {
-            *point -= shape.center_offset();
-        }
-    }
-    polyhedron(&engine_core::convex_triangles(&points))
+    let solids = outline.solids(engine_core::DVec3::ONE);
+    let faces = solids.iter().map(|s| engine_core::convex_triangles(s));
+    polyhedron(&faces.collect::<Vec<_>>().concat())
 }
 
+/// Grand carré horizontal servant de sol.
 pub fn ground() -> Vec<Vertex> {
     const HALF: f32 = 300.0;
     let corners = [

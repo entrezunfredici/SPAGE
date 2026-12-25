@@ -21,8 +21,10 @@ use crate::{
 };
 
 mod debris;
+mod lift;
 
 use debris::Debris;
+use lift::{Lifted, Outcome};
 
 type Models = Vec<Box<dyn ForceModel>>;
 
@@ -171,22 +173,33 @@ fn check_models<'a>(
     Ok(())
 }
 
+/// Erreur d'énergie des appuis (instant du contact dans le pas) retirée aux vitesses,
+/// en part de l'énergie du groupe. Au-delà, elle est laissée : c'est un corps presque
+/// immobile, que ce retrait figerait au début d'un basculement.
+const SUPPORT_GAIN: f64 = 1e-2;
+
+/// Écart au vol libre au-delà duquel un groupe de corps a touché autre chose que ses
+/// propres membres (m). Un pas de chute libre à 120 Hz fait `3,4e-4 m`.
+const FLIGHT: f64 = 1e-6;
+
 /// Un corps écarté d'un recouvrement contre les forces a gagné de l'énergie
 /// potentielle : `W = −F · Δx`. Elle est prise sur sa vitesse le long du
 /// déplacement, comme s'il avait parcouru `Δx` sous ces forces :
 /// `v_d² → v_d² − 2 W / m`, sans changer de sens. Le glissement et la rotation ne
-/// changent pas. Si cette vitesse ne suffit pas, le reste demeure créé.
-fn pay_for_lift(solid: &mut Solid, force: DVec3, from: DVec3) {
+/// changent pas. Retourne ce que cette vitesse n'a pas pu payer (J), à la charge du
+/// groupe ([`lift::charge`]) ; négatif pour un corps descendu.
+fn pay_for_lift(solid: &mut Solid, force: DVec3, from: DVec3) -> f64 {
     let shift = solid.end - from;
     let work = -force.dot(shift);
     let Some(along) = shift.try_normalize().filter(|_| work > 0.0) else {
-        return;
+        return work;
     };
     let speed = solid.velocity.dot(along);
     let left = (speed * speed - 2.0 * work * solid.inverse_mass)
         .max(0.0)
         .sqrt();
     solid.velocity += along * (left.copysign(speed) - speed);
+    work - 0.5 * (speed * speed - left * left) / solid.inverse_mass
 }
 
 impl Simulation {
@@ -647,6 +660,7 @@ impl Simulation {
             separations,
             slop: slop.max(0.0),
             economical: self.effort.economical,
+            elastic: self.effort.elastic,
         };
     }
 
@@ -664,6 +678,21 @@ impl Simulation {
     /// Annule [`Simulation::use_economical_separation`].
     pub fn stop_economical_separation(&mut self) {
         self.effort.economical = false;
+    }
+
+    /// Passages au plus consacrés à un groupe de chocs élastiques en fin de pas,
+    /// une approximation d'Optimix
+    /// ([ADR 0024](../../../.agents/design/adr/0024-simulmax-and-optimix-as-settings.md)).
+    /// `4000` par défaut ; jamais moins que l'effort demandé pour les appuis. Un
+    /// groupe arrêté avant la fin ne gagne pas d'énergie, mais ses rebonds sont
+    /// moins précis.
+    pub fn set_elastic_effort(&mut self, iterations: usize) {
+        self.effort.elastic = iterations;
+    }
+
+    /// Annule [`Simulation::set_elastic_effort`].
+    pub fn stop_elastic_effort(&mut self) {
+        self.effort.elastic = Effort::default().elastic;
     }
 
     /// Ajoute un corps mobile entre deux pas, avec ses modèles propres.
@@ -1321,25 +1350,123 @@ impl Simulation {
                 }
             }
             work = self.drive_hinges(&mut solids, next, &owners);
+            // Un morceau écrasé ne pivote pas en soulevant ce qui l'écrase. Son
+            // moment cinétique ne change pas : le pas suivant résoudra ses appuis.
+            let starts: Vec<Option<DQuat>> = solids
+                .iter()
+                .enumerate()
+                .map(|(rank, _)| {
+                    let id = next[*owners.get(rank)?].id;
+                    let spin = self.world.spin(id).filter(|_| !self.is_pinned(id))?;
+                    Some(spin.orientation)
+                })
+                .collect();
+            for rank in contact::untwist(&mut solids, &starts, gaps) {
+                if let Some(spin) = &mut next[owners[rank]].spin {
+                    spin.orientation = solids[rank].orientation;
+                }
+            }
             // Rotules et contacts se défont l'une l'autre : on les alterne, en
             // finissant par les rotules (qui sont exactes).
             self.close_pins(&mut solids, next, &owners);
             let rounds = if self.pins.is_empty() { 1 } else { PIN_ROUNDS };
-            for round in 0..rounds {
-                let overlapping: Vec<DVec3> = motions
+            // Corps remis à leur pose de départ, faute de pouvoir payer ce que leur
+            // séparation soulève : un décor fixe pour les autres.
+            let mut undone = vec![false; motions.len()];
+            let resolved: Vec<DVec3> = solids.iter().map(|s| s.end).collect();
+            let mut first = true;
+            loop {
+                let mut pushed = Vec::new();
+                let mut bills = vec![0.0; motions.len()];
+                let masses: Vec<f64> = solids.iter().map(|s| s.inverse_mass).collect();
+                for (solid, _) in solids.iter_mut().zip(&undone).filter(|(_, u)| **u) {
+                    solid.inverse_mass = 0.0;
+                }
+                for round in 0..rounds {
+                    let from: Vec<DVec3> = solids.iter().map(|s| s.end).collect();
+                    let clear =
+                        contact::separate(&mut solids, &pulls, self.effort, gaps, &mut pushed);
+                    if !clear && first && round + 1 == rounds {
+                        report.unconverged_steps += 1;
+                    }
+                    for (i, motion) in motions.iter().enumerate().filter(|(i, _)| !undone[*i]) {
+                        bills[i] += pay_for_lift(&mut solids[i], motion.force, from[i]);
+                    }
+                    if !self.pins.is_empty() {
+                        self.close_pins(&mut solids, next, &owners);
+                    }
+                }
+                for (solid, mass) in solids.iter_mut().zip(masses) {
+                    solid.inverse_mass = mass;
+                }
+                first = false;
+                let lifted: Vec<Lifted> = motions
                     .iter()
                     .zip(&solids)
-                    .map(|(_, solid)| solid.end)
+                    .zip(&owners)
+                    .zip(bills.into_iter().zip(&work))
+                    .map(|(((motion, solid), &index), (bill, work))| {
+                        let rotation = rotation_energy(next[index].spin);
+                        Lifted {
+                            mass: motion.mass,
+                            force: motion.force,
+                            velocity: solid.velocity,
+                            rotation,
+                            bill,
+                            gain: balance::excess(motion, solid.end, solid.velocity, rotation)
+                                - work,
+                        }
+                    })
                     .collect();
-                if !contact::separate(&mut solids, &pulls, self.effort, gaps) && round + 1 == rounds
-                {
-                    report.unconverged_steps += 1;
+                let kept = |i: usize| frame.is_some() || self.is_pinned(next[owners[i]].id);
+                let mut again = false;
+                for (members, outcome) in lift::charge(&lifted, &pushed, |i| undone[i], kept, h) {
+                    match outcome {
+                        Outcome::Slowed { drift, factor } => {
+                            for i in members {
+                                let velocity = &mut solids[i].velocity;
+                                *velocity = drift + (*velocity - drift) * factor;
+                                if let Some(spin) = &mut next[owners[i]].spin {
+                                    spin.momentum *= factor;
+                                }
+                            }
+                        }
+                        Outcome::Undone { anchored } => {
+                            // Un groupe en vol garde le vol libre de son centre de
+                            // masse. S'il s'en écarte, d'autres corps le portent : y
+                            // revenir l'enfoncerait dans son appui.
+                            let mean = |value: &dyn Fn(usize) -> DVec3| -> DVec3 {
+                                let mass: f64 = members.iter().map(|&i| motions[i].mass).sum();
+                                let sum = members.iter().map(|&i| value(i) * motions[i].mass);
+                                sum.sum::<DVec3>() / mass
+                            };
+                            let strayed = mean(&|i| resolved[i] - motions[i].free_position);
+                            let (shift, drift) = if anchored || strayed.length() > FLIGHT {
+                                (DVec3::ZERO, DVec3::ZERO)
+                            } else {
+                                (
+                                    mean(&|i| motions[i].free_position - solids[i].start),
+                                    mean(&|i| motions[i].free_velocity),
+                                )
+                            };
+                            for i in members {
+                                let id = next[owners[i]].id;
+                                solids[i].end = solids[i].start + shift;
+                                solids[i].velocity = drift;
+                                if let Some(spin) = &mut next[owners[i]].spin {
+                                    let start = self.world.spin(id).unwrap_or(*spin);
+                                    spin.orientation = start.orientation;
+                                    spin.momentum = DVec3::ZERO;
+                                    solids[i].orientation = start.orientation;
+                                }
+                                undone[i] = true;
+                                again = true;
+                            }
+                        }
+                    }
                 }
-                for ((solid, motion), from) in solids.iter_mut().zip(&motions).zip(overlapping) {
-                    pay_for_lift(solid, motion.force, from);
-                }
-                if !self.pins.is_empty() {
-                    self.close_pins(&mut solids, next, &owners);
+                if !again {
+                    break;
                 }
             }
         }
@@ -1355,7 +1482,14 @@ impl Simulation {
         }
         let after_constraints = stage(&motions, &solids, next);
         let actuators: f64 = work.iter().sum();
-        let spins = balance::dissipate(&mut motions, &log.links);
+        let mut spins = balance::dissipate(&mut motions, &log.links, f64::INFINITY);
+        for (motion, factor) in motions.iter_mut().zip(&spins) {
+            motion.rotation *= factor * factor;
+        }
+        let trims = balance::dissipate(&mut motions, &log.touching, SUPPORT_GAIN);
+        for (spin, trim) in spins.iter_mut().zip(trims) {
+            *spin *= trim;
+        }
         let mut after_correction = 0.0;
 
         for ((solid, index), (motion, factor)) in solids

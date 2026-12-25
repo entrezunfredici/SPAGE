@@ -17,7 +17,7 @@ Avant la V0.3, la représentation des corps doit tenir compte des référentiels
 
 ## Modes du bac à sable
 
-Menu d'accueil jeu ou laboratoire, précision réglable, casse précise et adaptative, relecture, sauvegarde des scénarios et des relectures : faits ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). **Prochain chantier : la déformation** (éléments finis en tétraèdres, SimulMax ; modèles légers pour Optimix à voir, [ADR 0013](../design/adr/0013-transformable-matter.md)) ; modèle et critères de sortie à définir avec des sources.
+Menu d'accueil jeu ou laboratoire, précision réglable, casse précise et adaptative, relecture, sauvegarde des scénarios et des relectures : faits ([ADR 0007](../design/adr/0007-reference-frames-and-simulation-modes.md)). **Déformation, en cours de validation (M1)** (éléments finis en tétraèdres, SimulMax ; modèles légers pour Optimix à voir, [ADR 0013](../design/adr/0013-transformable-matter.md)) ; modèle et critères de sortie à définir avec des sources.
 
 ## Grandes scènes et mode Optimix
 
@@ -37,8 +37,8 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | Jalon | Livrable | Critère de sortie |
 | --- | --- | --- |
 | F0 Étude | Comparaison des méthodes à partir des sources, ADR de choix | Méthode choisie avec ses limites et ses cas de validation |
-| F1 Écoulement | Solveur d'un fluide sans surface libre | Solutions analytiques et cas de référence publiés ; convergence en maillage et en temps |
-| F2 Surface libre | Vagues et surface déformable | Cas publié avec mesures ; conservation de la masse |
+| F1 Écoulement (fait en local, [ADR 0029](../design/adr/0029-grid-projection-for-flows.md)) | Solveur d'un fluide sans surface libre | Solutions analytiques et cas de référence publiés ; convergence en maillage et en temps |
+| F2 Surface libre (fait en local, [ADR 0030](../design/adr/0030-volume-of-fluid-for-free-surfaces.md)) | Vagues et surface déformable | Cas publié avec mesures ; conservation de la masse |
 | F3 Couplage | Action réciproque entre fluide et corps | Oscillation d'une sphère flottante comparée aux mesures de Kramer et al. (2021) |
 | F4 Paliers Optimix | Choix du niveau de modèle et raccords | Écart avec SimulMax sous un seuil fixé ; gain mesuré |
 
@@ -84,6 +84,6 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 
 ## Prochaine action
 
-Les jalons V0.0 à V0.5 sont terminés (V0.2 à V0.5 vérifiées en local, pas encore toutes en intégration continue ; l'essai à la main de la casse par l'auteur reste à faire). Le prochain chantier est la déformation (M0). Voir l'[état actuel](current-state.md).
+Les jalons V0.0 à V0.5 sont terminés (V0.2 à V0.5 vérifiées en local, pas encore toutes en intégration continue ; l'essai à la main de la casse par l'auteur reste à faire). Ordre fixé par le responsable le 25 décembre 2026 : fluides (F1 et F2 faits en local, puis F3), ensuite les états de la matière (M3). M1 est en cours de validation. Voir l'[état actuel](current-state.md).
 
 Les étapes détaillées sont dans la [boucle de simulation](../design/simulation-loop.md) et les [cas de référence](../validation/reference-cases.md). La présentation des phases figure dans le [README](../../README.md).

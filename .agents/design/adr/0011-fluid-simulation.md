@@ -1,6 +1,6 @@
 # ADR 0011 — Simulation des fluides : résolue en SimulMax, par paliers en Optimix
 
-- **Statut** — accepté, interprétation de « simulation totale » et paliers compris ; rien n'est implémenté
+- **Statut** — accepté, interprétation de « simulation totale » et paliers compris ; F1 et F2 faits ([ADR 0029](0029-grid-projection-for-flows.md), [ADR 0030](0030-volume-of-fluid-for-free-surfaces.md)), couplage et paliers à faire
 - **Date** — 27 novembre 2026
 
 ## Contexte

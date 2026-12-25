@@ -2,9 +2,10 @@
 
 use super::*;
 
-/// Premières prédictions de collision : à partir de ce nombre de paires, on les
-/// répartit sur plusieurs cœurs.
-pub(super) const PARALLEL_PAIRS: usize = 512;
+/// À partir de ce nombre de paires qui peuvent se toucher, leurs prédictions sont
+/// réparties sur plusieurs cœurs. Une prédiction coûte 10 à 25 µs (mesuré dans un
+/// tas), réveiller les fils à peu près autant.
+pub(super) const PARALLEL_PAIRS: usize = 8;
 
 /// Au-delà, un corps n'est plus suivi choc par choc.
 pub(super) const IMPACTS_PER_BODY: u32 = 32;
@@ -194,6 +195,16 @@ pub(super) fn anisotropic(inverse_inertia: DMat3) -> bool {
             .any(|v| v.abs() > 1e-12 * trace)
 }
 
+/// Plus grande somme de ligne, en valeur absolue : majore la plus grande valeur
+/// propre.
+fn largest_row(matrix: DMat3) -> f64 {
+    let rows = matrix.transpose();
+    [rows.x_axis, rows.y_axis, rows.z_axis]
+        .iter()
+        .map(|row| row.abs().element_sum())
+        .fold(0.0, f64::max)
+}
+
 impl Track {
     fn at(&self, time: f64) -> DVec3 {
         self.position + self.motion * (time - self.time)
@@ -237,20 +248,36 @@ impl Track {
         }
     }
 
-    /// Borne de `|ω|` jusqu'à la fin du pas : `|L|` fois la plus grande valeur
-    /// propre de `I⁻¹` (bornée par la plus grande somme de ligne) pour un corps
-    /// non sphérique, dont la vitesse angulaire varie.
+    /// Borne de `|ω|` jusqu'à la fin du pas. Pour un corps non sphérique, `ω`
+    /// varie mais `L` et `2E = L · I⁻¹ L` sont constants (le point milieu
+    /// implicite les conserve) : avec `λ` la plus grande valeur propre de `I⁻¹`,
+    /// `|ω|² = L · I⁻² L ≤ 2 E λ`, et `|ω| ≤ λ |L|`.
     fn rate(&self) -> f64 {
         match self.body {
             Some((inverse_inertia, _)) => {
-                let rows = inverse_inertia.transpose();
-                let largest = [rows.x_axis, rows.y_axis, rows.z_axis]
-                    .iter()
-                    .map(|row| row.abs().element_sum())
-                    .fold(0.0, f64::max);
-                self.momentum.length() * largest
+                let largest = largest_row(inverse_inertia);
+                let own = self.orientation.inverse() * self.momentum;
+                let twice = own.dot(inverse_inertia * own).max(0.0);
+                // Un cheveu pour l'arrondi et la résolution du point milieu.
+                let steady = (twice * largest).sqrt() * (1.0 + 1e-6);
+                steady.min(self.momentum.length() * largest)
             }
             None => self.angular.length(),
+        }
+    }
+
+    /// Borne de `|n × ω|` sur une durée `span` (s) qui suit l'instant où la
+    /// vitesse angulaire vaut `spin`. Sans couple, `dω/dt = -I⁻¹ (ω × L)` :
+    /// `ω` ne s'écarte pas de `spin` de plus de `λ |ω| |L| span`.
+    fn turning(&self, normal: DVec3, spin: DVec3, span: f64) -> f64 {
+        let across = spin.cross(normal).length();
+        match self.body {
+            Some((inverse_inertia, _)) => {
+                let rate = self.rate();
+                let drift = largest_row(inverse_inertia) * rate * self.momentum.length() * span;
+                rate.min(across + drift)
+            }
+            None => across,
         }
     }
 
@@ -291,6 +318,26 @@ impl PartialEq for Event {
 
 impl Eq for Event {}
 
+/// Les boîtes balayées par ces deux pièces de `now` à la fin du pas se touchent.
+/// Écarte la plupart des paires, à bas coût.
+fn may_meet(
+    items: &[Item<'_>],
+    tracks: &[Track],
+    (radii, h): (&[f64], f64),
+    pair: (usize, usize),
+    now: f64,
+) -> bool {
+    let swept = |index: usize| {
+        let item = &items[index];
+        let track = &tracks[item.body];
+        let from = track.at(now);
+        let turning = track.spread(h, radii[item.body]);
+        item.bounds
+            .swept(from, from + track.motion * (1.0 - now), turning)
+    };
+    swept(pair.0).overlaps(&swept(pair.1))
+}
+
 pub(super) fn predict(
     items: &[Item<'_>],
     tracks: &[Track],
@@ -303,12 +350,7 @@ pub(super) fn predict(
     let (a, b) = (&tracks[p.body], &tracks[q.body]);
     let remaining = 1.0 - now;
     let (from_a, from_b) = (a.at(now), b.at(now));
-    let swept = |item: &Item<'_>, track: &Track, from: DVec3| {
-        let turning = track.spread(h, radii[item.body]);
-        item.bounds
-            .swept(from, from + track.motion * remaining, turning)
-    };
-    if !swept(&p, a, from_a).overlaps(&swept(&q, b, from_b)) {
+    if !may_meet(items, tracks, (radii, h), pair, now) {
         return None;
     }
     // Un rapprochement aussi lent qu'un appui n'est pas un choc, sauf pour une
@@ -347,18 +389,20 @@ pub(super) fn predict(
         };
         // Borne plus serrée : la distance reste au moins égale à la séparation
         // selon la normale `n` du début du saut, et un point qui tourne ne se
-        // rapproche selon `n` qu'à `|n × ω| r`, constant puisque `ω` l'est.
+        // rapproche selon `n` qu'à `|n × ω| r` (borné par [`Track::turning`]).
         // Un cube qui tourne à plat sur le sol ne compte donc plus comme un
-        // rapprochement. Pour un corps non sphérique, `ω` varie : `|ω|` au plus.
-        let turning = |track: &Track, normal: DVec3| match track.body {
-            Some(_) => track.rate(),
-            None => track.angular.cross(normal).length(),
+        // rapprochement.
+        let spin = |track: &Track, turn: DQuat| match track.body {
+            Some((inverse_inertia, _)) => world_inverse(turn, inverse_inertia) * track.momentum,
+            None => track.angular,
         };
+        let (spin_a, spin_b) = (spin(a, turn_a), spin(b, turn_b));
+        let left = remaining * h;
         let rate = |normal: DVec3| {
             (-normal.dot(motion)).max(0.0)
-                + (turning(a, normal) * radii[p.body] + turning(b, normal) * radii[q.body])
-                    * remaining
-                    * h
+                + (a.turning(normal, spin_a, left) * radii[p.body]
+                    + b.turning(normal, spin_b, left) * radii[q.body])
+                    * left
         };
         let tolerance = 1e-6 * scale;
         // Au contact (`u` atteint), l'avancée ne progresse plus : choc à cet
@@ -398,11 +442,27 @@ pub(super) fn predict(
         }
         let mut u = 0.0;
         for _ in 0..ADVANCES {
-            u += gap.distance / rate(gap.normal);
+            let speed = rate(gap.normal);
+            u += gap.distance / speed;
             if u >= 1.0 {
                 return None;
             }
-            let moved = at(u);
+            let mut moved = at(u);
+            // Tant que la normale du saut sépare encore nettement les pièces,
+            // leur séparation selon elle minore l'écart : on avance encore, sans
+            // recalculer l'écart (deux supports au lieu d'un GJK).
+            let enough = (0.25 * gap.distance).max(tolerance);
+            for _ in 0..ADVANCES {
+                let apart = geometry::along(moved.0, moved.1, gap.normal);
+                if apart <= enough {
+                    break;
+                }
+                u += apart / speed;
+                if u >= 1.0 {
+                    return None;
+                }
+                moved = at(u);
+            }
             gap = geometry::gap(moved.0, moved.1)?;
             if gap.distance <= tolerance {
                 break;
@@ -508,7 +568,6 @@ pub(super) fn sweep(
             0.0,
         )
     };
-    // En dessous, réveiller les threads coûte plus que le calcul.
     let first: Vec<Event> = gaps
         .compute()
         .map_from(PARALLEL_PAIRS, pairs.len(), |i| look(&pairs[i]))
@@ -612,23 +671,20 @@ pub(super) fn sweep(
         // Le déplacement suit toujours la vitesse. Si la rotation laisse les
         // centres se rapprocher, le contact qui reste est repris par `settle`.
 
+        // Paires à prédire de nouveau. Elles sont indépendantes, et la file les
+        // range : leur ordre d'arrivée n'importe pas.
+        let mut again: Vec<(usize, usize)> = Vec::new();
         let mut renew = |index: usize, body: usize, other: usize| {
             let item = &items[other];
             let movable = reacts(solids, &tracks, body) || reacts(solids, &tracks, item.body);
             let pair = (index.min(other), index.max(other));
-            if solids[body].inverse_mass > 0.0 && item.body != body && movable && pair != event.pair
+            if solids[body].inverse_mass > 0.0
+                && item.body != body
+                && movable
+                && pair != event.pair
+                && may_meet(items, &tracks, (radii, time_step), pair, now)
             {
-                queue.extend(
-                    predict(
-                        items,
-                        &tracks,
-                        (radii, time_step),
-                        (&resting, fast),
-                        pair,
-                        now,
-                    )
-                    .map(Reverse),
-                );
+                again.push(pair);
             }
         };
         if items.len() < GRID_ITEMS {
@@ -674,18 +730,16 @@ pub(super) fn sweep(
         // qu'un appui (la seule gravité, par exemple) n'est pas un nouveau choc :
         // `settle` le reprend.
         if reacts(solids, &tracks, a) || reacts(solids, &tracks, b) {
-            queue.extend(
-                predict(
-                    items,
-                    &tracks,
-                    (radii, time_step),
-                    (&resting, &[]),
-                    event.pair,
-                    now,
-                )
-                .map(Reverse),
-            );
+            again.push(event.pair);
         }
+        let look = |i: usize| {
+            let pair = again[i];
+            let fast = if pair == event.pair { &[][..] } else { fast };
+            let limits = (&resting[..], fast);
+            predict(items, &tracks, (radii, time_step), limits, pair, now)
+        };
+        let found = gaps.compute().map_from(PARALLEL_PAIRS, again.len(), look);
+        queue.extend(found.into_iter().flatten().map(Reverse));
     }
 
     for (solid, track) in solids.iter_mut().zip(&tracks) {
@@ -720,6 +774,45 @@ pub(super) fn sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Corps allongé en rotation libre : les bornes de l'avancée conservative
+    /// majorent la vitesse angulaire pendant tout le pas.
+    #[test]
+    fn the_turning_bounds_hold_for_a_tumbling_body() {
+        let inverse = DMat3::from_diagonal(DVec3::new(9.0, 1.0, 0.8));
+        for momentum in [
+            DVec3::new(0.4, 6.0, 0.3),
+            DVec3::new(2.0, 0.1, -3.0),
+            DVec3::new(0.0, 20.0, 1e-3),
+        ] {
+            let orientation = DQuat::from_scaled_axis(DVec3::new(0.3, -0.7, momentum.y));
+            let track = Track {
+                position: DVec3::ZERO,
+                time: 0.0,
+                orientation,
+                angular: DVec3::ZERO,
+                angle: 0.0,
+                rotated: false,
+                motion: DVec3::ZERO,
+                impacts: 0,
+                arrested: false,
+                version: 0,
+                momentum,
+                body: Some((inverse, world_inverse(orientation, inverse))),
+                frame: orientation,
+            };
+            let h = 1.0 / 120.0;
+            let spin = track.angular_at(0.0, h);
+            for i in 0..=100 {
+                let now = track.angular_at(f64::from(i) / 100.0, h);
+                assert!(now.length() <= track.rate(), "{now} rad/s");
+                for normal in [DVec3::X, DVec3::Y, DVec3::Z, spin.normalize()] {
+                    let across = now.cross(normal).length();
+                    assert!(across <= track.turning(normal, spin, h) + 1e-9);
+                }
+            }
+        }
+    }
 
     /// La grille propose, sans doublon, toute boîte qui en touche une autre,
     /// y compris après des déplacements et avec des boîtes immenses (plan).

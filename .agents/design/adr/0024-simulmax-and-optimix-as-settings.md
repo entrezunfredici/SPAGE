@@ -40,7 +40,9 @@ Depuis, le moteur a gagné plusieurs approximations, toutes en option : le somme
 | Sommeil partiel | `use_partial_sleeping` | Même chose avec un corps qui ne peut pas dormir (`tests/sleeping.rs`) |
 | Séparation économe (mode éco du jeu, ajoutée le 23 décembre 2026) | `use_economical_separation` | Piles identiques au bit près ; tas de 125 cubes sur 8 graines : aucune énergie créée, recouvrement borné, hauteur moyenne à `1 cm` près (`benchmarks`) |
 | Débris à sens unique (mode éco du jeu, ajoutés le 25 décembre 2026) | `set_debris` | Autres corps identiques au bit près (`tests/debris.rs`) ; effondrement comparé dans la [fiche](../../knowledge/physics/mechanics/debris.md) |
+| Chocs élastiques groupés bornés (mode éco du jeu : 256 passages au lieu de 4 000, ajoutés le 25 décembre 2026) | `set_elastic_effort` | Éboulis de 100 pièces, 4 départs : aucune énergie créée, recouvrement borné, hauteur moyenne à `2 cm` près (`a_bounded_elastic_effort_keeps_heaps_alike`, bac à sable) |
 | Finesse de la casse | `set_detail` (structures) | Fiche des [structures](../../knowledge/physics/mechanics/structures.md) |
+| Casse moins fine (mode éco du jeu : 16 morceaux au plus par objet détaché, ajoutée le 25 décembre 2026) | `set_fragments` (structures) | Nombre de morceaux borné, masse conservée, pièces tenues non limitées (`tests/structures.rs`) ; effondrement comparé sur 6 départs dans la fiche des [structures](../../knowledge/physics/mechanics/structures.md) |
 | Précision des éléments finis | `with_tolerance` (déformables) | Tests de convergence des déformables |
 
 ## Conséquences

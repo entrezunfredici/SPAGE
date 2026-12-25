@@ -9,6 +9,7 @@ members = [
     "crates/physics-waves",
     "crates/physics-optics",
     "crates/physics-acoustics",
+    "crates/physics-fluids",
     "apps/simulation-cli",
     "apps/sandbox",
     "benchmarks",
@@ -36,6 +37,9 @@ codegen-units = 1
 # retirer les vérifications internes. Essais de `physics-deformable` : environ
 # 30 s au lieu de plusieurs minutes.
 [profile.dev.package.physics-deformable]
+opt-level = 2
+
+[profile.dev.package.physics-fluids]
 opt-level = 2
 
 [profile.dev.package.engine-core]

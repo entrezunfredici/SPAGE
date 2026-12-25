@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Écarts entre pièces à partir desquels plusieurs fils les calculent.
+const SHARED_GAPS: usize = 32;
+
 /// Dernière étape des contacts (Guendelman, Bridson et Fedkiw 2003, section 8) :
 /// les paires qui se recouvriraient à la position de fin de pas, après les
 /// appuis, les chocs et les groupes serrés. Après un choc, le contact qui
@@ -128,14 +131,18 @@ pub(super) fn settle(
         let old = constraints.len();
         // Impulsions des tours précédents, dont les rebonds sont déjà rendus.
         let settled: Vec<(f64, DVec3)> = constraints.iter().map(|c| (c.push, c.drag)).collect();
-        for (first, second) in candidates(items, solids, &boxes) {
+        let mut pairs = candidates(items, solids, &boxes);
+        pairs.retain(|pair| !known.contains(pair));
+        // Les positions de fin ne changent pas pendant ce tour : les écarts sont
+        // indépendants.
+        let distances = gaps.compute().map_from(SHARED_GAPS, pairs.len(), |i| {
+            let (p, q) = (items[pairs[i].0], items[pairs[i].1]);
+            let (a, b) = (at_end[p.body], at_end[q.body]);
+            geometry::gap(p.at(a.0, a.1), q.at(b.0, b.1))
+        });
+        for (&(first, second), gap) in pairs.iter().zip(distances) {
             let (p, q) = (items[first], items[second]);
             let (a, b) = (p.body, q.body);
-            if solids[a].inverse_mass + solids[b].inverse_mass == 0.0
-                || known.contains(&(first, second))
-            {
-                continue;
-            }
             let (on_a, on_b) = (
                 p.at(at_end[a].0, at_end[a].1),
                 q.at(at_end[b].0, at_end[b].1),
@@ -149,7 +156,7 @@ pub(super) fn settle(
             } else {
                 -touching.max(2.0 * effort.slop * geometry::scale(p.size, q.size))
             };
-            let Some(found) = geometry::gap(on_a, on_b)
+            let Some(found) = gap
                 .filter(|gap| gap.distance <= limit)
                 .and_then(|gap| manifold(gap, on_a, on_b, touching))
             else {
@@ -191,6 +198,7 @@ pub(super) fn settle(
         // pleine précision, un tas de 60 cubes passait ici le double du temps
         // de tout le reste du pas (mesuré). Tolérances groupe par groupe ; les
         // groupes sans nouvelle contrainte ne sont pas repris.
+        let elastic_limit = effort.elastic.max(effort.iterations);
         let elastic = Tolerance::Speed(1e-13);
         let most = gained.iter().copied().fold(0.0, f64::max);
         let tolerance = Tolerance::Settling {
@@ -203,7 +211,7 @@ pub(super) fn settle(
             solids,
             &mut constraints,
             tolerance,
-            ITERATIONS,
+            elastic_limit,
             &settled,
         );
         // Position : chaque point finit au contact. Vitesse : un choc arrête
@@ -221,7 +229,7 @@ pub(super) fn settle(
                 solids,
                 &mut constraints,
                 Tolerance::ElasticOnly(&elastic, effort.iterations),
-                ITERATIONS,
+                elastic_limit,
                 &settled,
             );
         }
@@ -230,7 +238,7 @@ pub(super) fn settle(
             solids,
             &mut constraints,
             elastic,
-            (ITERATIONS, effort.iterations),
+            (elastic_limit, effort.iterations),
             &settled,
         );
         for ((total, s), (velocity, angular)) in bounced.iter_mut().zip(solids.iter()).zip(stopped)

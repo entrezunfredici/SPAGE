@@ -797,3 +797,61 @@ fn an_anchored_wall_passes_the_impact_to_the_bricks_it_frees() {
     // Le boulet ne repart pas comme d'un sol : il reste près du mur (avant : à 2,5 m).
     assert!(world.position(ball).y > -1.5, "{}", world.position(ball).y);
 }
+
+/// Dalle de béton lâchée sur une cale d'acier : volumes des morceaux de la dalle, et
+/// le sien.
+fn dropped_slab(most: Option<u32>) -> (Vec<f64>, f64) {
+    let mut world = World::new();
+    world.structures.set_fragments(most);
+    let (wedge, half) = (DVec3::new(0.3, 0.3, 0.1), DVec3::new(1.6, 1.6, 0.125));
+    let low = DVec3::new(0.0, 0.0, 0.101);
+    world.block(low, wedge, "ACIER", Fixing::Anchor);
+    let high = DVec3::new(0.2, 0.1, 6.0);
+    let slab = world.block(high, half, "BETON", Fixing::Resting);
+    world.run(240);
+    let whole = 8.0 * half.x * half.y * half.z;
+    // La cale peut casser aussi : seuls comptent les morceaux issus de la dalle.
+    let mut pieces = vec![(slab, whole)];
+    for fracture in &world.fractures {
+        if let Some(rank) = pieces.iter().position(|&(id, _)| id == fracture.part) {
+            pieces.swap_remove(rank);
+            pieces.extend(fracture.fragments.iter().map(|f| (f.id, f.volume)));
+        }
+    }
+    (
+        pieces.into_iter().map(|(_, volume)| volume).collect(),
+        whole,
+    )
+}
+
+/// Écart de la casse moins fine ([`Structures::set_fragments`]) : un objet libre donne
+/// au plus le nombre de morceaux demandé, sans perdre de volume, et casse encore.
+#[test]
+fn a_loose_object_breaks_into_a_bounded_number_of_pieces() {
+    let (free, whole) = dropped_slab(None);
+    let (few, _) = dropped_slab(Some(4));
+    println!("{} morceaux sans limite, {} avec", free.len(), few.len());
+    assert!(free.len() > 4, "{} morceaux sans limite", free.len());
+    assert!((2..=4).contains(&few.len()), "{} morceaux", few.len());
+    assert!((few.iter().sum::<f64>() - whole).abs() < 1e-6 * whole);
+    assert!(few.iter().all(|&v| v >= whole / 4.0 * (1.0 - 1e-6)));
+}
+
+/// Ce qui tient encore à autre chose n'est pas limité : même interdite de tout
+/// morceau, une poutre de pierre scellée surchargée se rompt.
+#[test]
+fn a_held_beam_still_breaks_whatever_the_limit() {
+    let broken = |most: Option<u32>| {
+        let mut world = World::new();
+        world.structures.set_fragments(most);
+        let post = DVec3::new(0.2, 0.2, 0.5);
+        world.block(DVec3::new(0.0, 0.0, 0.5), post, "GRANITE", Fixing::Anchor);
+        let beam = DVec3::new(5.0, 0.2, 0.05);
+        world.block(DVec3::new(4.8, 0.0, 1.05), beam, "GRANITE", Fixing::Cement);
+        world.run(20);
+        world.fractures.len()
+    };
+    let free = broken(None);
+    assert!(free > 0, "la poutre tient");
+    assert!(broken(Some(1)) > 0, "la limite a empêché la rupture");
+}

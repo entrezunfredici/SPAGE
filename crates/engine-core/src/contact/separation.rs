@@ -8,11 +8,13 @@ use super::*;
 ///
 /// `pulls` donne, pour chaque corps, la direction des forces extérieures du pas
 /// (unitaire, nulle sans force) : elle sert au repli de [`shock_separate`].
+/// `pushed` reçoit les paires de corps écartées, avec doublons.
 pub(crate) fn separate(
     solids: &mut [Solid],
     pulls: &[DVec3],
     effort: Effort,
     gaps: &mut Gaps,
+    pushed: &mut Vec<(usize, usize)>,
 ) -> bool {
     let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
     let items = pieces(solids, &colliders);
@@ -28,7 +30,7 @@ pub(crate) fn separate(
             })
             .collect();
         let pairs = candidates(&items, solids, &boxes);
-        clear = separate_pairs(solids, pulls, &items, &pairs, effort, gaps);
+        clear = separate_pairs(solids, pulls, &items, &pairs, effort, gaps, pushed);
         // Un corps poussé au-delà de sa marge a pu entrer dans un voisin absent
         // de la liste : elle est refaite.
         let strayed = items
@@ -39,6 +41,116 @@ pub(crate) fn separate(
         }
     }
     clear
+}
+
+/// Recouvrement, relatif à la taille des pièces, au-delà duquel une rotation du pas
+/// peut être annulée ([`untwist`]).
+const TWIST: f64 = 1e-2;
+/// Deux poussées unitaires sont opposées si leur produit scalaire est sous `-OPPOSED`.
+const OPPOSED: f64 = 0.5;
+/// Tours au plus de [`untwist`] : une rotation annulée peut en découvrir une autre.
+const UNTWISTS: usize = 4;
+
+/// Annule la rotation du pas des corps qu'elle enfonce **profondément** dans un
+/// voisin : un morceau écrasé entre deux corps lourds, que les contacts n'ont pas
+/// empêché de pivoter. [`separate`] ne tourne rien ; il devrait sinon soulever tout
+/// ce qui repose dessus, sans que rien ne fournisse ce travail (`6,4 t` levées de
+/// `4 cm` par un morceau de 30 kg : `14 kJ`, mesuré).
+///
+/// Seulement pour un corps **écrasé**, poussé de deux côtés opposés par des corps
+/// plus lourds : un éclat libre qui touche le sol en tournant n'a qu'à reculer, et
+/// lui rendre son orientation à chaque pas entretenait sa rotation (un bloc brisé
+/// donnait 26 morceaux au lieu de 6).
+///
+/// `starts` : orientation au début du pas, `None` pour un corps à laisser. Un corps
+/// n'est ramené que si cela retire au moins la moitié du recouvrement. Retourne les
+/// corps ramenés.
+pub(crate) fn untwist(
+    solids: &mut [Solid],
+    starts: &[Option<DQuat>],
+    gaps: &mut Gaps,
+) -> Vec<usize> {
+    let mut undone = Vec::new();
+    for _ in 0..UNTWISTS {
+        let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
+        let items = pieces(solids, &colliders);
+        // Corde décrite par le point le plus éloigné, pour écarter à bas coût les
+        // paires qu'aucune rotation n'a pu enfoncer.
+        let radii = radii(&items, solids.len());
+        let swing: Vec<f64> = (0..solids.len())
+            .map(|k| match starts[k] {
+                Some(start) if solids[k].inverse_mass > 0.0 => {
+                    radii[k] * start.angle_between(solids[k].orientation)
+                }
+                _ => 0.0,
+            })
+            .collect();
+        let boxes: Vec<Bounds> = items
+            .iter()
+            .map(|item| {
+                let end = solids[item.body].end;
+                item.bounds.swept(end, end, 0.0)
+            })
+            .collect();
+        // Recouvrements profonds : paire, écart, et poussée que chacun y reçoit.
+        let mut deep = Vec::new();
+        for (first, second) in candidates(&items, solids, &boxes) {
+            let (p, q) = (items[first], items[second]);
+            let limit = TWIST * geometry::scale(p.size, q.size);
+            let (a, b) = (&solids[p.body], &solids[q.body]);
+            let (on_a, on_b) = (p.at(a.end, a.orientation), q.at(b.end, b.orientation));
+            if swing[p.body] + swing[q.body] > limit
+                && let Some(gap) = gaps.gap(on_a, on_b)
+                && gap.distance < -limit
+            {
+                deep.push(((p, q), gap));
+            }
+        }
+        // Écrasé : poussé de deux côtés opposés par des corps plus lourds que lui.
+        // Un corps libre qui touche en tournant n'a qu'à reculer.
+        let crushed = |body: usize| {
+            let pushes = deep.iter().filter_map(|((p, q), gap)| {
+                let (other, push) = match body {
+                    _ if body == p.body => (q.body, gap.normal),
+                    _ if body == q.body => (p.body, -gap.normal),
+                    _ => return None,
+                };
+                (solids[other].inverse_mass < solids[body].inverse_mass).then_some(push)
+            });
+            let pushes: Vec<DVec3> = pushes.collect();
+            pushes
+                .iter()
+                .any(|a| pushes.iter().any(|b| a.dot(*b) < -OPPOSED))
+        };
+        let mut back = Vec::new();
+        for ((p, q), gap) in &deep {
+            for (own, other) in [(p, q), (q, p)] {
+                let Some(start) = starts[own.body].filter(|_| crushed(own.body)) else {
+                    continue;
+                };
+                let (a, b) = (&solids[own.body], &solids[other.body]);
+                let freed = gaps
+                    .gap(own.at(a.end, start), other.at(b.end, b.orientation))
+                    .map_or(0.0, |gap| gap.distance);
+                if freed >= 0.5 * gap.distance {
+                    back.push(own.body);
+                }
+            }
+        }
+        back.sort_unstable();
+        back.dedup();
+        back.retain(|body| !undone.contains(body));
+        if back.is_empty() {
+            break;
+        }
+        for &body in &back {
+            if let Some(start) = starts[body] {
+                solids[body].orientation = start;
+            }
+        }
+        undone.extend(back);
+    }
+    undone
 }
 
 /// Recherches de paires voisines au plus, par appel de [`separate`].
@@ -52,6 +164,7 @@ fn separate_pairs(
     pairs: &[(usize, usize)],
     effort: Effort,
     gaps: &mut Gaps,
+    pushed: &mut Vec<(usize, usize)>,
 ) -> bool {
     // Groupes de paires reliées par un corps mobile : chacun est séparé seul,
     // avec ses propres tours et son propre repli, comme s'il était seul dans la
@@ -87,7 +200,7 @@ fn separate_pairs(
     }
     let mut clear = true;
     for group in &groups {
-        clear &= separate_group(solids, pulls, items, group, effort, gaps);
+        clear &= separate_group(solids, pulls, items, group, effort, gaps, pushed);
     }
     clear
 }
@@ -100,6 +213,7 @@ fn separate_group(
     pairs: &[(usize, usize)],
     effort: Effort,
     gaps: &mut Gaps,
+    pushed: &mut Vec<(usize, usize)>,
 ) -> bool {
     // Pour chaque paire, position relative des deux corps au dernier écart connu,
     // et cet écart. Ici rien ne tourne : une translation relative de `d` change
@@ -166,6 +280,7 @@ fn separate_group(
                     correction * solids[a].inverse_mass,
                     correction * solids[b].inverse_mass,
                 );
+                pushed.push((a, b));
                 solids[a].end += to_a;
                 solids[b].end -= to_b;
             }
@@ -182,7 +297,160 @@ fn separate_group(
             }
         }
     }
-    shock_separate(solids, pulls, items, pairs, effort, gaps)
+    project(solids, items, pairs, effort, gaps, pushed)
+        || shock_separate(solids, pulls, items, pairs, effort, gaps, pushed)
+}
+
+/// Résolutions d'ensemble au plus de [`project`], chacune avec les normales de la
+/// précédente.
+const PROJECTIONS: usize = 8;
+/// Passages au plus d'une de ces résolutions.
+const PROJECTION_PASSES: usize = 512;
+/// Résolutions sans progrès avant d'abandonner : il n'y a sans doute pas de solution.
+const PROJECTION_STALL: usize = 2;
+/// Déplacement total au plus d'un corps, en fois le plus grand recouvrement de
+/// départ. Entre deux faces presque parallèles et opposées, la seule solution est
+/// de sortir la pièce par le côté, aussi loin que l'on veut : sans cette borne, un
+/// morceau d'immeuble était envoyé à 25 m de haut.
+const PROJECTION_REACH: f64 = 10.0;
+
+/// Écarte **ensemble** toutes les paires d'un groupe que la séparation paire par
+/// paire n'a pas défait : un éclat léger coincé entre deux corps lourds y recule
+/// presque seul, d'un corps à l'autre.
+///
+/// On cherche les translations `x` qui minimisent `½ Σ m |x|²` sous
+/// `n · (x_a - x_b) ≥ -d` pour chaque paire, `d` son écart et `n` sa normale. C'est
+/// le problème des impulsions sans frottement, `x` jouant la vitesse : même
+/// solveur. En translation, la séparation selon `n` est exactement linéaire et
+/// minore l'écart : une solution ne laisse aucun recouvrement entre les paires
+/// retenues. Les écarts sont relus ensuite, avec les nouveaux voisins.
+///
+/// Garde le meilleur état atteint, le départ compris ; `true` si plus rien ne se
+/// recouvre.
+fn project(
+    solids: &mut [Solid],
+    items: &[Item<'_>],
+    pairs: &[(usize, usize)],
+    effort: Effort,
+    gaps: &mut Gaps,
+    pushed: &mut Vec<(usize, usize)>,
+) -> bool {
+    let mut bodies: Vec<usize> = pairs
+        .iter()
+        .flat_map(|&(first, second)| [items[first].body, items[second].body])
+        .collect();
+    bodies.sort_unstable();
+    bodies.dedup();
+    let rank = |body: usize| bodies.binary_search(&body).unwrap_or_default();
+    let mut best = (f64::INFINITY, Vec::new());
+    let mut reach = 0.0;
+    let mut idle = 0;
+    let from: Vec<DVec3> = bodies.iter().map(|&body| solids[body].end).collect();
+    let mut most = 0.0;
+    for round in 0..=PROJECTIONS {
+        // Voisins que le déplacement attendu, de l'ordre des recouvrements, peut
+        // atteindre ; au premier tour, il n'est pas encore connu.
+        let near = |&(first, second): &(usize, usize)| {
+            let place = |item: &Item<'_>| {
+                let end = solids[item.body].end;
+                item.bounds.swept(end, end, reach)
+            };
+            place(&items[first]).overlaps(&place(&items[second]))
+        };
+        let close: Vec<(usize, usize)> = pairs.iter().copied().filter(near).collect();
+        let on = |&(first, second): &(usize, usize)| {
+            let (p, q) = (items[first], items[second]);
+            let (a, b) = (&solids[p.body], &solids[q.body]);
+            (p.at(a.end, a.orientation), q.at(b.end, b.orientation))
+        };
+        gaps.prepare(close.iter().map(on));
+        let mut worst = 0.0_f64;
+        let mut deepest = 0.0_f64;
+        let mut finest = f64::INFINITY;
+        let mut found = Vec::with_capacity(close.len());
+        for pair in &close {
+            let (on_a, on_b) = on(pair);
+            let Some(gap) = gaps.gap(on_a, on_b) else {
+                continue;
+            };
+            let (p, q) = (items[pair.0], items[pair.1]);
+            let scale = geometry::scale(p.size, q.size);
+            finest = finest.min(scale);
+            deepest = deepest.max(-gap.distance);
+            if gap.distance < -effort.slop * scale {
+                worst = worst.max(-gap.distance / scale);
+            }
+            found.push(((p.body, q.body), gap));
+        }
+        if worst < best.0 {
+            best = (worst, bodies.iter().map(|&body| solids[body].end).collect());
+            idle = 0;
+        } else {
+            idle += 1;
+        }
+        if worst == 0.0 {
+            return true;
+        }
+        if round == PROJECTIONS || idle == PROJECTION_STALL {
+            break;
+        }
+        if round == 0 {
+            most = PROJECTION_REACH * deepest;
+        }
+        reach = 2.0 * deepest;
+        let mut moves: Vec<Solid> = bodies
+            .iter()
+            .map(|&body| Solid {
+                velocity: DVec3::ZERO,
+                angular: DVec3::ZERO,
+                inverse_inertia: DMat3::ZERO,
+                ..solids[body].clone()
+            })
+            .collect();
+        let mut constraints: Vec<Constraint> = found
+            .into_iter()
+            .map(|((a, b), gap)| {
+                let mut c = Constraint::new(
+                    &moves,
+                    (rank(a), rank(b)),
+                    DVec3::ZERO,
+                    (DVec3::ZERO, DVec3::ZERO),
+                    gap.normal,
+                );
+                c.friction = 0.0;
+                c.target = -gap.distance;
+                c
+            })
+            .collect();
+        iterate(
+            gaps.compute(),
+            &mut moves,
+            &mut constraints,
+            Tolerance::Fixed(0.1 * effort.slop * finest),
+            PROJECTION_PASSES,
+        );
+        let ends: Vec<DVec3> = bodies
+            .iter()
+            .zip(&moves)
+            .map(|(&body, moved)| solids[body].end + moved.velocity)
+            .collect();
+        let fits = |(end, from): (&DVec3, &DVec3)| (*end - *from).length() <= most;
+        // Faux aussi pour une valeur non finie.
+        if !ends.iter().zip(&from).all(fits) {
+            break;
+        }
+        let active = constraints.iter().filter(|c| c.push > 0.0);
+        pushed.extend(active.map(|c| (bodies[c.a], bodies[c.b])));
+        for (&body, end) in bodies.iter().zip(ends) {
+            if solids[body].inverse_mass > 0.0 {
+                solids[body].end = end;
+            }
+        }
+    }
+    for (&body, &end) in bodies.iter().zip(&best.1) {
+        solids[body].end = end;
+    }
+    false
 }
 
 /// Séparation économe : elle passe au repli quand le pire recouvrement n'a
@@ -211,6 +479,7 @@ pub(super) fn shock_separate(
     pairs: &[(usize, usize)],
     effort: Effort,
     gaps: &mut Gaps,
+    pushed: &mut Vec<(usize, usize)>,
 ) -> bool {
     // Hauteur d'une paire : celle de son corps mobile le plus bas, comptée
     // contre la direction des forces.
@@ -255,11 +524,30 @@ pub(super) fn shock_separate(
                 wb = 0.0;
             }
             let correction = gap.normal * (-gap.distance / (wa + wb));
+            pushed.push((a, b));
             solids[a].end += correction * wa;
             solids[b].end -= correction * wb;
         }
         if clear {
             return true;
+        }
+    }
+    // Pas de solution (un débris écrasé entre deux corps qu'il ne peut pas
+    // pousser) : le sol a le dernier mot, rien ne finit dessous.
+    for &(first, second) in pairs {
+        for (of, plane) in [(first, second), (second, first)] {
+            let (p, q) = (items[of], items[plane]);
+            if q.shape.plane_normal().is_none() || solids[p.body].inverse_mass == 0.0 {
+                continue;
+            }
+            let (a, b) = (&solids[p.body], &solids[q.body]);
+            let (on_a, on_b) = (p.at(a.end, a.orientation), q.at(b.end, b.orientation));
+            if let Some(gap) = gaps.gap(on_a, on_b)
+                && gap.distance < 0.0
+            {
+                pushed.push((p.body, q.body));
+                solids[p.body].end -= gap.normal * gap.distance;
+            }
         }
     }
     false
@@ -268,19 +556,18 @@ pub(super) fn shock_separate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Cuboid;
+    use crate::{Cuboid, Plane};
 
-    /// Un cube lourd pousse un cube léger bien au-delà de la marge de recherche,
-    /// jusque dans un troisième qui n'était pas voisin au départ : aucun
-    /// recouvrement ne reste.
-    #[test]
-    fn a_piece_pushed_into_a_new_neighbour_is_separated_from_it() {
-        let shape = Arc::new(Cuboid::new(DVec3::splat(0.5)).unwrap());
-        let collider = Collider::new(shape, 0.0).unwrap();
-        let solid = |id: usize, x: f64, inverse_mass: f64| Solid {
+    /// Cube (ou sol, `None`) immobile et sans rotation.
+    fn solid(id: usize, half: Option<f64>, at: DVec3, inverse_mass: f64) -> Solid {
+        let shape: Arc<dyn Shape> = match half {
+            Some(half) => Arc::new(Cuboid::new(DVec3::splat(half)).unwrap()),
+            None => Arc::new(Plane::new(DVec3::Z).unwrap()),
+        };
+        Solid {
             id,
-            start: DVec3::X * x,
-            end: DVec3::X * x,
+            start: at,
+            end: at,
             previous: DVec3::ZERO,
             velocity: DVec3::ZERO,
             orientation: DQuat::IDENTITY,
@@ -288,13 +575,140 @@ mod tests {
             angular: DVec3::ZERO,
             inverse_mass,
             inverse_inertia: DMat3::ZERO,
-            collider: collider.clone(),
+            collider: Collider::new(shape, 0.0).unwrap(),
             turned: None,
+        }
+    }
+
+    /// Un éclat de 1 kg coincé **de côté** entre deux blocs de 1 et 2 t, posés au
+    /// sol : la séparation économe et ses tours ordinaires n'y suffisent pas.
+    #[test]
+    fn a_chip_wedged_sideways_between_heavy_blocks_is_freed() {
+        let mut solids = [
+            solid(0, None, DVec3::ZERO, 0.0),
+            solid(1, Some(0.5), DVec3::new(-0.54, 0.0, 0.5), 1e-3),
+            solid(2, Some(0.05), DVec3::new(0.0, 0.0, 0.05), 1.0),
+            solid(3, Some(0.5), DVec3::new(0.54, 0.0, 0.5), 5e-4),
+        ];
+        let center = |s: &[Solid]| 1e3 * s[1].end + s[2].end + 2e3 * s[3].end;
+        let before = center(&solids);
+        let effort = Effort {
+            separations: 60,
+            slop: 1e-5,
+            economical: true,
+            ..Effort::default()
         };
-        // Écart de 0,3 m entre le deuxième et le troisième : hors des marges.
-        let mut solids = [solid(0, 0.0, 0.0), solid(1, 0.6, 1.0), solid(2, 1.9, 1.0)];
+        let pulls = [DVec3::ZERO, -DVec3::Z, -DVec3::Z, -DVec3::Z];
+        assert!(separate(
+            &mut solids,
+            &pulls,
+            effort,
+            &mut Gaps::default(),
+            &mut Vec::new()
+        ));
+        for pair in [(1, 2), (2, 3)] {
+            let apart = solids[pair.1].end.x - solids[pair.0].end.x;
+            assert!(apart >= 0.55 - 1e-6, "{pair:?} : {apart} m");
+        }
+        // Le plus petit déplacement : le centre de masse ne bouge pas.
+        assert!((center(&solids) - before).x.abs() < 1e-6 * 3e3);
+    }
+
+    /// Un montant qui pivote sous une dalle de 5 t s'y enfonce : sa rotation est
+    /// annulée, et la dalle n'est pas soulevée. Le même montant, seul sur le sol,
+    /// garde sa rotation.
+    #[test]
+    fn a_post_crushed_while_turning_does_not_lift_the_slab() {
+        let turn = DQuat::from_rotation_y(0.2);
+        let mut solids = [
+            solid(0, None, DVec3::ZERO, 0.0),
+            solid(1, Some(0.1), DVec3::new(0.0, 0.0, 0.1), 1.0 / 30.0),
+            solid(2, Some(1.0), DVec3::new(0.0, 0.0, 1.2), 1.0 / 5e3),
+            solid(3, Some(0.1), DVec3::new(5.0, 0.0, 0.1), 1.0 / 30.0),
+        ];
+        solids[1].orientation = turn;
+        solids[3].orientation = turn;
+        let still = Some(DQuat::IDENTITY);
+        let starts = [None, still, still, still];
         let mut gaps = Gaps::default();
-        let clear = separate(&mut solids, &[DVec3::ZERO; 3], Effort::default(), &mut gaps);
+        assert_eq!(untwist(&mut solids, &starts, &mut gaps), [1]);
+        assert_eq!(solids[1].orientation, DQuat::IDENTITY);
+        assert_eq!(solids[3].orientation, turn);
+        assert!(separate(
+            &mut solids,
+            &[-DVec3::Z; 4],
+            Effort::default(),
+            &mut gaps,
+            &mut Vec::new()
+        ));
+        assert!((solids[2].end.z - 1.2).abs() < 1e-8, "{}", solids[2].end);
+    }
+
+    /// Pincé entre deux faces fixes presque parallèles, un cube n'a d'issue que
+    /// très loin sur le côté : il n'y est pas envoyé.
+    #[test]
+    fn a_pinched_piece_is_not_thrown_away() {
+        let tilt = |angle: f64| DQuat::from_rotation_y(angle);
+        let mut solids = [
+            solid(0, Some(1.0), DVec3::new(-1.09, 0.0, 0.0), 0.0),
+            solid(1, Some(0.1), DVec3::ZERO, 1.0),
+            solid(2, Some(1.0), DVec3::new(1.09, 0.0, 0.0), 0.0),
+        ];
+        solids[0].orientation = tilt(0.01);
+        solids[2].orientation = tilt(-0.01);
+        let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
+        let items = pieces(&solids, &colliders);
+        let (effort, mut gaps) = (Effort::default(), Gaps::default());
+        project(
+            &mut solids,
+            &items,
+            &[(0, 1), (1, 2)],
+            effort,
+            &mut gaps,
+            &mut Vec::new(),
+        );
+        // Enfoncé d'environ 1 cm de chaque côté.
+        let moved = solids[1].end.length();
+        assert!(moved < 0.15, "envoyé à {moved} m");
+    }
+
+    /// Écrasé entre le sol et un bloc qu'il ne peut pas pousser, un débris n'a pas
+    /// de place : il reste au-dessus du sol.
+    #[test]
+    fn a_crushed_debris_never_ends_under_the_ground() {
+        let mut solids = [
+            solid(0, Some(0.05), DVec3::new(0.0, 0.0, 0.0), 1.0),
+            solid(1, Some(0.5), DVec3::new(0.0, 0.0, 0.52), 0.0),
+            solid(2, None, DVec3::ZERO, 0.0),
+        ];
+        let pulls = [-DVec3::Z, DVec3::ZERO, DVec3::ZERO];
+        let effort = Effort::default();
+        assert!(!separate(
+            &mut solids,
+            &pulls,
+            effort,
+            &mut Gaps::default(),
+            &mut Vec::new()
+        ));
+        assert!(solids[0].end.z >= 0.05 - 1e-9, "{}", solids[0].end);
+    }
+
+    /// Un cube lourd pousse un cube léger bien au-delà de la marge de recherche,
+    /// jusque dans un troisième qui n'était pas voisin au départ : aucun
+    /// recouvrement ne reste.
+    #[test]
+    fn a_piece_pushed_into_a_new_neighbour_is_separated_from_it() {
+        let cube = |id, x, inverse_mass| solid(id, Some(0.5), DVec3::X * x, inverse_mass);
+        // Écart de 0,3 m entre le deuxième et le troisième : hors des marges.
+        let mut solids = [cube(0, 0.0, 0.0), cube(1, 0.6, 1.0), cube(2, 1.9, 1.0)];
+        let mut gaps = Gaps::default();
+        let clear = separate(
+            &mut solids,
+            &[DVec3::ZERO; 3],
+            Effort::default(),
+            &mut gaps,
+            &mut Vec::new(),
+        );
         assert!(clear);
         for pair in solids.windows(2) {
             let distance = pair[1].end.x - pair[0].end.x;

@@ -92,35 +92,12 @@ fn root(parents: &mut [usize], mut index: usize) -> usize {
 /// translation sont modifiées sur place.
 ///
 /// `links` relie les corps qui ont interagi ; un indice au moins égal au nombre
-/// de corps désigne un corps fixe.
-pub(crate) fn dissipate(bodies: &mut [Motion], links: &[(usize, usize)]) -> Vec<f64> {
+/// de corps désigne un corps fixe. Un excès de plus de `most` fois l'énergie du
+/// groupe est laissé.
+pub(crate) fn dissipate(bodies: &mut [Motion], links: &[(usize, usize)], most: f64) -> Vec<f64> {
     let count = bodies.len();
-    let mut parents: Vec<usize> = (0..count).collect();
-    let mut anchored = vec![false; count];
-    let mut touched = vec![false; count];
-    for &(a, b) in links {
-        for (body, other) in [(a, b), (b, a)] {
-            if body < count {
-                touched[body] = true;
-                anchored[body] |= other >= count;
-            }
-        }
-        if a < count && b < count {
-            let (first, second) = (root(&mut parents, a), root(&mut parents, b));
-            parents[first.max(second)] = first.min(second);
-        }
-    }
-
     let mut spin = vec![1.0; count];
-    if links.is_empty() {
-        return spin;
-    }
-    // Une seule passe : corps de chaque groupe, rangés sous sa racine.
-    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); count];
-    for (i, _) in touched.iter().enumerate().filter(|(_, touched)| **touched) {
-        groups[root(&mut parents, i)].push(i);
-    }
-    for members in groups.into_iter().filter(|members| !members.is_empty()) {
+    for (members, anchored) in groups(count, links, |_| false) {
         let excess: f64 = members
             .iter()
             .map(|&i| {
@@ -136,7 +113,7 @@ pub(crate) fn dissipate(bodies: &mut [Motion], links: &[(usize, usize)]) -> Vec<
             continue;
         }
         // Sans appui fixe, le mouvement d'ensemble du groupe est conservé.
-        let drift = if members.iter().any(|&i| anchored[i]) {
+        let drift = if anchored {
             DVec3::ZERO
         } else {
             let total: f64 = members.iter().map(|&i| bodies[i].mass).sum();
@@ -152,7 +129,7 @@ pub(crate) fn dissipate(bodies: &mut [Motion], links: &[(usize, usize)]) -> Vec<
                 0.5 * body.mass * (body.velocity - drift).length_squared() + body.rotation
             })
             .sum();
-        if available <= 0.0 {
+        if available <= 0.0 || excess > most * available {
             continue;
         }
         let factor = (1.0 - excess.min(available) / available).sqrt();
@@ -162,6 +139,48 @@ pub(crate) fn dissipate(bodies: &mut [Motion], links: &[(usize, usize)]) -> Vec<
         }
     }
     spin
+}
+
+/// Groupes de corps reliés par `links`, dans l'ordre de leur plus petit rang, et si
+/// l'un touche un corps fixe : de rang au moins `count`, ou tel que `fixed`. Un corps
+/// fixe ne relie pas les groupes qui le touchent.
+pub(crate) fn groups(
+    count: usize,
+    links: &[(usize, usize)],
+    fixed: impl Fn(usize) -> bool,
+) -> Vec<(Vec<usize>, bool)> {
+    if links.is_empty() {
+        return Vec::new();
+    }
+    let free = |body: usize| body < count && !fixed(body);
+    let mut parents: Vec<usize> = (0..count).collect();
+    let mut anchored = vec![false; count];
+    let mut touched = vec![false; count];
+    for &(a, b) in links {
+        for (body, other) in [(a, b), (b, a)] {
+            if free(body) {
+                touched[body] = true;
+                anchored[body] |= !free(other);
+            }
+        }
+        if free(a) && free(b) {
+            let (first, second) = (root(&mut parents, a), root(&mut parents, b));
+            parents[first.max(second)] = first.min(second);
+        }
+    }
+    // Une seule passe : corps de chaque groupe, rangés sous sa racine.
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (i, _) in touched.iter().enumerate().filter(|(_, touched)| **touched) {
+        groups[root(&mut parents, i)].push(i);
+    }
+    groups
+        .into_iter()
+        .filter(|members| !members.is_empty())
+        .map(|members| {
+            let held = members.iter().any(|&i| anchored[i]);
+            (members, held)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -187,7 +206,7 @@ mod tests {
         // Deux corps qui se sont « fabriqué » de l'énergie : ±2 au lieu de ±1.
         let mut bodies = [body(1.0, 3.0, 4.0), body(1.0, 1.0, 0.0)];
         // Vol libre : 5 J ; après contact : 8 J.
-        dissipate(&mut bodies, &[(0, 1)]);
+        dissipate(&mut bodies, &[(0, 1)], f64::INFINITY);
         let energy: f64 = bodies
             .iter()
             .map(|b| 0.5 * b.velocity.length_squared())
@@ -200,7 +219,7 @@ mod tests {
     fn passive_contacts_are_left_untouched() {
         let mut bodies = [body(1.0, 2.0, 1.0), body(1.0, 0.0, 5.0)];
         // Aucun lien pour le second : il n'est pas concerné.
-        let spin = dissipate(&mut bodies, &[(0, 2)]);
+        let spin = dissipate(&mut bodies, &[(0, 2)], f64::INFINITY);
         assert_eq!(spin, [1.0, 1.0]);
         assert_eq!(bodies[0].velocity, DVec3::X);
         assert_eq!(bodies[1].velocity, 5.0 * DVec3::X);

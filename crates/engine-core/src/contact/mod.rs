@@ -36,7 +36,7 @@ use continuous::*;
 use impact::*;
 use jamming::*;
 use resting::*;
-pub(crate) use separation::separate;
+pub(crate) use separation::{separate, untwist};
 use settling::*;
 
 /// Ce qui permet à un corps d'en toucher un autre.
@@ -147,6 +147,8 @@ pub struct ContactImpulse {
 pub(crate) struct Log {
     /// Corps qui ont rebondi, par rang.
     pub(crate) links: Vec<(usize, usize)>,
+    /// Corps qui se sont poussés, appuis compris, par rang.
+    pub(crate) touching: Vec<(usize, usize)>,
     pub(crate) impulses: Vec<ContactImpulse>,
     /// Énergie par cause pendant la résolution (sans `total`, `sleep` ni
     /// `residual`, mesurés par la simulation).
@@ -154,7 +156,7 @@ pub(crate) struct Log {
 }
 
 impl Log {
-    /// Corps liés par un rebond : seuls concernés par le bilan d'énergie. Un
+    /// Corps liés par un rebond : seuls concernés par le bilan d'énergie complet. Un
     /// appui ou un basculement lent n'y entre pas, sinon le bilan retirerait la
     /// vitesse que la gravité vient de donner et figerait les corps.
     fn bounces(&mut self, constraints: &[Constraint]) {
@@ -171,6 +173,7 @@ impl Log {
             if impulse == DVec3::ZERO {
                 continue;
             }
+            self.touching.push((c.a, c.b));
             let sides = [
                 (c.a, c.parts.0, c.b, c.parts.1, impulse),
                 (c.b, c.parts.1, c.a, c.parts.0, -impulse),
@@ -338,6 +341,9 @@ pub(crate) struct Effort {
     /// Séparation **économe** : passer au repli dès que la séparation
     /// ordinaire stagne, au lieu d'épuiser ses tours.
     pub(crate) economical: bool,
+    /// Passages au plus d'un groupe de chocs élastiques en fin de pas (`settle`) ;
+    /// jamais moins que `iterations`.
+    pub(crate) elastic: usize,
 }
 
 impl Default for Effort {
@@ -347,6 +353,7 @@ impl Default for Effort {
             separations: 200,
             slop: 1e-9,
             economical: false,
+            elastic: ITERATIONS,
         }
     }
 }

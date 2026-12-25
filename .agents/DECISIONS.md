@@ -29,6 +29,8 @@
 | [ADR 0027 — La lumière par l'optique géométrique](design/adr/0027-geometrical-optics.md) | Acceptée |
 | [ADR 0026 — Frottement dans la résolution du solide déformable](design/adr/0026-friction-in-the-solve.md) | Option 4 retenue ; phase 1 faite, cible à 10 % atteinte (98,6 %) |
 | [ADR 0028 — Le son calculé par les vibrations des corps](design/adr/0028-impact-sound.md) | Acceptée |
+| [ADR 0029 — F1 : grille décalée et projection de pression](design/adr/0029-grid-projection-for-flows.md) | Acceptée, révisable |
+| [ADR 0030 — F2 : fraction de volume sur grille](design/adr/0030-volume-of-fluid-for-free-surfaces.md) | À confirmer par le responsable ; F3 à décider |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

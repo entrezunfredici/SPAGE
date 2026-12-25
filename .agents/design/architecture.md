@@ -10,6 +10,7 @@ Un scénario avance à pas fixe et produit une série d'états exportables.
 | `crates/physics-waves` | Ondes linéaires scalaires sur grille, indépendantes des corps ([ADR 0025](adr/0025-scalar-waves.md)) |
 | `crates/physics-optics` | Lumière en rayons : puissances absorbées et luminance vue, sans rendu ([ADR 0027](adr/0027-geometrical-optics.md)) |
 | `crates/physics-acoustics` | Vibrations d'un corps frappé et son émis, sans carte son ([ADR 0028](adr/0028-impact-sound.md)) |
+| `crates/physics-fluids` | Écoulement incompressible sur grille, avec ou sans surface libre, sans couplage ([ADR 0029](adr/0029-grid-projection-for-flows.md), [ADR 0030](adr/0030-volume-of-fluid-for-free-surfaces.md)) |
 | `apps/simulation-cli` | Choix du scénario, paramètres, déclenchement des pas et export |
 | `apps/sandbox` | Fenêtre, caméra, entrées, rendu `wgpu` et scènes interactives ([ADR 0018](adr/0018-engine-then-game.md)) |
 

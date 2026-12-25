@@ -1,5 +1,7 @@
 # Étude F0 — Méthodes de simulation des fluides
 
+**Suite (25 décembre 2026).** F1 est fait sur grille ([fiche](incompressible-flow.md), [ADR 0029](../../../design/adr/0029-grid-projection-for-flows.md)). F2 l'est aussi, par fraction de volume ([fiche](free-surface.md), [ADR 0030](../../../design/adr/0030-volume-of-fluid-for-free-surfaces.md)). Le choix pour F3 reste ouvert ; l'étude ci-dessous est laissée telle quelle.
+
 **Statut.** Étude du jalon F0 de la [feuille de route](../../../project/roadmap.md), **sans code**, ouverte le 24 décembre 2026 à la demande du responsable du projet. Aucun choix n'est fait ici : un choix durable se consigne dans un ADR, après validation du responsable. Cette fiche prépare cette décision. Cadre : [ADR 0011](../../../design/adr/0011-fluid-simulation.md) (SimulMax résout le fluide ; Optimix choisit un palier P0 à P3), [ADR 0023](../../../design/adr/0023-gpu-for-physics.md) (GPU), [ADR 0024](../../../design/adr/0024-simulmax-and-optimix-as-settings.md).
 
 ## Ce qui a été lu, et ce qui ne l'a pas été

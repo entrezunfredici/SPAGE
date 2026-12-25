@@ -57,6 +57,8 @@ pub fn compute() -> engine_core::Compute {
 const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 const RESTITUTION: f64 = 0.2;
 const FRICTION: f64 = 0.5;
+/// Passages au plus d'un groupe de chocs élastiques en mode éco, au lieu de 4000.
+const ELASTIC_ECO: usize = 256;
 
 /// Température ambiante (K) du bloc mou au départ et de la référence de sa dilatation.
 const AMBIENT: f64 = 293.15;
@@ -600,10 +602,12 @@ fn stress_color(utilization: f64) -> [f32; 3] {
     [heat, 1.0 - heat, 0.15]
 }
 
-/// Pièces éveillées à partir desquelles les petits morceaux deviennent des débris.
+/// Pièces éveillées à partir desquelles le mode éco allège la casse.
 const CROWD: usize = 60;
 /// Masse (kg) sous laquelle un morceau peut devenir un débris.
 const LIGHT: f64 = 20.0;
+/// Morceaux qu'un objet peut donner en mode éco, dans une scène chargée.
+const FRAGMENTS: u32 = 16;
 
 impl Scene {
     pub fn new(kind: Kind) -> Result<Self, SimulationError> {
@@ -736,15 +740,19 @@ impl Scene {
     }
 
     /// Mode éco d'Optimix : séparation économe des recouvrements
-    /// ([`Simulation::use_economical_separation`]), et petits morceaux de casse en
-    /// débris quand la scène est chargée ([`Simulation::set_debris`]). Un débris le
-    /// reste si le mode est coupé ensuite.
+    /// ([`Simulation::use_economical_separation`]), chocs groupés bornés à
+    /// [`ELASTIC_ECO`] passages et, quand la scène est chargée, casse en
+    /// [`FRAGMENTS`] morceaux au plus par objet ([`Structures::set_fragments`]) et petits
+    /// morceaux en débris ([`Simulation::set_debris`]). Un débris le reste si le mode est
+    /// coupé ensuite.
     pub fn set_eco(&mut self, eco: bool) {
         self.eco = eco;
         if eco {
             self.simulation.use_economical_separation();
+            self.simulation.set_elastic_effort(ELASTIC_ECO);
         } else {
             self.simulation.stop_economical_separation();
+            self.simulation.stop_elastic_effort();
         }
     }
 
@@ -1120,6 +1128,8 @@ impl Scene {
         self.couple_soft();
         let motions = self.motions();
         let before = self.simulation.step();
+        let coarse = (self.eco && self.crowded()).then_some(FRAGMENTS);
+        self.structures.set_fragments(coarse);
         let report = match self.structures.step(&mut self.simulation) {
             Ok(report) => report,
             Err(error) => {
@@ -1265,10 +1275,15 @@ impl Scene {
         self.replace(whole, fracture.fragments)
     }
 
+    /// Beaucoup de pièces bougent.
+    fn crowded(&self) -> bool {
+        self.len() - self.simulation.sleeping_bodies().min(self.len()) >= CROWD
+    }
+
     /// En mode éco, allège le calcul quand beaucoup de pièces bougent : les petits morceaux
     /// libres deviennent des débris ([`Simulation::set_debris`]).
     fn lighten(&mut self, pieces: &[PartId]) -> Result<(), SimulationError> {
-        if !self.eco || self.len() - self.simulation.sleeping_bodies().min(self.len()) < CROWD {
+        if !self.eco || !self.crowded() {
             return Ok(());
         }
         for &id in pieces {

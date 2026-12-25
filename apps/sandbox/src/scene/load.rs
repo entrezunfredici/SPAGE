@@ -30,7 +30,7 @@ const GOAL: f64 = 90.0;
 /// Recouvrement toléré entre deux pièces, en m.
 const OVERLAP: f64 = 1e-3;
 /// Énergie qu'un pas peut créer, relative à la plus grande énergie cinétique vue.
-const GAIN: f64 = 1e-2;
+const GAIN: f64 = 1e-6;
 
 /// Une scène de charge : nom, départs, pas mesurés, construction.
 type Load = (&'static str, u32, usize, fn(f64) -> Scene);
@@ -431,6 +431,48 @@ fn building(storeys: i32) -> Scene {
     scene
 }
 
+/// Écart dû au mode éco sur les chocs groupés ([`Simulation::set_elastic_effort`]),
+/// seul : éboulis de 100 pièces qui rebondissent, avec et sans la borne.
+#[test]
+#[ignore = "long : 8 éboulis, à lancer en --release"]
+fn a_bounded_elastic_effort_keeps_heaps_alike() {
+    let play = |shift: f64, bounded: bool| {
+        let mut scene = heap(100, shift);
+        scene.simulation.stop_elastic_effort();
+        if bounded {
+            scene.simulation.set_elastic_effort(ELASTIC_ECO);
+        }
+        let (mut last, mut gain, mut deepest) = (f64::INFINITY, 0.0_f64, 0.0_f64);
+        for step in 0..240 {
+            scene.step().unwrap();
+            let (_, total) = energy(&scene);
+            gain = gain.max(total - last);
+            last = total;
+            if step % 10 == 0 {
+                deepest = deepest.max(overlap(&scene));
+            }
+        }
+        let heights: Vec<f64> = scene.view().drawn(false).map(|d| d.position.z).collect();
+        let mean = heights.iter().sum::<f64>() / heights.len() as f64;
+        (mean, last, gain, deepest)
+    };
+    let mut touched = false;
+    let mut drift = 0.0;
+    for draw in 0..4 {
+        let shift = 4e-3 * f64::from(draw);
+        let (exact, bounded) = (play(shift, false), play(shift, true));
+        touched |= exact != bounded;
+        drift += (bounded.0 - exact.0) / 4.0;
+        println!(
+            "départ {draw} : sans {exact:?}, avec {bounded:?} (hauteur, énergie, gain, creux)"
+        );
+        assert!(bounded.2 <= 0.1, "{} J créés en un pas", bounded.2);
+        assert!(bounded.3 <= 1e-5, "recouvrement de {} m", bounded.3);
+    }
+    assert!(touched, "la borne n'a jamais servi");
+    assert!(drift.abs() <= 0.02, "hauteur moyenne changée de {drift} m");
+}
+
 /// Effondrement d'un immeuble dont on retire, d'un côté, les poteaux et les
 /// façades du rez-de-chaussée. `ETAGES=<n>` (3 par défaut), `DEMIS=<n>` : durée en
 /// demi-secondes (4 par défaut).
@@ -526,7 +568,21 @@ fn building_collapse() {
         1e-3 * (start - last),
         1e-3 * fastest
     );
-    assert!(top(&scene) < height - 1.0, "rien ne s'est effondré");
+    // En masse : un bout de toit peut rester posé sur la moitié debout, ou en
+    // glisser au moment de la mesure.
+    let (mut up, mut all) = (0.0, 0.0);
+    for (&id, object) in &scene.objects {
+        if let Some((at, _)) = scene.placed(id).filter(|(at, _)| at.x < -1.0) {
+            all += object.mass;
+            up += if at.z > height - 1.0 {
+                object.mass
+            } else {
+                0.0
+            };
+        }
+    }
+    println!("resté en haut du côté démoli : {:.1} %", 100.0 * up / all);
+    assert!(up < 0.05 * all, "rien ne s'est effondré");
     assert!(created <= GAIN * fastest, "{created} J créés en un pas");
     assert!(deepest <= OVERLAP, "recouvrement de {deepest} m");
 }

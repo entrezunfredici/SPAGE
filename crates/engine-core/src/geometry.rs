@@ -98,6 +98,17 @@ pub(crate) fn scale(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Séparation de `a` et `b` le long de la direction unitaire `normal`, de `b` vers
+/// `a` : jamais plus que leur écart. `-∞` si un plan n'a pas cette normale.
+pub(crate) fn along(a: Piece<'_>, b: Piece<'_>, normal: DVec3) -> f64 {
+    let reach = |piece: Piece<'_>, toward: DVec3| match piece.plane_normal() {
+        Some(up) if up.dot(toward) > 1.0 - 1e-15 => 0.0,
+        Some(_) => f64::INFINITY,
+        None => piece.support(toward).dot(toward) + piece.shape.rounding(),
+    };
+    normal.dot(a.center - b.center) - reach(a, -normal) - reach(b, normal)
+}
+
 /// `None` pour deux plans.
 pub(crate) fn gap(a: Piece<'_>, b: Piece<'_>) -> Option<Gap> {
     match (a.plane_normal(), b.plane_normal()) {
@@ -642,6 +653,13 @@ mod tests {
                 for _ in 0..40 {
                     let center = vector() * 1.2;
                     let first = gap(piece(a, center), piece(b, DVec3::ZERO)).unwrap();
+                    // La séparation le long d'un axe ne dépasse jamais l'écart, et
+                    // l'atteint sur la normale quand les pièces sont séparées.
+                    let pair = (piece(a, center), piece(b, DVec3::ZERO));
+                    let any = vector().try_normalize().unwrap_or(DVec3::X);
+                    assert!(along(pair.0, pair.1, any) <= first.distance + 1e-9);
+                    let best = along(pair.0, pair.1, first.normal);
+                    assert!(first.distance <= 0.0 || (best - first.distance).abs() <= 1e-5);
                     let moved = center - first.normal * first.distance;
                     let second = gap(piece(a, moved), piece(b, DVec3::ZERO)).unwrap();
                     assert!(

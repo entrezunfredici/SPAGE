@@ -336,7 +336,13 @@ fn settle(
     let from = solids[0].end;
     let mut pulls = vec![DVec3::ZERO; solids.len()];
     pulls[0] = force.normalize_or_zero();
-    contact::separate(&mut solids, &pulls, rules.effort, &mut gaps);
+    contact::separate(
+        &mut solids,
+        &pulls,
+        rules.effort,
+        &mut gaps,
+        &mut Vec::new(),
+    );
     pay_for_lift(&mut solids[0], force, from);
 
     // Heurté par un corps infiniment lourd de vitesse `V`, un corps de vitesse `u`

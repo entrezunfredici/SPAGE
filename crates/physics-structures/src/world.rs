@@ -211,6 +211,8 @@ struct Piece {
     shape: Arc<dyn Shape>,
     material: &'static Material,
     mass: f64,
+    /// Masse de l'objet posé dont la pièce est un morceau.
+    origin: f64,
     /// Placement dans le repère du corps.
     offset: DVec3,
     rotation: DQuat,
@@ -243,6 +245,7 @@ impl Piece {
             shape,
             material,
             mass,
+            origin: mass,
             offset: DVec3::ZERO,
             rotation: DQuat::IDENTITY,
             // Donné par le regroupement.
@@ -351,6 +354,7 @@ pub struct Structures {
     restitution: f64,
     friction: f64,
     detail: Detail,
+    fragments: Option<u32>,
 }
 
 /// Distance sous laquelle deux surfaces sont en contact à la pose, en m.
@@ -419,6 +423,7 @@ impl Structures {
             restitution,
             friction,
             detail: Detail::STANDARD,
+            fragments: None,
         }
     }
 
@@ -434,6 +439,14 @@ impl Structures {
             piece.fine = OnceLock::new();
             piece.section = None;
         }
+    }
+
+    /// Casse moins fine (désactivée par défaut) : une coupe qui donnerait un morceau
+    /// plus léger que l'objet posé divisé par `most` est ignorée, donc un objet donne
+    /// au plus `most` morceaux. Approximation, voir la fiche des structures. Une
+    /// matière qui éclate garde son nombre d'éclats. `None` : aucune limite.
+    pub fn set_fragments(&mut self, most: Option<u32>) {
+        self.fragments = most;
     }
 
     /// Nombre de pièces qui ont reçu des plans fins.
@@ -1286,15 +1299,10 @@ impl Structures {
                 vertices: side.vertices.clone(),
                 volume,
             });
-            self.pieces.insert(
-                new,
-                Piece::new(
-                    shape,
-                    material,
-                    piece.mass * side.share,
-                    side.vertices.clone(),
-                ),
-            );
+            let mass = piece.mass * side.share;
+            let mut part = Piece::new(shape, material, mass, side.vertices.clone());
+            part.origin = piece.origin;
+            self.pieces.insert(new, part);
         }
 
         if shards.is_some() {
@@ -1694,6 +1702,21 @@ impl Structures {
                 .fine
                 .get_or_init(|| cuts(&piece.vertices, self.detail, &piece.material.cleavage()));
             values.extend(of(fine));
+        }
+        // Ce qui tient encore à d'autres pièces ou au sol décide de l'effondrement :
+        // il casse sans limite.
+        let loose = assembly.parts.len() == 1 && !self.anchored(assembly.parts[0]);
+        if let Some(most) = self.fragments.filter(|_| loose) {
+            let lightest = piece.origin / f64::from(most.max(1)) * (1.0 - 1e-9);
+            for (rank, value) in values.iter_mut().enumerate() {
+                let light = |cut: &Cut| {
+                    let mut sides = cut.sides.iter();
+                    sides.any(|side| piece.mass * side.share < lightest)
+                };
+                if piece.cut(rank).is_some_and(light) {
+                    *value = 0.0;
+                }
+            }
         }
         values
     }

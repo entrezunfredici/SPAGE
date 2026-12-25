@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+      # Son du bac à sable : `cpal` a besoin des en-têtes d'ALSA sous Linux.
+      - run: sudo apt-get update && sudo apt-get install --yes libasound2-dev
       # La version et les composants viennent de rust-toolchain.toml.
       - run: rustup toolchain install
       - run: cargo test --workspace --release --locked -- --ignored

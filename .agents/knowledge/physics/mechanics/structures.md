@@ -33,6 +33,24 @@ Aux crans 4 et 5 de précision, des plans **fins** s'ajoutent aux plans ordinair
 
 Un plan fin n'est gardé que si chacun des deux morceaux a au moins le volume d'un cube du plus mince autorisé, pour ne pas détacher des éclats d'un coin. Les plans fins ne sont préparés que pour une pièce **sollicitée** (un plan ordinaire au-delà de la moitié de son seuil) ou trop petite pour en avoir d'ordinaires, puis conservés. C'est une heuristique : un plan en biais pourrait dépasser son seuil alors que tous les plans ordinaires restent sous la moitié du leur. Le calcul des efforts, le seuil d'énergie et la section rectangulaire équivalente sont ceux des plans ordinaires. Valeurs et seuils propres au projet.
 
+## Casse moins fine (mode éco)
+
+**Approximation**, désactivée par défaut (`Structures::set_fragments(Some(N))`, 25 décembre 2026) : pour une pièce **détachée** (seule dans son corps, non ancrée), une coupe qui donnerait un morceau plus léger que la masse de l'objet posé divisée par `N` est ignorée. Un objet libre donne donc au plus `N` morceaux, quelle que soit sa taille, et aucun objet n'est incassable. Ce qui tient encore à une autre pièce ou au sol casse **sans limite** : c'est ce qui décide de l'effondrement. Étendue à toutes les pièces, la limite laissait un côté perché (16 à 18 % de la masse à 4 s) dans un départ sur six. Le bac à sable prend `N = 16`, en mode éco et à partir de 60 pièces éveillées.
+
+Ce qui est négligé : les gravats sont plus gros et moins nombreux, un bloc détaché trop petit pour être coupé reste entier même surchargé, et sa contrainte affichée ignore les coupes interdites. Une matière qui éclate garde ses 32 éclats. Chaque morceau d'un objet **percé** compte pour un objet.
+
+Immeuble de `building_collapse`, mode éco, 6 départs, moyenne ± écart type entre départs :
+
+| | 2 s, sans | 2 s, `N = 16` | 4 s, sans | 4 s, `N = 16` |
+| --- | --- | --- | --- | --- |
+| Pièces | 512 ± 125 | 180 ± 15 | 849 ± 256 | 274 ± 20 |
+| Hauteur moyenne de la masse (m) | 2,68 ± 0,64 | 2,88 ± 0,35 | 1,50 ± 1,00 | 0,86 ± 0,35 |
+| Rayon contenant 90 % de la masse (m) | 3,73 ± 0,22 | 3,81 ± 0,44 | 5,07 ± 0,44 | 5,45 ± 0,50 |
+| Énergie dissipée (kJ) | 1659 ± 476 | 1479 ± 316 | 2920 ± 870 | 3459 ± 350 |
+| Calcul de la dernière demi-seconde (s) | 10,8 | 6,4 | 14,8 | 8,3 |
+
+L'écart avec et sans reste sous la dispersion entre départs ; à 1 s, l'immeuble est un peu plus haut (4,30 ± 0,22 m contre 4,12 ± 0,20). Six départs n'excluent pas un petit retard. Quatre calculs tournaient à la fois : seuls les rapports de temps comptent. `N` et le seuil de 60 pièces sont des choix du projet, sans source consultée.
+
 ## Énergie d'une fissure
 
 Dépasser la résistance ne suffit pas : il faut aussi de quoi créer la nouvelle surface (critère de Griffith). Sans cela, les morceaux se refendaient à toutes les tailles.

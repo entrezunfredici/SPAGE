@@ -1,32 +1,69 @@
 //! Liquide à surface libre : vagues, chutes, éclaboussures. Voir
 //! `.agents/knowledge/physics/fluid-dynamics/free-surface.md`.
 
-use engine_core::{Compute, DVec3};
+use engine_core::{Compute, DQuat, DVec3};
+use physics_dynamics::{Density, DynamicViscosity, Fluid};
 
 use crate::{
-    Boundary, FluidError, Grid,
-    conjugate::Pressure,
+    Body, Boundary, FluidError, Grid,
+    body::{Immersion, Surroundings, hidden, open_volumes},
+    conjugate::{Pressure, Tension},
+    curvature::curvature,
     flow::{Faces, divergence},
-    interface::{NEGLIGIBLE, surface_distance, transport},
+    interface::{self, NEGLIGIBLE, surface_distance, transport},
+    viscous::{Motion, Viscous},
 };
 
 /// Volume qui peut entrer dans une maille, en part de maille, entre deux choix
 /// des mailles sous pression : au-delà, une fraction pourrait sortir de [0 ; 1].
 const LARGEST_INFLOW: f64 = 0.5;
 
+/// Mailles à partir desquelles une boucle au travail lourd est répartie sur les fils.
+pub(crate) const HEAVY: usize = 512;
+
+/// Part libre sous laquelle une face est une fente, trop fine pour la grille.
+const SLIT: f64 = 0.1;
+
+/// Vitesse d'une fente, par rapport à l'eau libre voisine et aux corps. Contre une boule, l'eau va
+/// une fois et demie plus vite qu'au loin.
+const FASTEST_SLIT: f64 = 2.0;
+
+/// Pas trop petit, en part du plus long pas stable : la vitesse s'est emballée.
+const SMALLEST_STEP: f64 = 1e-4;
+
+/// Avance, en pas, de la forme où se lit la courbure. Elle amortit une ride de
+/// pulsation ω d'un facteur `1 − LEAD (ω dt)² / 2` par pas : assez pour celles d'une
+/// maille, qui sinon s'amplifient, et presque rien pour les autres.
+const LEAD: f64 = 0.2;
+
 /// Couches de vitesses prolongées au-delà du liquide : une pour le transport,
 /// deux pour les différences décalées, une de marge pour le déplacement.
 const LAYERS: usize = 4;
 
-/// Liquide non visqueux de masse volumique constante, entouré de vide.
+/// Liquide de masse volumique constante, entouré de vide. Non visqueux par défaut.
 #[derive(Debug, Clone)]
 pub struct FreeSurfaceFlow {
     grid: Grid,
     density: f64,
+    friction: Friction,
+    /// Tension de surface, en N/m.
+    tension: f64,
+    /// Erreur de volume tolérée par maille et par pas, en parts de maille.
+    volume_error: f64,
     gravity: DVec3,
     compute: Compute,
     time: f64,
     state: State,
+}
+
+/// Ce que la viscosité dynamique (Pa·s) freine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Friction {
+    None,
+    /// Les corps seuls, par une loi.
+    Drag(f64),
+    /// Le liquide, les parois et les corps, par le calcul.
+    Resolved(f64),
 }
 
 /// Ce qu'un pas modifie.
@@ -40,8 +77,20 @@ struct State {
     pressurized: Vec<bool>,
     /// Pression moyenne du dernier pas, divisée par la masse volumique.
     pressure: Vec<f64>,
+    /// Part de cette pression due au frottement visqueux.
+    viscous_pressure: Vec<f64>,
     /// Durée du dernier pas, en s.
     last_step: f64,
+    bodies: Vec<Body>,
+    /// Place des corps au milieu du dernier pas.
+    immersion: Immersion,
+    /// Vitesse qui transporte la surface : celle du liquide, mêlée à celle des
+    /// corps là où ils couvrent les faces. Divergence nulle comme elle.
+    carrier: Faces,
+    /// Volume à conserver, en mailles, quand il y a des corps ; `None` : à mesurer.
+    volume: Option<f64>,
+    /// Vrai si l'appelant a changé un corps depuis le dernier pas.
+    disturbed: bool,
 }
 
 impl FreeSurfaceFlow {
@@ -98,25 +147,174 @@ impl FreeSurfaceFlow {
         let mut flow = Self {
             grid,
             density,
+            friction: Friction::None,
+            tension: 0.0,
+            volume_error: 1e-11,
             gravity,
             compute: Compute::new(),
             time: 0.0,
             state: State {
                 pressurized: fraction.iter().map(|c| *c > 0.5).collect(),
                 fraction,
+                carrier: velocity.clone(),
                 velocity,
                 pressure: vec![0.0; n],
+                viscous_pressure: vec![0.0; n],
                 last_step: 0.0,
+                bodies: Vec::new(),
+                immersion: Immersion::default(),
+                volume: None,
+                disturbed: false,
             },
         };
-        let mut start = flow.state.clone();
-        let system = flow.system(&start);
-        let mut potential = vec![0.0; n];
-        // Durée fictive : la tolérance n'a pas encore de pas auquel se rapporter.
-        let scale = 1.0 / flow.largest_inflow(&start.velocity).max(1e-12);
-        flow.project(&system, &mut start, &mut potential, scale)?;
-        flow.state = start;
+        flow.settle()?;
         Ok(flow)
+    }
+
+    /// Freine les corps par la traînée d'un liquide de viscosité dynamique
+    /// `viscosity` (Pa·s), et rend l'impulsion au liquide
+    /// ([`physics_dynamics::drag_force`]). Le liquide lui-même reste non visqueux :
+    /// pour de l'eau, dont la couche freinée est plus fine que la grille.
+    pub fn with_drag(mut self, viscosity: f64) -> Result<Self, FluidError> {
+        if !(viscosity.is_finite() && viscosity > 0.0) {
+            return Err(FluidError::InvalidInput("viscosité strictement positive"));
+        }
+        self.friction = Friction::Drag(viscosity);
+        Ok(self)
+    }
+
+    /// Calcule le frottement d'un liquide de viscosité dynamique `viscosity` (Pa·s),
+    /// qui adhère alors aux parois et aux corps. Remplace [`Self::with_drag`] : pour
+    /// un liquide épais (miel, lave), dont la grille voit les couches freinées.
+    pub fn with_viscosity(mut self, viscosity: f64) -> Result<Self, FluidError> {
+        if !(viscosity.is_finite() && viscosity > 0.0) {
+            return Err(FluidError::InvalidInput("viscosité strictement positive"));
+        }
+        self.friction = Friction::Resolved(viscosity);
+        Ok(self)
+    }
+
+    /// Ajoute la tension de surface `tension` (N/m) entre le liquide et le vide. La
+    /// surface touche les parois à angle droit ; un corps n'est tiré que par la
+    /// pression qu'elle crée. Le pas est alors limité par les plus petites rides.
+    pub fn with_surface_tension(mut self, tension: f64) -> Result<Self, FluidError> {
+        if !(tension.is_finite() && tension > 0.0) {
+            return Err(FluidError::InvalidInput(
+                "tension de surface strictement positive",
+            ));
+        }
+        self.tension = tension;
+        Ok(self)
+    }
+
+    /// Plonge ou pose un corps ; rend son rang. Avant le premier pas, le liquide
+    /// qui s'y trouvait est ignoré ; ensuite, il est déplacé : le niveau monte.
+    pub fn add_body(&mut self, body: Body) -> usize {
+        self.state.volume = (self.time > 0.0).then(|| self.volume() / self.grid.cell_volume());
+        self.state.bodies.push(body);
+        self.state.disturbed = true;
+        self.state.bodies.len() - 1
+    }
+
+    /// Retire un corps ; les suivants reculent d'un rang. Le liquide prend sa place.
+    pub fn remove_body(&mut self, rank: usize) -> Body {
+        let volume = self.volume() / self.grid.cell_volume();
+        let body = self.state.bodies.remove(rank);
+        let open = open_volumes(&self.grid, &self.compute, &self.state.bodies);
+        let mut fraction = std::mem::take(&mut self.state.fraction);
+        self.restore_volume(&mut fraction, &open, volume);
+        self.state.fraction = fraction;
+        self.state.volume = Some(volume);
+        self.state.disturbed = true;
+        body
+    }
+
+    /// Recale un corps d'un écart négligeable, sans réaccorder le liquide : ce
+    /// serait l'amortir. Pour un vrai déplacement, [`Self::bodies_mut`].
+    pub fn nudge_body(
+        &mut self,
+        rank: usize,
+        [position, velocity, angular_velocity]: [DVec3; 3],
+        orientation: DQuat,
+    ) {
+        let body = &mut self.state.bodies[rank];
+        (body.position, body.orientation) = (position, orientation);
+        (body.velocity, body.angular_velocity) = (velocity, angular_velocity);
+    }
+
+    /// Charge un corps d'une force (N) et d'un moment (N·m) extérieurs constants,
+    /// sans réaccorder le liquide.
+    pub fn load_body(&mut self, rank: usize, load: DVec3, torque: DVec3) {
+        let body = &mut self.state.bodies[rank];
+        (body.load, body.torque) = (load, torque);
+    }
+
+    /// Les corps, dans l'ordre d'ajout.
+    pub fn bodies(&self) -> &[Body] {
+        &self.state.bodies
+    }
+
+    /// Les corps, pour changer leur charge ou leur mouvement : le liquide
+    /// s'adapte au début du prochain `advance`.
+    pub fn bodies_mut(&mut self) -> &mut [Body] {
+        self.state.disturbed = true;
+        &mut self.state.bodies
+    }
+
+    /// Accorde les vitesses du liquide et des corps, sans avancer le temps : une
+    /// divergence, ou un corps qui traverse le liquide, est retirée par un choc.
+    fn settle(&mut self) -> Result<(), FluidError> {
+        let mut state = self.state.clone();
+        self.immerse(&mut state);
+        let system = self.system(&state, 0.0);
+        let mut potential = vec![0.0; self.grid.len()];
+        // Durée fictive : la tolérance n'a pas encore de pas auquel se rapporter.
+        state.carrier = state
+            .immersion
+            .mix(&self.grid, &state.bodies, &state.velocity);
+        let scale = 1.0 / self.largest_inflow(&state.carrier).max(1e-12);
+        self.project(&system, &mut state, &mut potential, scale, 0.0)?;
+        for (body, [push, turn]) in state.bodies.iter_mut().zip(system.impulses(&potential)) {
+            body.received[0] += push;
+            body.received[1] += turn;
+        }
+        // Les mailles sous pression viennent d'être choisies.
+        (state.last_step, state.disturbed) = (0.0, false);
+        self.state = state;
+        Ok(())
+    }
+
+    /// Place les corps, prolonge la surface dans eux et choisit les mailles sous
+    /// pression.
+    fn immerse(&self, state: &mut State) {
+        let grid = &self.grid;
+        state.immersion = Immersion::new(grid, &self.compute, &state.bodies);
+        if !state.bodies.is_empty() {
+            let open = open_volumes(grid, &self.compute, &state.bodies);
+            let volume = *state
+                .volume
+                .get_or_insert_with(|| self.free_volume(&state.fraction, &open));
+            let inside = hidden(grid, &self.compute, &state.bodies);
+            interface::extend(
+                grid,
+                &self.compute,
+                &mut state.fraction,
+                &inside,
+                self.gravity,
+            );
+            self.restore_volume(&mut state.fraction, &open, volume);
+        }
+        state.pressurized = state.fraction.iter().map(|c| *c > 0.5).collect();
+    }
+
+    /// Erreur de volume tolérée par maille et par pas, en parts de maille : `1e-11`
+    /// par défaut. La relâcher (`1e-6`) accélère un affichage en direct.
+    pub fn with_volume_error(mut self, error: f64) -> Result<Self, FluidError> {
+        if !(error > 0.0 && error <= 1e-3) {
+            return Err(FluidError::InvalidInput("erreur de volume de 0 à 1e-3"));
+        }
+        self.volume_error = error;
+        Ok(self)
     }
 
     /// Politique de calcul parallèle ; ne change pas les résultats.
@@ -128,13 +326,31 @@ impl FreeSurfaceFlow {
     /// Avance de `duration` (s), en autant de pas que nécessaire ; rend leur
     /// nombre. En cas d'erreur, l'état est celui du dernier pas réussi.
     pub fn advance(&mut self, duration: f64) -> Result<usize, FluidError> {
+        let compute = self.compute.clone();
+        compute.inside(|| self.advance_inside(duration))
+    }
+
+    fn advance_inside(&mut self, duration: f64) -> Result<usize, FluidError> {
         if !(duration.is_finite() && duration > 0.0) {
             return Err(FluidError::InvalidInput("durée strictement positive"));
+        }
+        if !self.state.bodies.iter().all(Body::is_finite) {
+            return Err(FluidError::InvalidInput("corps : valeurs finies"));
+        }
+        for body in &mut self.state.bodies {
+            body.received = [DVec3::ZERO; 2];
+        }
+        if self.state.disturbed {
+            self.settle()?;
         }
         let start = self.time;
         let (mut done, mut steps) = (0.0, 0);
         while done < duration {
             let (left, most) = (duration - done, self.next_step());
+            let longest = self.longest_step();
+            if longest.is_finite() && most < SMALLEST_STEP * longest {
+                return Err(FluidError::Diverged);
+            }
             // Les deux derniers pas se partagent le reste : aucun n'est minuscule.
             let (mut step, mut last) = if left <= most {
                 (left, true)
@@ -170,20 +386,33 @@ impl FreeSurfaceFlow {
         self.density
     }
 
+    /// Pesanteur, en m/s².
+    pub fn gravity(&self) -> DVec3 {
+        self.gravity
+    }
+
     /// Temps simulé, en s.
     pub fn time(&self) -> f64 {
         self.time
     }
 
-    /// Part de liquide de chaque maille, entre 0 et 1.
+    /// Part de liquide de chaque maille, entre 0 et 1. Prolongée dans les corps,
+    /// où elle n'a pas de sens.
     pub fn fraction(&self) -> &[f64] {
         &self.state.fraction
     }
 
-    /// Volume total de liquide, en m³.
+    /// Volume total de liquide, en m³, sans la part des mailles prise par les
+    /// corps.
     pub fn volume(&self) -> f64 {
         let c = &self.state.fraction;
-        self.grid.cell_volume() * self.compute.sum(c.len(), |i| c[i])
+        let total = if self.state.bodies.is_empty() {
+            self.compute.sum(c.len(), |i| c[i])
+        } else {
+            let open = open_volumes(&self.grid, &self.compute, &self.state.bodies);
+            self.free_volume(c, &open)
+        };
+        self.grid.cell_volume() * total
     }
 
     /// Composante `axis` de la vitesse (m/s), à la face basse de chaque maille
@@ -203,8 +432,56 @@ impl FreeSurfaceFlow {
     pub fn max_divergence(&self) -> f64 {
         (0..self.grid.len())
             .filter(|&i| self.state.pressurized[i])
-            .map(|i| divergence(&self.grid, &self.state.velocity, i).abs())
+            .map(|i| divergence(&self.grid, &self.state.carrier, i).abs())
             .fold(0.0, f64::max)
+    }
+
+    /// Volume de liquide hors des corps, en mailles.
+    fn free_volume(&self, fraction: &[f64], open: &[f64]) -> f64 {
+        self.compute.sum(fraction.len(), |i| fraction[i] * open[i])
+    }
+
+    /// Rend à la surface libre le volume que le bord mobile des corps a créé ou
+    /// supprimé : un même relèvement de toutes les mailles qu'elle coupe.
+    fn restore_volume(&self, fraction: &mut [f64], open: &[f64], volume: f64) {
+        /// Les mailles qui débordent laissent un reste : quelques passages.
+        const PASSES: usize = 20;
+        let grid = &self.grid;
+        for _ in 0..PASSES {
+            let missing = volume - self.free_volume(fraction, open);
+            if missing.abs() <= 1e-13 * volume {
+                return;
+            }
+            let is_cut = |c: f64| c.min(1.0 - c) > NEGLIGIBLE;
+            let mut cut: Vec<bool> = self
+                .compute
+                .map(fraction.len(), |i| open[i] > 0.5 && is_cut(fraction[i]));
+            if !cut.contains(&true) {
+                // Surface juste entre deux couches : la suivante se remplit, ou se vide.
+                let wet = |i: usize| fraction[i] > 0.5;
+                cut = self.compute.map(fraction.len(), |i| {
+                    open[i] > 0.5
+                        && wet(i) == (missing < 0.0)
+                        && (0..3).filter(|&a| !grid.is_invariant(a)).any(|a| {
+                            [false, true]
+                                .into_iter()
+                                .filter_map(|forward| grid.neighbor(i, a, forward))
+                                .any(|j| wet(j) != wet(i))
+                        })
+                });
+            }
+            let part = |i: usize| if cut[i] { open[i] } else { 0.0 };
+            let surface = self.compute.sum(fraction.len(), part);
+            if surface == 0.0 {
+                return;
+            }
+            let rise = missing / surface;
+            self.compute.for_each_mut(fraction, |i, c| {
+                if cut[i] {
+                    *c = (*c + rise).clamp(0.0, 1.0);
+                }
+            });
+        }
     }
 
     /// Plus grand débit entrant dans une maille, ou sortant, en parts de maille
@@ -227,63 +504,178 @@ impl FreeSurfaceFlow {
 
     /// Durée du prochain pas, en s.
     fn next_step(&self) -> f64 {
-        let rate = self.largest_inflow(&self.state.velocity);
+        let rate = self.fastest(&self.state);
         // Le même champ sert à la fin du pas précédent et au début de celui-ci.
         let transport = 2.0 * LARGEST_INFLOW / rate - self.state.last_step;
         // Vise un peu moins, pour que l'accélération pendant le pas passe.
         let margin = 0.8 * LARGEST_INFLOW / rate;
+        transport.min(margin).min(self.longest_step())
+    }
+
+    /// Plus long pas permis par la pesanteur et la tension de surface, en s ; infini
+    /// sans elles.
+    fn longest_step(&self) -> f64 {
         // Une vague de la taille d'une maille : ω² ≈ √2 π g / h, stable si
         // ω dt < 2. Une chute depuis le repos reste aussi bornée.
         let fall: f64 = (0..3)
             .filter(|&a| !self.grid.is_invariant(a))
             .map(|a| self.gravity[a].abs() / self.grid.spacing[a])
             .sum();
-        transport.min(margin).min(0.5 / fall.sqrt())
+        // La plus petite ride, en damier : ω² = C σ / (ρ h³), avec C ≤ 8 (n − 1)
+        // (n + ½) pour n axes, stable si ω dt < 2 ; ici √2.
+        let active = (0..3).filter(|&a| !self.grid.is_invariant(a));
+        let (count, finest) = active.fold((0.0, f64::MAX), |(n, h), a| {
+            (n + 1.0, h.min(self.grid.spacing[a]))
+        });
+        let ripple =
+            8.0 * (count - 1.0) * (count + 0.5) * self.tension / (self.density * finest.powi(3));
+        0.5 / (fall + 0.125 * ripple).sqrt()
     }
 
     /// État après `dt`, ou `None` si le liquide a trop accéléré pour ce pas.
     fn stepped(&self, dt: f64) -> Result<Option<State>, FluidError> {
         let mut state = self.state.clone();
         self.drift(&mut state, 0.5 * dt, false);
-        // La surface est à mi-pas : elle fixe le domaine de la pression.
-        state.pressurized = state.fraction.iter().map(|c| *c > 0.5).collect();
-        let system = self.system(&state);
+        // Surface et corps sont à mi-pas : ils fixent le domaine de la pression.
+        self.immerse(&mut state);
+        let system = self.system(&state, dt);
         // Runge-Kutta d'ordre 2 de Shu et Osher, avec projection à chaque étage.
         let start = state.velocity.clone();
+        let start_bodies = state.bodies.clone();
         let mut potential: Vec<f64> = state.pressure.iter().map(|p| p * dt).collect();
-        self.kick(&mut state, dt);
-        self.project(&system, &mut state, &mut potential, dt)?;
+        let around = self.surroundings(&state);
+        for body in &mut state.bodies {
+            body.dragged = DVec3::ZERO;
+        }
+        self.kick(&mut state, &around, dt);
+        self.project(&system, &mut state, &mut potential, dt, dt)?;
         let first = potential.clone();
-        self.kick(&mut state, dt);
+        self.kick(&mut state, &around, dt);
         for (u, start) in state.velocity.iter_mut().zip(&start) {
             self.compute
                 .for_each_mut(u, |i, u| *u = 0.5 * (start[i] + *u));
         }
+        for (body, start) in state.bodies.iter_mut().zip(&start_bodies) {
+            body.velocity = 0.5 * (start.velocity + body.velocity);
+            body.angular_velocity = 0.5 * (start.angular_velocity + body.angular_velocity);
+        }
         for p in &mut potential {
             *p *= 0.5;
         }
-        self.project(&system, &mut state, &mut potential, dt)?;
+        // Le premier étage compte déjà pour moitié.
+        self.project(&system, &mut state, &mut potential, dt, 0.5 * dt)?;
         state.pressure = self
             .compute
             .map(first.len(), |i| (0.5 * first[i] + potential[i]) / dt);
+        for (body, [push, turn]) in state
+            .bodies
+            .iter_mut()
+            .zip(system.impulses(&state.pressure))
+        {
+            body.received[0] += push * dt + 0.5 * body.dragged;
+            body.received[1] += turn * dt;
+        }
+        if let Friction::Resolved(viscosity) = self.friction {
+            self.rub(&system, &mut state, viscosity, dt)?;
+        }
         state.last_step = dt;
-        if state.velocity.iter().flatten().any(|u| !u.is_finite()) {
+        if state.velocity.iter().flatten().any(|u| !u.is_finite())
+            || !state.bodies.iter().all(Body::is_finite)
+        {
             return Err(FluidError::Diverged);
         }
-        if self.largest_inflow(&state.velocity) * dt > LARGEST_INFLOW {
+        if self.fastest(&state) * dt > LARGEST_INFLOW {
             return Ok(None);
         }
         self.drift(&mut state, 0.5 * dt, true);
         Ok(Some(state))
     }
 
-    /// Déplace la surface.
+    /// Frottement visqueux pendant `dt`, puis retour à une divergence nulle. La pression
+    /// qu'il demande est reprise du pas précédent et seulement corrigée : un écoulement
+    /// établi ne dépend pas du pas.
+    fn rub(
+        &self,
+        system: &Pressure,
+        state: &mut State,
+        viscosity: f64,
+        dt: f64,
+    ) -> Result<(), FluidError> {
+        let mut potential: Vec<f64> = (state.viscous_pressure.iter().zip(&state.pressurized))
+            .map(|(p, full)| if *full { p * dt } else { 0.0 })
+            .collect();
+        self.press(system, state, &potential, 0.0);
+        self.extend(state);
+        let mut motion = Motion {
+            faces: std::mem::take(&mut state.velocity),
+            bodies: (state.bodies.iter())
+                .map(|b| [b.velocity, b.angular_velocity])
+                .collect(),
+        };
+        let known = std::array::from_fn(|axis| self.known(state, axis));
+        let finest = self.grid.spacing.into_iter().fold(f64::MAX, f64::min);
+        let received = Viscous::new(
+            &self.grid,
+            &self.compute,
+            &state.fraction,
+            &state.immersion,
+            &state.bodies,
+            &known,
+            self.density,
+            viscosity / self.density * dt,
+        )
+        .solve(&mut motion, self.volume_error * finest / dt)
+        .map_err(|_| FluidError::Diverged)?;
+        state.velocity = motion.faces;
+        for (body, [velocity, spin]) in state.bodies.iter_mut().zip(motion.bodies) {
+            (body.velocity, body.angular_velocity) = (velocity, spin);
+        }
+        // Pression due au frottement de la correction elle-même (forme rotationnelle).
+        let mixed = (state.immersion).mix(&self.grid, &state.bodies, &state.velocity);
+        let spread = viscosity / self.density * dt;
+        let deep = |i: usize| {
+            state.pressurized[i]
+                && (0..3).filter(|&a| !self.grid.is_invariant(a)).all(|a| {
+                    [false, true].into_iter().all(|forward| {
+                        (self.grid.neighbor(i, a, forward)).is_none_or(|j| state.pressurized[j])
+                    })
+                })
+        };
+        let own = (self.compute).map(self.grid.len(), |i| {
+            if deep(i) {
+                spread * divergence(&self.grid, &mixed, i)
+            } else {
+                0.0
+            }
+        });
+        let mut correction = vec![0.0; self.grid.len()];
+        self.project(system, state, &mut correction, dt, 0.0)?;
+        for (p, more) in potential.iter_mut().zip(&correction) {
+            *p += more;
+        }
+        state.viscous_pressure = potential.iter().map(|p| p / dt).collect();
+        for (p, more) in state.pressure.iter_mut().zip(&state.viscous_pressure) {
+            *p += more;
+        }
+        let pushes = system.impulses(&potential);
+        for (p, own) in state.viscous_pressure.iter_mut().zip(own) {
+            *p -= own / dt;
+        }
+        for ((body, rubbed), pushed) in state.bodies.iter_mut().zip(received).zip(pushes) {
+            for k in 0..2 {
+                body.received[k] += rubbed[k] + pushed[k];
+            }
+        }
+        Ok(())
+    }
+
+    /// Déplace la surface et les corps.
     fn drift(&self, state: &mut State, dt: f64, reversed: bool) {
         transport(
             &self.grid,
             &self.compute,
             &mut state.fraction,
-            &state.velocity,
+            &state.carrier,
             &state.pressurized,
             dt,
             reversed,
@@ -292,24 +684,95 @@ impl FreeSurfaceFlow {
         for c in &mut state.fraction {
             *c = c.clamp(0.0, 1.0);
         }
+        for body in &mut state.bodies {
+            body.drift(dt);
+        }
     }
 
-    fn system(&self, state: &State) -> Pressure {
+    fn system(&self, state: &State, dt: f64) -> Pressure {
         Pressure::new(
             &self.grid,
             &self.compute,
             &state.fraction,
             &state.pressurized,
+            self.density,
+            &state.immersion,
+            &state.bodies,
+            self.pulled(state, dt),
         )
+    }
+
+    /// Tension de surface, pour la forme que la surface aura un peu plus tard
+    /// ([`LEAD`]).
+    fn pulled(&self, state: &State, dt: f64) -> Tension {
+        if self.tension == 0.0 {
+            return Tension::default();
+        }
+        let mut ahead = state.fraction.clone();
+        if dt > 0.0 {
+            transport(
+                &self.grid,
+                &self.compute,
+                &mut ahead,
+                &state.carrier,
+                &state.pressurized,
+                LEAD * dt,
+                false,
+            );
+            for c in &mut ahead {
+                *c = c.clamp(0.0, 1.0);
+            }
+        }
+        Tension {
+            strength: self.tension / self.density,
+            curvature: curvature(&self.grid, &self.compute, &ahead, &state.pressurized),
+        }
+    }
+    fn fluid(&self) -> Option<Fluid> {
+        match self.friction {
+            Friction::Drag(viscosity) => Some(Fluid {
+                density: Density(self.density),
+                viscosity: DynamicViscosity(viscosity),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Le liquide autour de chaque corps ; vide sans traînée.
+    fn surroundings(&self, state: &State) -> Vec<Surroundings> {
+        if self.fluid().is_none() {
+            return Vec::new();
+        }
+        let around = |body| {
+            Surroundings::new(
+                &self.grid,
+                &self.compute,
+                body,
+                &state.immersion,
+                &state.fraction,
+            )
+        };
+        state.bodies.iter().map(around).collect()
+    }
+
+    /// Plus grand débit par maille, pour le transport de la surface et pour celui
+    /// de la vitesse.
+    fn fastest(&self, state: &State) -> f64 {
+        let carried = self.largest_inflow(&state.carrier);
+        if state.bodies.is_empty() {
+            carried
+        } else {
+            carried.max(self.largest_inflow(&state.velocity))
+        }
     }
 
     /// Ajoute à la vitesse l'effet de l'advection et de la pesanteur, là où du
     /// liquide touche la face.
-    fn kick(&self, state: &mut State, dt: f64) {
+    fn kick(&self, state: &mut State, around: &[Surroundings], dt: f64) {
         let grid = &self.grid;
         let (u, c) = (&state.velocity, &state.fraction);
         let kicked: Faces = std::array::from_fn(|axis| {
-            self.compute.map(grid.len(), |i| {
+            self.compute.map_from(HEAVY, grid.len(), |i| {
                 let before = grid.previous(i, axis, grid.coordinates(i)[axis]);
                 match before {
                     Some(j) if c[i].max(c[j]) > NEGLIGIBLE => {
@@ -319,7 +782,17 @@ impl FreeSurfaceFlow {
                 }
             })
         });
-        state.velocity = kicked;
+        let before = std::mem::replace(&mut state.velocity, kicked);
+        // La traînée se lit sur l'état de départ, comme le reste.
+        for (body, around) in state.bodies.iter_mut().zip(around) {
+            if let Some(fluid) = self.fluid() {
+                let mass = self.density * grid.cell_volume();
+                around.drag(body, &before, &mut state.velocity, &fluid, mass, dt);
+            }
+        }
+        for body in &mut state.bodies {
+            body.kick(self.gravity, dt);
+        }
     }
 
     /// `(u·∇) u` pour la composante `a` à la face `i`, qui n'est pas une paroi.
@@ -359,25 +832,12 @@ impl FreeSurfaceFlow {
         sum
     }
 
-    /// Rend la divergence nulle dans les mailles sous pression, puis prolonge la
-    /// vitesse hors d'elles. `potential` part d'une estimation.
-    fn project(
-        &self,
-        system: &Pressure,
-        state: &mut State,
-        potential: &mut [f64],
-        dt: f64,
-    ) -> Result<(), FluidError> {
-        /// Erreur de volume tolérée par maille et par pas, en parts de maille.
-        const VOLUME_ERROR: f64 = 1e-11;
+    /// Pousse le liquide et les corps par la pression de `potential` (pression fois
+    /// durée, divisée par la masse volumique), et par la tension de surface pendant
+    /// `pull`.
+    fn press(&self, system: &Pressure, state: &mut State, potential: &[f64], pull: f64) {
         let grid = &self.grid;
         let (c, full) = (&state.fraction, &state.pressurized);
-        let source = self
-            .compute
-            .map(grid.len(), |i| -divergence(grid, &state.velocity, i));
-        system
-            .solve(&self.compute, &source, potential, VOLUME_ERROR / dt)
-            .map_err(|_| FluidError::Diverged)?;
         for (axis, u) in state.velocity.iter_mut().enumerate() {
             if grid.is_invariant(axis) {
                 continue;
@@ -390,52 +850,163 @@ impl FreeSurfaceFlow {
                 *u -= match (full[j], full[i]) {
                     (true, true) => (potential[i] - potential[j]) / h,
                     (true, false) => {
-                        -potential[j] / (h * surface_distance(grid, c, [j, i], axis, true))
+                        let part = surface_distance(grid, c, [j, i], axis, true);
+                        (pull * system.tension().between(j, i, part) - potential[j]) / (h * part)
                     }
                     (false, true) => {
-                        potential[i] / (h * surface_distance(grid, c, [i, j], axis, false))
+                        let part = surface_distance(grid, c, [i, j], axis, false);
+                        (potential[i] - pull * system.tension().between(i, j, part)) / (h * part)
                     }
                     (false, false) => 0.0,
                 };
             });
         }
+        for (body, impulse) in state.bodies.iter_mut().zip(system.impulses(potential)) {
+            body.push(impulse);
+        }
+    }
+
+    /// Rend la divergence nulle dans les mailles sous pression, puis prolonge la
+    /// vitesse hors d'elles. `potential` part d'une estimation. La tension de surface agit
+    /// pendant `pull`.
+    fn project(
+        &self,
+        system: &Pressure,
+        state: &mut State,
+        potential: &mut [f64],
+        dt: f64,
+        pull: f64,
+    ) -> Result<(), FluidError> {
+        let grid = &self.grid;
+        let mixed = state.immersion.mix(grid, &state.bodies, &state.velocity);
+        let mut source = self
+            .compute
+            .map(grid.len(), |i| -divergence(grid, &mixed, i));
+        system.pull(&mut source, pull);
+        system
+            .solve(&self.compute, &source, potential, self.volume_error / dt)
+            .map_err(|_| FluidError::Diverged)?;
+        self.press(system, state, potential, pull);
+        if state.bodies.is_empty() {
+            self.extend(state);
+            state.carrier.clone_from(&state.velocity);
+            return Ok(());
+        }
+        // Le transport suit les débits qui viennent d'être équilibrés.
+        let mut balanced = state.velocity.clone();
         self.extend(state);
+        let (full, immersion) = (&state.pressurized, &state.immersion);
+        for (axis, balanced) in balanced.iter_mut().enumerate() {
+            let extended = &state.velocity[axis];
+            self.compute.for_each_mut(balanced, |i, u| {
+                let before = grid.previous(i, axis, grid.coordinates(i)[axis]);
+                if !before.is_some_and(|j| full[i] || full[j]) {
+                    *u = extended[i];
+                }
+            });
+        }
+        state.carrier = immersion.mix(grid, &state.bodies, &balanced);
         Ok(())
     }
 
-    /// Donne une vitesse aux faces voisines du liquide. Une maille moins qu'à
-    /// moitié pleine et isolée n'a pas de pression : elle suit sa chute libre.
+    /// Faces dont la vitesse vient de la pression ; [`Self::extend`] donne les autres.
+    fn known(&self, state: &State, axis: usize) -> Vec<bool> {
+        let (grid, full, immersion) = (&self.grid, &state.pressurized, &state.immersion);
+        self.compute.map(grid.len(), |i| {
+            let open = immersion.open(axis, i);
+            let before = grid.previous(i, axis, grid.coordinates(i)[axis]);
+            before.is_some_and(|j| {
+                if full[i] && full[j] {
+                    open > SLIT || (open > 0.0 && immersion.beside(grid, axis, i).next().is_some())
+                } else {
+                    (full[i] || full[j]) && open > 0.5
+                }
+            })
+        })
+    }
+
+    /// Donne une vitesse aux faces voisines du liquide. Une maille moins qu'à moitié
+    /// pleine et isolée n'a pas de pression : elle suit sa chute libre.
+    ///
+    /// Sous l'eau, seule une face presque fermée ([`SLIT`]) et pincée entre deux corps,
+    /// ou contre une paroi, prend la vitesse de ses voisines : l'eau chassée y va trop
+    /// vite pour la grille. Une fente qui longe un corps en eau ouverte garde la sienne,
+    /// dans la limite de [`FASTEST_SLIT`] fois celle des faces libres voisines ou du corps le plus
+    /// rapide.
+    ///
+    /// Entre l'eau et l'air, une face surtout couverte par un corps est une fente :
+    /// gardée d'un pas à l'autre, la vitesse du filet qui la traverse s'emballe.
+    /// Elle prend celle du liquide voisin. Le faire aussi sous l'eau amortirait le
+    /// corps à chaque pas, d'autant plus que les pas sont courts.
     fn extend(&self, state: &mut State) {
         let grid = &self.grid;
-        let (c, full) = (&state.fraction, &state.pressurized);
-        for (axis, u) in state.velocity.iter_mut().enumerate() {
+        let known = std::array::from_fn::<_, 3, _>(|axis| self.known(state, axis));
+        let c = &state.fraction;
+        let immersion = &state.immersion;
+        let speeds = state.bodies.iter().map(|b| b.velocity.length());
+        let quickest = speeds.fold(0.0, f64::max);
+        // Un axe par fil : chacun enchaîne des boucles trop courtes pour être réparties.
+        let axes = if grid.len() < HEAVY { usize::MAX } else { 2 };
+        let extended = self.compute.map_from(axes, 3, |axis| {
+            let (mut values, mut known) = (state.velocity[axis].clone(), known[axis].clone());
+            let u = &mut values;
             let before = |i: usize| grid.previous(i, axis, grid.coordinates(i)[axis]);
-            let mut known = self
-                .compute
-                .map(u.len(), |i| before(i).is_some_and(|j| full[i] || full[j]));
-            self.spread(axis, u, &mut known, 2, true);
+            if !state.bodies.is_empty() {
+                let most = self.compute.map(u.len(), |i| {
+                    let open = immersion.open(axis, i);
+                    (known[i] && open > 0.0 && open <= SLIT).then(|| {
+                        let beside = immersion.beside(grid, axis, i);
+                        FASTEST_SLIT * beside.fold(quickest, |m, j| m.max(u[j].abs()))
+                    })
+                });
+                self.compute.for_each_mut(u, |i, u| {
+                    if let Some(most) = most[i] {
+                        *u = u.clamp(-most, most);
+                    }
+                });
+            }
+            self.spread(axis, u, &mut known, 2, |i| immersion.open(axis, i) > 0.5);
             // Une face vers laquelle aucun liquide ne va n'a pas de vitesse propre.
             for i in 0..u.len() {
                 let donor = if u[i] > 0.0 { before(i) } else { Some(i) };
-                known[i] |= before(i).is_some() && donor.is_some_and(|j| c[j] > NEGLIGIBLE);
+                known[i] |= immersion.open(axis, i) > 0.5
+                    && before(i).is_some()
+                    && donor.is_some_and(|j| c[j] > NEGLIGIBLE);
             }
-            self.spread(axis, u, &mut known, LAYERS, false);
+            self.spread(axis, u, &mut known, LAYERS, |_| false);
             for (u, known) in u.iter_mut().zip(known) {
                 if !known {
                     *u = 0.0;
                 }
             }
+            values
+        });
+        for (u, extended) in state.velocity.iter_mut().zip(extended) {
+            *u = extended;
         }
     }
 
-    /// Prolonge `u` de `layers` couches de faces, par moyenne des voisines connues.
-    fn spread(&self, axis: usize, u: &mut [f64], known: &mut [bool], layers: usize, linear: bool) {
+    /// Prolonge `u` de `layers` couches de faces, par moyenne des voisines connues, ou
+    /// en suivant leur pente là où les faces en jeu sont toutes `linear`. Près de corps,
+    /// la pente ne donne jamais plus que la vitesse de ces voisines : relu par
+    /// l'advection, l'excès s'amplifierait de pas en pas.
+    fn spread(
+        &self,
+        axis: usize,
+        u: &mut [f64],
+        known: &mut [bool],
+        layers: usize,
+        linear: impl Fn(usize) -> bool + Sync + Send,
+    ) {
         let grid = &self.grid;
+        let limited = !self.state.bodies.is_empty();
+        let mut candidates: Vec<usize> = (0..u.len()).filter(|&i| !known[i]).collect();
         for _ in 0..layers {
             let (values, sources) = (&*u, &*known);
-            let found = self.compute.map(values.len(), |i| {
+            let found = self.compute.map(candidates.len(), |k| {
+                let i = candidates[k];
                 let at = grid.coordinates(i);
-                if sources[i] || grid.is_wall_face(axis, at[axis]) {
+                if grid.is_wall_face(axis, at[axis]) {
                     return None;
                 }
                 let (mut sum, mut count) = (0.0, 0.0);
@@ -444,18 +1015,43 @@ impl FreeSurfaceFlow {
                         let source = |i| grid.neighbor(i, b, forward).filter(|&j| sources[j]);
                         let Some(j) = source(i) else { continue };
                         // Droite passant par les deux faces suivantes.
-                        let far = if linear { source(j) } else { None };
-                        sum += far.map_or(values[j], |k| 2.0 * values[j] - values[k]);
+                        let far = if linear(i) && linear(j) {
+                            source(j).filter(|&k| linear(k))
+                        } else {
+                            None
+                        };
+                        sum += far.map_or(values[j], |k| {
+                            let straight = 2.0 * values[j] - values[k];
+                            let most = values[j].abs().max(values[k].abs());
+                            if limited {
+                                straight.clamp(-most, most)
+                            } else {
+                                straight
+                            }
+                        });
                         count += 1.0;
                     }
                 }
                 (count > 0.0).then(|| sum / count)
             });
-            for (i, value) in found.into_iter().enumerate() {
+            let mut reached = Vec::new();
+            for (&i, value) in candidates.iter().zip(found) {
                 if let Some(value) = value {
                     (u[i], known[i]) = (value, true);
+                    reached.push(i);
                 }
             }
+            // La couche suivante touche forcément celle-ci.
+            candidates.clear();
+            for i in reached {
+                for b in (0..3).filter(|&b| !grid.is_invariant(b)) {
+                    for forward in [false, true] {
+                        candidates.extend(grid.neighbor(i, b, forward).filter(|&j| !known[j]));
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
         }
     }
 }

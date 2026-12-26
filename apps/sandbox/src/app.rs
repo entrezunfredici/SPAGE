@@ -790,6 +790,8 @@ impl App {
             KeyCode::Digit3 => self.actions.push(Action::Load(Kind::Shapes)),
             KeyCode::Digit4 => self.actions.push(Action::Load(Kind::Site)),
             KeyCode::Digit5 => self.actions.push(Action::Load(Kind::Soft)),
+            KeyCode::Digit6 => self.actions.push(Action::Load(Kind::Water)),
+            KeyCode::Digit7 => self.actions.push(Action::Load(Kind::Lava)),
             // Touches à la même place en AZERTY et en QWERTY.
             KeyCode::KeyG => self.brush.snap = !self.brush.snap,
             // La pose en cours garde sa forme et ses dimensions.

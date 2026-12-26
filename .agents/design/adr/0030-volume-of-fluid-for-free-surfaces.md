@@ -1,6 +1,6 @@
 # ADR 0030 — F2 : fraction de volume sur grille, une seule phase
 
-- **Statut** — retenue par l'assistant quand le responsable a demandé de poursuivre avec F2 ; à confirmer par lui, révisable
+- **Statut** — acceptée : retenue par l'assistant pour F2, puis validée par le responsable, qui a demandé de passer à F3
 - **Date** — 25 décembre 2026
 
 ## Contexte
@@ -21,10 +21,10 @@ Et une ou deux phases : simuler aussi l'air rend les bulles justes, mais ajoute 
 1. Fraction de volume et une seule phase, dans `physics-fluids`, à côté du solveur de F1 ([fiche](../../knowledge/physics/fluid-dynamics/free-surface.md)).
 2. Liquide sans viscosité : aux échelles visées, elle agit peu sur les vagues ; mal posée à la surface, elle donnerait un amortissement faux.
 3. Le pas de temps est choisi par le solveur : les chocs le rendent imprévisible pour l'appelant.
-4. Pour F3, piste à étudier : le couplage de Batty et al., qui garde la même grille et une matrice symétrique.
+4. Pour F3, piste à étudier : le couplage de Batty et al., qui garde la même grille et une matrice symétrique. *(Retenu : [ADR 0031](0031-coupled-pressure-for-floating-bodies.md).)*
 
 ## Conséquences
 
 - F1 et F2 partagent la grille ; la résolution directe de F1 est remplacée par un gradient conjugué.
-- La fusion demandera de la viscosité et une chaleur transportée : ce solveur ne la couvre pas. Le choix de l'ADR 0013 n'est ni confirmé ni écarté.
+- La fusion demandera de la viscosité et une chaleur transportée : ce solveur ne la couvrait pas (viscosité ajoutée depuis, [ADR 0033](0033-viscosity-and-surface-tension.md)). Le choix de l'ADR 0013 n'est ni confirmé ni écarté.
 - Le bord d'une planète ou d'un océan ouvert reste hors de portée d'une grille bornée.

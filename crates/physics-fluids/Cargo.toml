@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+physics-dynamics.workspace = true
 
 [lints]
 workspace = true

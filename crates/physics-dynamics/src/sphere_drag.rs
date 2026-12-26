@@ -25,6 +25,35 @@ pub struct Fluid {
     pub viscosity: DynamicViscosity,
 }
 
+impl Fluid {
+    /// Refuse une propriété nulle, négative ou non finie.
+    pub fn check(&self) -> Result<(), SimulationError> {
+        for (name, value) in [
+            ("masse volumique du fluide", self.density.0),
+            ("viscosité du fluide", self.viscosity.0),
+        ] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(SimulationError::InvalidParameter(name, value));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `C_D |v|` d'une sphère lisse, en m/s :
+/// `C_D = 24/Re (1 + 0.152 Re^0.677) + 0.417 / (1 + 5070 Re^-0.94)`.
+/// Le produit reste fini quand la vitesse tend vers zéro. Au-delà de
+/// [`MAX_REYNOLDS`], `C_D` garde sa valeur à cette limite.
+pub(crate) fn sphere_coefficient_times_speed(fluid: &Fluid, diameter: f64, speed: f64) -> f64 {
+    let slowness = fluid.viscosity.0 / (fluid.density.0 * diameter);
+    let reynolds = (speed / slowness).min(MAX_REYNOLDS);
+    // `|v| / Re`, au-delà de la limite aussi.
+    let slowness = slowness.max(speed / MAX_REYNOLDS);
+    let viscous = 24.0 * slowness * (1.0 + 0.152 * reynolds.powf(0.677));
+    let inertial = speed * 0.417 / (1.0 + 5070.0 * reynolds.powf(-0.94));
+    viscous + inertial
+}
+
 /// Plus grand nombre de Reynolds couvert par la corrélation.
 pub const MAX_REYNOLDS: f64 = 2e5;
 
@@ -41,14 +70,7 @@ pub struct SphereDrag {
 impl SphereDrag {
     /// Les deux propriétés du fluide doivent être finies et strictement positives.
     pub fn new(fluid: Fluid) -> Result<Self, SimulationError> {
-        for (name, value) in [
-            ("masse volumique du fluide", fluid.density.0),
-            ("viscosité du fluide", fluid.viscosity.0),
-        ] {
-            if !(value.is_finite() && value > 0.0) {
-                return Err(SimulationError::InvalidParameter(name, value));
-            }
-        }
+        fluid.check()?;
         Ok(Self { fluid })
     }
 
@@ -59,20 +81,14 @@ impl SphereDrag {
 }
 
 impl ForceModel for SphereDrag {
-    /// `F = -½ ρ C_D A |v| v`, avec
-    /// `C_D = 24/Re (1 + 0.152 Re^0.677) + 0.417 / (1 + 5070 Re^-0.94)`.
+    /// `F = -½ ρ C_D A |v| v`.
     fn force(&self, body: &BodyState<'_>, _time: Time) -> Force {
         let velocity = body.particle.velocity();
-        let speed = velocity.0.length();
         let diameter = shapes::diameter(body);
-        let reynolds = self.reynolds_number(velocity, diameter);
-        let density = self.fluid.density.0;
-        // On calcule `C_D |v|`, qui reste fini quand la vitesse tend vers zéro.
-        let viscous = 24.0 * self.fluid.viscosity.0 / (density * diameter)
-            * (1.0 + 0.152 * reynolds.powf(0.677));
-        let inertial = speed * 0.417 / (1.0 + 5070.0 * reynolds.powf(-0.94));
+        let coefficient =
+            sphere_coefficient_times_speed(&self.fluid, diameter, velocity.0.length());
         let area = PI * diameter * diameter / 4.0;
-        Force(velocity.0 * (-0.5 * density * area * (viscous + inertial)))
+        Force(velocity.0 * (-0.5 * self.fluid.density.0 * area * coefficient))
     }
 
     fn medium(&self) -> Option<Medium> {

@@ -1465,6 +1465,7 @@ dependencies = [
  "engine-core",
  "physics-deformable",
  "physics-dynamics",
+ "physics-fluids",
  "physics-structures",
 ]
 
@@ -1488,6 +1489,7 @@ name = "physics-fluids"
 version = "0.1.0"
 dependencies = [
  "engine-core",
+ "physics-dynamics",
 ]
 
 [[package]]
@@ -1797,6 +1799,7 @@ dependencies = [
  "physics-coupling",
  "physics-deformable",
  "physics-dynamics",
+ "physics-fluids",
  "physics-optics",
  "physics-structures",
  "png",

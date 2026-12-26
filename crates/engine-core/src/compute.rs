@@ -95,6 +95,17 @@ impl Compute {
         !self.serial && len >= threshold.max(2) && self.threads() > 1
     }
 
+    /// Exécute `work` depuis un fil du calcul parallèle : ses nombreuses petites
+    /// boucles n'ont plus à réveiller les fils une par une. Ne change pas les
+    /// résultats.
+    pub fn inside<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+        if self.threads() <= 1 {
+            work()
+        } else {
+            self.run(work)
+        }
+    }
+
     fn run<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
         match &self.pool {
             Some(pool) => pool.install(work),

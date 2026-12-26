@@ -233,7 +233,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
                 "L: LUMIERE EN DIRECT   I: PHOTO CALCULEE   O: SON, REGLAGES",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
-                "1 2 3 4 5: SCENES",
+                "1 2 3 4 5 6 7: SCENES",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
                 "O OU ECHAP: PARAMETRES   LABORATOIRE: P LANCER, R REVOIR",
             ]

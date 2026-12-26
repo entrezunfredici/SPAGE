@@ -1,6 +1,6 @@
 [package]
 name = "physics-coupling"
-description = "Couplage d'un solide déformable avec les corps rigides d'une simulation"
+description = "Couplage d'un solide déformable ou d'un liquide avec les corps rigides d'une simulation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 engine-core.workspace = true
 physics-deformable = { path = "../physics-deformable" }
+physics-fluids = { path = "../physics-fluids" }
 
 [dev-dependencies]
 physics-dynamics.workspace = true

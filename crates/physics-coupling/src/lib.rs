@@ -1,4 +1,5 @@
-//! Couplage d'un solide déformable avec les corps rigides d'une [`Simulation`].
+//! Couplage d'un solide déformable avec les corps rigides d'une [`Simulation`], et
+//! d'un liquide avec eux ([`Floating`]).
 //!
 //! Le solide ([`physics_deformable::Solid`]) ne connaît pas la simulation, et la
 //! simulation ne connaît pas le solide : cette crate les relie, dans un seul sens
@@ -27,15 +28,22 @@
 //! le corps porte (autres corps posés dessus) : le solide ne voit pas ces corps, et
 //! un pas de retard sur ce poids double la compression (mesuré).
 
+mod floating;
+
+pub use floating::Floating;
+
 use engine_core::quantities::Position;
 use engine_core::{BodyId, Checkpoint, DQuat, DVec3, Integrator, Simulation, SimulationError};
 use physics_deformable::{DeformableError, Obstacle, Piece, RigidBody, Scheme, Solid, State};
+use physics_fluids::FluidError;
 
 /// Erreur d'un pas couplé.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CouplingError {
     /// Erreur du solide déformable.
     Solid(DeformableError),
+    /// Erreur du liquide.
+    Fluid(FluidError),
     /// Erreur de la simulation.
     Simulation(SimulationError),
     /// Corps inconnu de la simulation.
@@ -55,6 +63,12 @@ pub enum CouplingError {
 impl From<DeformableError> for CouplingError {
     fn from(error: DeformableError) -> Self {
         Self::Solid(error)
+    }
+}
+
+impl From<FluidError> for CouplingError {
+    fn from(error: FluidError) -> Self {
+        Self::Fluid(error)
     }
 }
 

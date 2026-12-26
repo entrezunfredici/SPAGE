@@ -74,6 +74,16 @@ impl Grid {
         })
     }
 
+    /// Nombre de mailles par axe.
+    pub fn cells(&self) -> [usize; 3] {
+        self.cells
+    }
+
+    /// Côtés d'une maille, en m.
+    pub fn spacing(&self) -> DVec3 {
+        DVec3::from_array(self.spacing)
+    }
+
     /// Nombre total de mailles.
     #[allow(clippy::len_without_is_empty)] // une grille n'est jamais vide
     pub fn len(&self) -> usize {
@@ -163,7 +173,8 @@ impl Grid {
 
     pub(crate) fn coordinates(&self, index: usize) -> [usize; 3] {
         let [nx, ny, _] = self.cells;
-        [index % nx, index / nx % ny, index / (nx * ny)]
+        let (row, layer) = (index / nx, index / (nx * ny));
+        [index - row * nx, row - layer * ny, layer]
     }
 
     pub(crate) fn stride(&self, axis: usize) -> usize {
@@ -182,6 +193,27 @@ impl Grid {
     /// Vrai si la face basse de la maille est une paroi.
     pub(crate) fn is_wall_face(&self, axis: usize, coordinate: usize) -> bool {
         coordinate == 0 && !self.is_periodic(axis)
+    }
+
+    /// Mailles dont le centre ou une face basse peut être à moins de `reach` (m) de
+    /// `center`, par indice croissant : une boîte, sans tenir compte des bords
+    /// périodiques.
+    pub(crate) fn around(&self, center: DVec3, reach: f64) -> Vec<usize> {
+        let [xs, ys, zs] = std::array::from_fn(|a| {
+            let (at, reach) = (center[a] / self.spacing[a], reach / self.spacing[a]);
+            let first = (at - reach - 1.0).floor().max(0.0) as usize;
+            let end = ((at + reach + 1.0).ceil().max(0.0) as usize).min(self.cells[a]);
+            // Rien ne varie le long d'un axe d'invariance, mais la distance s'y compte.
+            first.min(end)..end
+        });
+        let [nx, ny, _] = self.cells;
+        let mut cells = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+        for z in zs {
+            for y in ys.clone() {
+                cells.extend(xs.clone().map(|x| x + nx * (y + ny * z)));
+            }
+        }
+        cells
     }
 
     /// Maille suivante, ou `None` contre une paroi. `at` est la coordonnée de la
@@ -208,7 +240,13 @@ impl Grid {
 
     /// Maille voisine vers les grandes coordonnées (`forward`) ou les petites.
     pub(crate) fn neighbor(&self, index: usize, axis: usize, forward: bool) -> Option<usize> {
-        let at = self.coordinates(index)[axis];
+        // Une seule coordonnée : cette fonction est appelée partout.
+        let [nx, ny, _] = self.cells;
+        let at = match axis {
+            0 => index % nx,
+            1 => index / nx % ny,
+            _ => index / (nx * ny),
+        };
         if forward {
             self.next(index, axis, at)
         } else {

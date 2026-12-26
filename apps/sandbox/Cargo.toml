@@ -14,6 +14,7 @@ physics-deformable = { path = "../../crates/physics-deformable" }
 physics-optics = { path = "../../crates/physics-optics" }
 physics-acoustics = { path = "../../crates/physics-acoustics" }
 physics-coupling = { path = "../../crates/physics-coupling" }
+physics-fluids = { path = "../../crates/physics-fluids" }
 glam.workspace = true
 wgpu = "30"
 winit = "0.30"

@@ -50,6 +50,7 @@ Le poids reste `m g` : seule l'inertie augmente. Les vitesses limites sont incha
 - `FloatingSphere` : surface calme et horizontale ; ni vagues, ni tension superficielle (qui compte pour les petits objets).
 - `m_a = ½ ρ_f V` vient de la théorie des écoulements potentiels pour une sphère en fluide illimité. Elle **n'est pas valable près d'une surface** : ne pas l'associer à `FloatingSphere`.
 - **La flottaison n'a ni masse ajoutée ni amortissement.** La période réelle d'une sphère flottante diffère de celle du modèle, et son oscillation s'amortirait. [`SphereDrag`](drag.md) suppose une immersion totale : ne pas l'utiliser pour amortir la flottaison.
+- Pour une flottaison calculée avec ses vagues et sa masse ajoutée, voir [corps dans un liquide](../fluid-dynamics/floating-bodies.md) ; ne pas y ajouter ces lois.
 - Les forces d'histoire de l'écoulement ne sont pas modélisées.
 - Le moteur refuse d'associer immersion totale et surface libre. Le volume et le rayon sont lus dans la forme du corps.
 

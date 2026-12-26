@@ -191,6 +191,50 @@ fn without_viscosity_only_the_time_scheme_changes_the_energy() {
     }
 }
 
+/// Plus grand écart à la loi de Bernoulli, en part de `ρ U²/2`, dans des
+/// tourbillons permanents sans viscosité.
+fn bernoulli_error(cells: usize) -> f64 {
+    let (density, k) = (1000.0, 2.0 * PI);
+    let h = 1.0 / cells as f64;
+    let grid = Grid::new([cells, cells, 1], [h; 3], PERIODIC).unwrap();
+    let fluid = Fluid::new(density, 0.0).unwrap();
+    let vortices = |x: DVec3| {
+        let x = x * k;
+        DVec3::new(x.x.sin() * x.y.cos(), -x.x.cos() * x.y.sin(), 0.0)
+    };
+    let mut flow = Flow::new(grid, fluid, DVec3::ZERO, vortices).unwrap();
+    run(&mut flow, 0.1, cells);
+    let pressure = flow.pressure();
+    // `p + ρ u²/2` ne dépend que de la ligne de courant : `ρ (1/2 − ψ²)`, avec
+    // `ψ = sin(kx) sin(ky)`, à une constante près.
+    let gaps: Vec<f64> = (0..grid.len())
+        .map(|i| {
+            let [x, y] = [i % cells, i / cells];
+            let mean = |axis: usize, j: usize| {
+                let u = flow.velocity(axis);
+                0.5 * (u[i] + u[j])
+            };
+            let u = mean(0, (x + 1) % cells + y * cells);
+            let v = mean(1, x + (y + 1) % cells * cells);
+            let at = grid.cell_center(i) * k;
+            let stream = at.x.sin() * at.y.sin();
+            let head = pressure[i] / density + 0.5 * (u * u + v * v);
+            head - (0.5 - stream * stream)
+        })
+        .collect();
+    let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+    gaps.iter()
+        .map(|g| 2.0 * (g - mean).abs())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_steady_flow_without_viscosity_obeys_bernoulli() {
+    let (coarse, fine) = (bernoulli_error(32), bernoulli_error(64));
+    assert!(fine < 0.005, "{fine}");
+    assert!(coarse / fine > 3.5, "{coarse}, {fine}");
+}
+
 #[test]
 fn a_periodic_flow_keeps_its_momentum() {
     let mut flow = stirred_box(PERIODIC, 0.01);

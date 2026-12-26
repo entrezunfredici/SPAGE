@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod load;
 mod noise;
+mod water;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use crate::replay::{Chunk, Pose, STEPS_PER_IMAGE};
 use crate::settings::Precision;
 use crate::sound::Noise;
 use crate::storage::{Fixings, Op, Scenario};
+use water::{Liquid, Tank};
 
 /// Pas fixe de la physique, en secondes.
 pub const TIME_STEP: f64 = 1.0 / 120.0;
@@ -92,9 +94,23 @@ pub enum Kind {
     Site,
     /// Bloc déformable (éléments finis) sous des cubes qui tombent.
     Soft,
+    /// Bassin d'eau où flottent, plongent et coulent les pièces.
+    Water,
+    /// Le même bassin, plein de lave.
+    Lava,
 }
 
 impl Kind {
+    pub const ALL: [Self; 7] = [
+        Self::Wall,
+        Self::Tower,
+        Self::Shapes,
+        Self::Site,
+        Self::Soft,
+        Self::Water,
+        Self::Lava,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Wall => "mur",
@@ -102,6 +118,8 @@ impl Kind {
             Self::Shapes => "formes",
             Self::Site => "chantier",
             Self::Soft => "mou",
+            Self::Water => "eau",
+            Self::Lava => "lave",
         }
     }
 }
@@ -354,6 +372,8 @@ pub struct Scene {
     started: bool,
     /// Le solide déformable de la scène `mou`, couplé aux pièces qu'il porte.
     soft: Option<Soft>,
+    /// Le bassin des scènes `eau` et `lave`.
+    tank: Option<Tank>,
 }
 
 /// Numéro réservé au maillage du solide déformable, qui change à chaque image.
@@ -578,6 +598,31 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
             spawn.mass = 30.0;
             spawns.push(spawn);
         }
+        // Dans le bassin : du pin qui flotte, et une boule d'acier qui coule, creuse dans l'eau.
+        Kind::Water | Kind::Lava => {
+            spawns.push(cube(DVec3::new(0.35, -0.3, 0.75), 0.4, BRICK)?);
+            spawns.push(decor(
+                DVec3::new(0.0, 0.4, 0.8),
+                Form::Sphere,
+                DVec3::splat(0.4),
+                GREEN,
+            )?);
+            spawns.push(decor(
+                DVec3::new(0.85, 0.3, 0.7),
+                Form::Block,
+                DVec3::new(0.35, 0.7, 0.25),
+                SAND,
+            )?);
+            let mut heavy = decor(
+                DVec3::new(0.85, -0.45, 1.1),
+                Form::Sphere,
+                DVec3::splat(0.3),
+                [0.12, 0.12, 0.14],
+            )?;
+            heavy.mass = if kind == Kind::Water { 30.0 } else { 110.0 };
+            heavy.material = material("ACIER");
+            spawns.push(heavy);
+        }
     }
     Ok(spawns)
 }
@@ -648,7 +693,19 @@ impl Scene {
             journal: Vec::new(),
             started: false,
             soft: (kind == Kind::Soft).then(|| Soft::block(false)),
+            tank: match kind {
+                Kind::Water => Some(Tank::new(Liquid::Water, false)),
+                Kind::Lava => Some(Tank::new(Liquid::Lava, false)),
+                _ => None,
+            },
         };
+        if scene.tank.is_some() {
+            for (center, half) in Tank::walls() {
+                let glass =
+                    Collider::new(water::pane(half)?, RESTITUTION)?.with_friction(FRICTION)?;
+                scene.simulation.add_static(Position(center), glass)?;
+            }
+        }
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
             scene.add(spawn, &[])?;
@@ -722,12 +779,16 @@ impl Scene {
     /// Change la précision du calcul, aussi en cours de simulation.
     ///
     /// Au niveau maximal, le bloc mou passe au maillage fin ; le changer le remet au repos
-    /// (les pièces qu'il portait retombent dessus).
+    /// (les pièces qu'il portait retombent dessus). L'eau du bassin fait de même.
     pub fn set_precision(&mut self, precision: Precision) {
         let effort = precision.effort();
         let fine = precision.level() == Precision::LEVELS;
         if self.soft.as_ref().is_some_and(|soft| soft.fine != fine) {
             self.soft = Some(Soft::block(fine));
+        }
+        // L'eau repart de zéro avec l'autre grille.
+        if let Some(tank) = self.tank.as_mut().filter(|tank| tank.fine != fine) {
+            *tank = Tank::new(tank.liquid(), fine);
         }
         self.structures.set_detail(effort.detail);
         self.simulation
@@ -1130,7 +1191,7 @@ impl Scene {
         let before = self.simulation.step();
         let coarse = (self.eco && self.crowded()).then_some(FRAGMENTS);
         self.structures.set_fragments(coarse);
-        let report = match self.structures.step(&mut self.simulation) {
+        let report = match self.advance() {
             Ok(report) => report,
             Err(error) => {
                 // La simulation n'a pas avancé : le solide ne doit pas l'avoir fait.
@@ -1184,6 +1245,30 @@ impl Scene {
             }
         }
         Ok(())
+    }
+
+    /// Avance les pièces d'un pas, et l'eau avec elles s'il y en a. Si l'eau échoue,
+    /// elle reste où elle est et les pièces avancent sans elle.
+    fn advance(&mut self) -> Result<physics_structures::Report, SimulationError> {
+        if let Some(tank) = &mut self.tank {
+            // Un assemblage soudé est un seul corps.
+            let bodies: BTreeSet<BodyId> = self
+                .objects
+                .keys()
+                .filter(|&&id| !self.structures.anchored(id))
+                .filter_map(|&id| self.structures.body(id))
+                .collect();
+            tank.follow(&self.simulation, &Vec::from_iter(bodies));
+            let structures = &mut self.structures;
+            match tank.step(&mut self.simulation, |s| structures.step(s)) {
+                Ok(report) => return Ok(report),
+                Err(water::Failure::Simulation(error)) => return Err(error),
+                Err(water::Failure::Liquid(error)) => {
+                    self.broken = Some(format!("LIQUIDE: {error:?}"));
+                }
+            }
+        }
+        self.structures.step(&mut self.simulation)
     }
 
     /// Avance le solide déformable d'un pas et transmet ses poussées aux pièces
@@ -1403,9 +1488,15 @@ impl Scene {
                 },
             }
         });
+        let mut extras = Vec::from_iter(soft);
+        if let Some(tank) = &self.tank {
+            let (drawn, surface) = tank.drawn();
+            fragments.insert(water::WATER_MESH, surface);
+            extras.extend(drawn);
+        }
         View {
             parts,
-            soft,
+            extras,
             fragments,
             consumed: Family::ALL
                 .into_iter()
@@ -1479,8 +1570,8 @@ struct Seen {
 /// scène elle-même avance sur son fil.
 pub struct View {
     parts: Vec<Seen>,
-    /// Le solide déformable, dont le maillage est dans `fragments`.
-    soft: Option<Drawn>,
+    /// Le solide déformable, l'eau et son bassin ; maillages dans `fragments`.
+    extras: Vec<Drawn>,
     fragments: BTreeMap<u64, Arc<[Vertex]>>,
     consumed: Vec<(Family, f64)>,
     count: usize,
@@ -1602,7 +1693,7 @@ impl View {
                 }
                 drawn
             })
-            .chain(self.soft)
+            .chain(self.extras.iter().copied())
     }
 }
 
@@ -1616,6 +1707,53 @@ mod tests {
         for _ in 0..steps {
             scene.step().unwrap();
         }
+    }
+
+    #[test]
+    fn things_float_or_sink_in_the_tank() {
+        let mut scene = Scene::new(Kind::Water).unwrap();
+        let volume = scene.tank.as_ref().unwrap().volume();
+        // 4 s : la vague est passée, les pièces de pin flottent encore.
+        run(&mut scene, 480);
+        assert_eq!(scene.take_broken(), None);
+        let tank = scene.tank.as_ref().unwrap();
+        assert_eq!(tank.count(), 4);
+        assert!((tank.volume() / volume - 1.0).abs() < 1e-2);
+        for (id, object) in &scene.objects {
+            let (position, _) = scene.placed(*id).unwrap();
+            assert!(
+                position.x.abs() < 1.2 && position.y.abs() < 0.8,
+                "{position}"
+            );
+            if object.mass / object.volume > 998.2 {
+                assert!((position.z - 0.15).abs() < 0.02, "coule : {position}");
+            } else {
+                assert!(position.z > 0.4, "flotte : {position}");
+            }
+        }
+        // Une pièce retirée sort aussi du liquide.
+        let id = *scene.objects.keys().next().unwrap();
+        scene.remove_part(id).unwrap();
+        run(&mut scene, 1);
+        assert_eq!(scene.tank.as_ref().unwrap().count(), 3);
+    }
+
+    #[test]
+    fn lava_carries_wood_and_calms_down_sooner_than_water() {
+        let fastest = |kind| {
+            let mut scene = Scene::new(kind).unwrap();
+            run(&mut scene, 300);
+            assert_eq!(scene.take_broken(), None);
+            let highest = scene
+                .objects
+                .keys()
+                .map(|&id| scene.placed(id).unwrap().0.z);
+            assert!(highest.fold(0.0, f64::max) > 0.45, "le bois flotte");
+            scene.tank.as_ref().unwrap().fastest()
+        };
+        let (water, lava) = (fastest(Kind::Water), fastest(Kind::Lava));
+        println!("vitesse après 2,5 s : eau {water}, lave {lava} m/s");
+        assert!(lava < 0.5 * water);
     }
 
     #[test]

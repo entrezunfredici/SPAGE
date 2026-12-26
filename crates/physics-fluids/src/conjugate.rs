@@ -1,26 +1,82 @@
 //! Équation de Poisson de la pression sur les seules mailles de liquide, avec
-//! pression nulle à la surface : gradient conjugué préconditionné.
+//! pression imposée à la surface : gradient conjugué préconditionné.
 
-use engine_core::Compute;
+use engine_core::{Compute, DVec3};
 
-use crate::{Grid, interface::surface_distance};
+use crate::{
+    Grid,
+    body::{Body, Immersion},
+    interface::surface_distance,
+};
 
 /// Pas de voisine : paroi, ou surface.
 const NONE: usize = usize::MAX;
 
 /// `Σ (φᵢ − φⱼ) / h² + Σ φᵢ / (θ h²) = second membre` : `j` parcourt les voisines
-/// sous pression, `θ h` est la distance à la surface. Matrice symétrique.
+/// sous pression, `θ h` est la distance à la surface. Près d'un corps, chaque
+/// terme est multiplié par la part libre de la face, et l'action de la pression
+/// sur le corps ajoute un terme (Batty et al.). Matrice symétrique.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Pressure {
     /// Maille de grille de chaque inconnue.
     cells: Vec<usize>,
+    tension: Tension,
+    /// Effet de la tension de surface sur le second membre, par unité de durée.
+    lift: Vec<f64>,
     diagonal: Vec<f64>,
     /// Inconnues voisines : côtés bas puis haut de chaque axe.
     neighbors: Vec<[usize; 6]>,
-    /// `1 / h²` par axe.
-    coupling: [f64; 3],
+    /// Leurs couplages : part libre de la face `/ h²`.
+    weights: Vec<[f64; 6]>,
+    /// Corps libres de bouger sous la pression.
+    bodies: Vec<Reaction>,
     /// Inverse des pivots de la factorisation incomplète.
     pivots: Vec<f64>,
+}
+
+/// Tension de surface. Vide : aucune.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Tension {
+    /// Tension divisée par la masse volumique (m³/s²).
+    pub(crate) strength: f64,
+    /// Courbure des mailles qui bordent la surface.
+    pub(crate) curvature: Vec<Option<f64>>,
+}
+
+impl Tension {
+    /// Pression à la surface, à `part` du chemin de la maille `i` à la maille `j`,
+    /// divisée par la masse volumique. Une simple moyenne des deux courbures créerait,
+    /// tout près d'un centre, une force démesurée.
+    pub(crate) fn between(&self, i: usize, j: usize, part: f64) -> f64 {
+        let at = |i: usize| self.curvature.get(i).copied().flatten();
+        self.strength
+            * match (at(i), at(j)) {
+                (Some(a), Some(b)) => a + part * (b - a),
+                (a, b) => a.or(b).unwrap_or(0.0),
+            }
+    }
+}
+
+/// Réponse d'un corps à la pression.
+#[derive(Debug, Clone)]
+struct Reaction {
+    /// Inconnues bordant le corps, et leur effort pour une pression unité.
+    borders: Vec<(usize, [DVec3; 2])>,
+    body: Body,
+    /// Impulsion par unité de potentiel : masse de liquide d'une maille.
+    mass: f64,
+}
+
+impl Reaction {
+    fn impulse(&self, potential: impl Fn(usize) -> f64) -> [DVec3; 2] {
+        let mut sum = [DVec3::ZERO; 2];
+        for (k, [along, turn]) in &self.borders {
+            let push = self.mass * potential(*k);
+            sum[0] += *along * push;
+            sum[1] += *turn * push;
+        }
+        sum
+    }
 }
 
 /// La résolution n'a pas atteint la précision demandée.
@@ -28,14 +84,22 @@ pub(crate) struct Pressure {
 pub(crate) struct NotConverged;
 
 impl Pressure {
-    /// Système pour les mailles `pressurized`.
+    /// Système pour les mailles `pressurized` d'un liquide de masse volumique
+    /// `density`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         grid: &Grid,
         compute: &Compute,
         fraction: &[f64],
         pressurized: &[bool],
+        density: f64,
+        immersion: &Immersion,
+        bodies: &[Body],
+        tension: Tension,
     ) -> Self {
-        let cells: Vec<usize> = (0..grid.len()).filter(|&i| pressurized[i]).collect();
+        let cells: Vec<usize> = (0..grid.len())
+            .filter(|&i| pressurized[i] && !immersion.is_closed(grid, i))
+            .collect();
         let mut unknown = vec![NONE; grid.len()];
         for (k, &i) in cells.iter().enumerate() {
             unknown[i] = k;
@@ -44,7 +108,8 @@ impl Pressure {
         let rows = compute.map(cells.len(), |k| {
             let i = cells[k];
             let at = grid.coordinates(i);
-            let (mut diagonal, mut neighbors) = (0.0, [NONE; 6]);
+            let (mut diagonal, mut neighbors, mut weights) = (0.0, [NONE; 6], [0.0; 6]);
+            let mut lift = 0.0;
             for axis in (0..3).filter(|&a| !grid.is_invariant(a)) {
                 let sides = [
                     grid.previous(i, axis, at[axis]),
@@ -52,35 +117,61 @@ impl Pressure {
                 ];
                 for (side, j) in sides.into_iter().enumerate() {
                     let Some(j) = j else { continue };
+                    let face = if side == 1 { j } else { i };
+                    let weight = coupling[axis] * immersion.open(axis, face);
+                    if weight == 0.0 {
+                        continue;
+                    }
                     neighbors[2 * axis + side] = unknown[j];
+                    weights[2 * axis + side] = weight;
                     diagonal += if pressurized[j] {
-                        coupling[axis]
+                        weight
                     } else {
-                        coupling[axis] / surface_distance(grid, fraction, [i, j], axis, side == 1)
+                        let part = surface_distance(grid, fraction, [i, j], axis, side == 1);
+                        lift += weight / part * tension.between(i, j, part);
+                        weight / part
                     };
                 }
             }
-            (diagonal, neighbors)
+            ((diagonal, lift), (neighbors, weights))
         });
-        let (diagonal, neighbors): (Vec<f64>, Vec<[usize; 6]>) = rows.into_iter().unzip();
+        let (own, couplings): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let (diagonal, lift) = own.into_iter().unzip();
+        let (neighbors, weights) = couplings.into_iter().unzip();
+        let bodies = immersion
+            .borders(grid, bodies)
+            .into_iter()
+            .zip(bodies)
+            .map(|(borders, body)| Reaction {
+                borders: borders
+                    .into_iter()
+                    .filter(|(i, _)| unknown[*i] != NONE)
+                    .map(|(i, border)| (unknown[i], border))
+                    .collect(),
+                body: body.clone(),
+                mass: density * grid.cell_volume(),
+            })
+            .collect();
         let mut system = Self {
             cells,
+            tension,
+            lift,
             diagonal,
             neighbors,
-            coupling,
+            weights,
+            bodies,
             pivots: Vec::new(),
         };
         system.factorize();
         system
     }
 
-    /// Couplages de l'inconnue `k` : voisine et `1 / h²`.
+    /// Couplages de l'inconnue `k` : voisine et poids.
     fn couplings(&self, k: usize) -> impl Iterator<Item = (usize, f64)> {
         self.neighbors[k]
             .into_iter()
-            .enumerate()
-            .filter(|&(_, j)| j != NONE)
-            .map(|(side, j)| (j, self.coupling[side / 2]))
+            .zip(self.weights[k])
+            .filter(|&(j, _)| j != NONE)
     }
 
     /// Cholesky incomplète modifiée, sans remplissage : `M = (E + L) E⁻¹ (E + Lᵀ)`.
@@ -128,6 +219,39 @@ impl Pressure {
         }
     }
 
+    /// Ajoute à `product` l'effet de la réaction des corps au potentiel `x`.
+    fn react(&self, x: &[f64], product: &mut [f64]) {
+        for reaction in &self.bodies {
+            let impulse = reaction.impulse(|k| x[k]);
+            let mut moved = reaction.body.clone();
+            (moved.velocity, moved.angular_velocity) = (DVec3::ZERO, DVec3::ZERO);
+            moved.push(impulse);
+            for (k, [along, turn]) in &reaction.borders {
+                product[*k] += along.dot(moved.velocity) + turn.dot(moved.angular_velocity);
+            }
+        }
+    }
+
+    /// Impulsion et moment d'impulsion que chaque corps reçoit du potentiel
+    /// `solution`, donné sur toute la grille.
+    pub(crate) fn impulses(&self, solution: &[f64]) -> Vec<[DVec3; 2]> {
+        self.bodies
+            .iter()
+            .map(|reaction| reaction.impulse(|k| solution[self.cells[k]]))
+            .collect()
+    }
+
+    /// Ajoute à `source` l'effet de la tension de surface pendant `duration`.
+    pub(crate) fn pull(&self, source: &mut [f64], duration: f64) {
+        for (&i, lift) in self.cells.iter().zip(&self.lift) {
+            source[i] += duration * lift;
+        }
+    }
+
+    pub(crate) fn tension(&self) -> &Tension {
+        &self.tension
+    }
+
     fn row(&self, x: &[f64], k: usize) -> f64 {
         self.couplings(k)
             .fold(self.diagonal[k] * x[k], |sum, (j, c)| sum - c * x[j])
@@ -145,16 +269,18 @@ impl Pressure {
         const MOST_ITERATIONS: usize = 5000;
         let n = self.cells.len();
         let mut x: Vec<f64> = self.cells.iter().map(|&i| solution[i]).collect();
-        let mut residual = compute.map(n, |k| source[self.cells[k]] - self.row(&x, k));
+        let mut product = compute.map(n, |k| self.row(&x, k));
+        self.react(&x, &mut product);
+        let mut residual = compute.map(n, |k| source[self.cells[k]] - product[k]);
         let largest = |r: &[f64]| r.iter().fold(0.0, |m: f64, r| m.max(r.abs()));
         let mut z = vec![0.0; n];
-        let mut product = vec![0.0; n];
         self.precondition(&residual, &mut z);
         let mut direction = z.clone();
         let mut energy = compute.sum(n, |k| z[k] * residual[k]);
         let mut iterations = 0;
         while largest(&residual) > tolerance {
             compute.for_each_mut(&mut product, |k, p| *p = self.row(&direction, k));
+            self.react(&direction, &mut product);
             let step = energy / compute.sum(n, |k| direction[k] * product[k]);
             iterations += 1;
             if iterations > MOST_ITERATIONS || !step.is_finite() {

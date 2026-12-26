@@ -610,13 +610,7 @@ pub mod tests {
 
     #[test]
     fn every_scene_can_be_photographed() {
-        for kind in [
-            Kind::Wall,
-            Kind::Tower,
-            Kind::Shapes,
-            Kind::Site,
-            Kind::Soft,
-        ] {
+        for kind in Kind::ALL {
             let mut photo = photo(kind, (48, 27), &Camera::new());
             photo.wait(2);
             assert!(photo.passes() >= 2);

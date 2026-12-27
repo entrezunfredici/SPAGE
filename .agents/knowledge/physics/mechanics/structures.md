@@ -26,7 +26,7 @@ Le taux de travail est celui des formules ci-dessous, avec la **résistance du m
 Le solveur ne garde que quelques points d'appui par face, différents d'une face à l'autre. Dans une pile immobile, ils tordaient (2 à 37 MPa) des plaques qui touchent leurs voisines partout, et chaque casse en préparait d'autres. Une coupe dépassée est donc rejugée quand la matière est **appuyée à plat sur deux faces opposées** de la pièce :
 
 - appui à plat : face contre face, inclinaison d'au plus `2 %` (tolérance du solveur pour reconnaître une face), ou sol rigide perpendiculaire à la gravité ;
-- coupe en long : appui continu, au moins sur l'épaisseur `e` de part et d'autre du plan ; coupe en travers : au moins `70 %` de la face. Une dalle entre deux murs n'est donc pas concernée.
+- les appuis d'une même face comptent **ensemble** (une plaque tenue par une mosaïque de gravats) et en couvrent au moins `70 %` : pour une coupe en travers, de toute la face ; pour une coupe en long, de la bande large de l'épaisseur `e` de part et d'autre du plan, mesurée sur une grille de 16 × 16 points. Une dalle entre deux murs n'est donc pas concernée ; un vide plus étroit que `0,6 e` au droit de la coupe est ignoré.
 
 Soit `N` la poussée qui serre, `T` les poussées de côté (résultante de chaque face serrée, et chaque autre force séparément) et `l` la plus petite largeur :
 

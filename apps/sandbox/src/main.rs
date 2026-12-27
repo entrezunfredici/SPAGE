@@ -4,12 +4,14 @@ mod app;
 mod backdrop;
 mod build;
 mod camera;
+mod enlarge;
 mod glide;
 mod hud;
 mod live;
 mod menu;
 mod mesh;
 mod outline;
+mod pace;
 mod photo;
 mod physics;
 mod player;
@@ -26,6 +28,7 @@ mod sound;
 mod storage;
 mod sun;
 mod tracer;
+mod zones;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,7 +38,8 @@ use camera::Camera;
 use scene::{Kind, Scene, TIME_STEP};
 
 const USAGE: &str = "\
-Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air] [options]
+Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition]
+                [options]
 
 La fenêtre s'ouvre sur le choix du mode : jeu ou laboratoire.
 
@@ -63,7 +67,10 @@ Commandes dans la fenêtre :
   V               corps physique (pousse) ou caméra libre (traverse)
   L               lumière en direct : ombres et reflets calculés, ou affichage
                   ordinaire
-  1 2 3 4 5 6 7 8 scènes mur, tour, formes, chantier, mou, eau, lave, air
+  1 à 9           scènes mur, tour, formes, chantier, mou, eau, lave, air, etats
+  0 et suivante   scènes fonte et ebullition
+  flèches         scène etats : température (gauche, droite), pression (haut, bas) ;
+                  fonte et ebullition : chaleur du fond (haut, bas)
   Retour / P / H  recommencer / pause / aide
 
 Options :
@@ -121,6 +128,18 @@ fn main() -> ExitCode {
             }
             "air" => {
                 kind = Kind::Air;
+                true
+            }
+            "etats" => {
+                kind = Kind::States;
+                true
+            }
+            "fonte" => {
+                kind = Kind::Melting;
+                true
+            }
+            "ebullition" => {
+                kind = Kind::Boiling;
                 true
             }
             "--screenshot" => {

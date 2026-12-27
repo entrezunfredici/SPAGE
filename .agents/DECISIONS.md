@@ -36,6 +36,8 @@
 | [ADR 0033 — Viscosité et tension de surface](design/adr/0033-viscosity-and-surface-tension.md) | Accepté, implémenté |
 | [ADR 0034 — Air lent et chaleur](design/adr/0034-slow-warm-air.md) | Accepté, implémenté |
 | [ADR 0035 — Gaz qui se dilate et corps dans l'air](design/adr/0035-expanding-gas-and-bodies-in-air.md) | Accepté, implémenté |
+| [ADR 0036 — États de la matière et liquide qui durcit](design/adr/0036-states-of-matter.md) | Accepté, implémenté |
+| [ADR 0037 — Pièces qui fondent et liquide qui bout](design/adr/0037-melting-bodies-and-boiling.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

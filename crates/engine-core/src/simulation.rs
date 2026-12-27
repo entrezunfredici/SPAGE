@@ -22,6 +22,7 @@ use crate::{
 
 mod debris;
 mod lift;
+mod passive;
 
 use debris::Debris;
 use lift::{Lifted, Outcome};
@@ -29,6 +30,7 @@ use lift::{Lifted, Outcome};
 type Models = Vec<Box<dyn ForceModel>>;
 
 /// État proposé pour un corps à la fin d'un pas.
+#[derive(Clone, Copy)]
 struct Next {
     id: BodyId,
     particle: Particle,
@@ -51,6 +53,9 @@ pub struct Simulation {
     frame: ReferenceFrame,
     step: u64,
     effort: Effort,
+    /// Contacts rapides : nombre de corps mobiles éveillés à partir duquel ils servent,
+    /// et rapport de masses au plus entre deux corps qui se touchent.
+    fast: Option<(usize, f64)>,
     /// Impulsions de contact reprises au pas suivant.
     cache: Cache,
     /// Écarts entre pièces déjà calculés.
@@ -178,6 +183,24 @@ fn check_models<'a>(
 /// immobile, que ce retrait figerait au début d'un basculement.
 const SUPPORT_GAIN: f64 = 1e-2;
 
+/// Écartement des contacts rapides : la tolérance est relative à la taille des
+/// pièces. Le ressort des contacts résorbe le reste aux pas suivants.
+const FAST_SEPARATION: Effort = Effort {
+    iterations: 0,
+    separations: 8,
+    slop: 5e-4,
+    economical: true,
+    elastic: 0,
+};
+
+/// Recouvrement, relatif à la taille des pièces, au-delà duquel un pas rapide écarte
+/// les corps, puis est refait avec le calcul exact si cela n'a pas suffi. Écarter à
+/// chaque pas mangeait 6 % du poids d'une pile de 8 blocs.
+const FAST_DEPTH: f64 = 2e-3;
+/// Même limite avant de refaire le pas, dans un tas de gravats : quelques miettes un
+/// peu trop enfoncées y faisaient refaire presque tous les pas.
+const RUBBLE_DEPTH: f64 = 1e-2;
+
 /// Écart au vol libre au-delà duquel un groupe de corps a touché autre chose que ses
 /// propres membres (m). Un pas de chute libre à 120 Hz fait `3,4e-4 m`.
 const FLIGHT: f64 = 1e-6;
@@ -225,6 +248,7 @@ impl Simulation {
             frame: ReferenceFrame::default(),
             step: 0,
             effort: Effort::default(),
+            fast: None,
             cache: Cache::default(),
             gaps: Gaps::default(),
             report: ContactReport::default(),
@@ -695,6 +719,28 @@ impl Simulation {
         self.effort.elastic = Effort::default().elastic;
     }
 
+    /// Contacts **rapides** pour les tas, une approximation d'Optimix
+    /// ([ADR 0024](../../../.agents/design/adr/0024-simulmax-and-optimix-as-settings.md)) :
+    /// dès que `from` corps mobiles sont éveillés, les contacts du pas sont cherchés
+    /// une fois, puis résolus en 16 sous-pas d'une passe. Un pas ne crée jamais
+    /// d'énergie. Les efforts et les positions sont moins précis, et des
+    /// recouvrements de l'ordre du dixième de millimètre restent.
+    ///
+    /// Le calcul ordinaire sert sous ce nombre de corps, pour un pas qui laisserait un
+    /// recouvrement profond, et quand deux corps mobiles qui se touchent ont des masses
+    /// dans un rapport de plus de `ratio`. Jusqu'à 30, un empilement se pose comme avec
+    /// lui ; au-delà de 60, il finit par s'écrouler. `f64::INFINITY` l'accepte, ainsi
+    /// que des efforts faux au repos : seulement pour un tas de gravats. Sans effet dans un repère en rotation ou avec des rotules ou des
+    /// charnières. Désactivés par défaut.
+    pub fn use_fast_contacts(&mut self, from: usize, ratio: f64) {
+        self.fast = Some((from, ratio));
+    }
+
+    /// Annule [`Simulation::use_fast_contacts`].
+    pub fn stop_fast_contacts(&mut self) {
+        self.fast = None;
+    }
+
     /// Ajoute un corps mobile entre deux pas, avec ses modèles propres.
     pub fn add_body(
         &mut self,
@@ -736,6 +782,31 @@ impl Simulation {
     pub fn set_collider(&mut self, id: BodyId, collider: Collider) -> Result<(), SimulationError> {
         let (shape, restitution, friction) = collider.into_parts();
         self.give_shape(id, shape, Some((restitution, friction)))
+    }
+
+    /// Change la masse (kg) et la forme d'un corps mobile, qui garde sa place et ses
+    /// vitesses : il fond, par exemple. La conservation de la masse est à la charge de
+    /// l'appelant.
+    pub fn reshape(
+        &mut self,
+        id: BodyId,
+        mass: Mass,
+        collider: Collider,
+    ) -> Result<(), SimulationError> {
+        let Some(before) = self.world.particle(id) else {
+            return Err(SimulationError::IncompatibleModel("corps mobile inconnu"));
+        };
+        let spin = self.rotation(id);
+        let changed = Particle::new(before.position(), before.velocity(), mass)?;
+        self.world.set_particle(id, changed);
+        if let Err(error) = self.set_collider(id, collider) {
+            self.world.set_particle(id, before);
+            return Err(error);
+        }
+        if let Some(spin) = spin.filter(|_| self.world.spin(id).is_some()) {
+            self.set_rotation(id, spin.orientation, spin.angular_velocity)?;
+        }
+        Ok(())
     }
 
     /// Fixe l'orientation et la vitesse angulaire (rad/s, repère du monde) d'un
@@ -1157,7 +1228,8 @@ impl Simulation {
         Ok(change)
     }
 
-    /// Applique les contacts aux états proposés, puis fait tourner les corps.
+    /// Applique les contacts aux états proposés, puis fait tourner les corps. Un pas
+    /// rapide qui laisse un recouvrement profond est refait avec le calcul exact.
     #[allow(clippy::too_many_arguments)]
     fn resolve_contacts(
         &self,
@@ -1169,6 +1241,48 @@ impl Simulation {
         log: &mut Log,
         warm: &Cache,
     ) -> Result<Cache, SimulationError> {
+        let colliding = || next.iter().filter(|b| self.world.collider(b.id).is_some());
+        if let Some((from, ratio)) = self.fast
+            && colliding().count() >= from
+            && self.frame.is_inertial()
+            && self.pins.is_empty()
+            && self.hinges.is_empty()
+        {
+            let mut tried = next.to_vec();
+            let done = self.resolve_with(
+                Some(ratio),
+                &mut tried,
+                obstacles,
+                step,
+                gaps,
+                report,
+                log,
+                warm,
+            )?;
+            if let Some(cache) = done {
+                next.copy_from_slice(&tried);
+                return Ok(cache);
+            }
+            *log = Log::default();
+        }
+        let done = self.resolve_with(None, next, obstacles, step, gaps, report, log, warm)?;
+        Ok(done.unwrap_or_default())
+    }
+
+    /// [`Self::resolve_contacts`] d'une seule façon, rapide avec ce rapport de masses au
+    /// plus. `None` : le calcul rapide ne convient pas à ce pas.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_with(
+        &self,
+        fast: Option<f64>,
+        next: &mut [Next],
+        obstacles: &[Obstacle],
+        step: u64,
+        gaps: &mut Gaps,
+        report: &mut ContactReport,
+        log: &mut Log,
+        warm: &Cache,
+    ) -> Result<Option<Cache>, SimulationError> {
         let h = self.time_step.0;
         let mut solids = Vec::new();
         let mut owners = Vec::new();
@@ -1320,7 +1434,15 @@ impl Simulation {
             .map(|s| (s.velocity - s.previous).normalize_or_zero())
             .collect();
         if !solids.is_empty() {
-            cache = contact::solve(&mut solids, h, self.effort, warm, gaps, report, log);
+            cache = match fast {
+                None => contact::solve(&mut solids, h, self.effort, warm, gaps, report, log),
+                Some(ratio) => {
+                    match contact::solve_fast(&mut solids, (h, ratio), warm, gaps, log) {
+                        Some(cache) => cache,
+                        None => return Ok(None),
+                    }
+                }
+            };
         }
         for ((solid, &index), angular) in solids.iter().zip(&owners).zip(&before) {
             if let Some(spin) = &mut next[index].spin
@@ -1348,7 +1470,23 @@ impl Simulation {
         }
 
         let after_turn = stage(&motions, &solids, next);
-        if !solids.is_empty() {
+        if let Some(ratio) = fast {
+            // Un tas de gravats se passe d'efforts justes, pas une pile.
+            let fair = ratio.is_finite();
+            let fits = self.finish_fast(
+                &mut solids,
+                next,
+                &owners,
+                &mut motions,
+                &pulls,
+                gaps,
+                log,
+                fair,
+            );
+            if !fits {
+                return Ok(None);
+            }
+        } else if !solids.is_empty() {
             for (solid, &index) in solids.iter_mut().zip(&owners) {
                 if let Some(spin) = next[index].spin {
                     solid.orientation = spin.orientation;
@@ -1533,7 +1671,67 @@ impl Simulation {
             correction: after_correction - after_constraints,
             ..EnergyBalance::default()
         };
-        Ok(cache)
+        Ok(Some(cache))
+    }
+
+    /// Fin d'un pas de contacts rapides : écarte les recouvrements restants, puis
+    /// fait payer ce travail ([`passive::settle`]). Faux s'il reste un recouvrement
+    /// trop profond ou, si `fair`, des efforts faux dans un groupe presque immobile.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_fast(
+        &self,
+        solids: &mut [Solid],
+        next: &mut [Next],
+        owners: &[usize],
+        motions: &mut [Motion],
+        pulls: &[DVec3],
+        gaps: &mut Gaps,
+        log: &mut Log,
+        fair: bool,
+    ) -> bool {
+        for (solid, &index) in solids.iter_mut().zip(owners) {
+            if let Some(spin) = next[index].spin {
+                solid.orientation = spin.orientation;
+            }
+        }
+        let from: Vec<DVec3> = solids.iter().map(|s| s.end).collect();
+        // Les liens du bilan ordinaire n'ont plus d'usage : celui-ci est complet.
+        let mut links = std::mem::take(&mut log.touching);
+        let mut clear = !contact::deep(solids, FAST_DEPTH, gaps)
+            || contact::separate(solids, pulls, FAST_SEPARATION, gaps, &mut links);
+        for ((motion, solid), &index) in motions.iter_mut().zip(&*solids).zip(owners) {
+            motion.position = solid.end;
+            motion.velocity = solid.velocity;
+            motion.rotation = next[index]
+                .spin
+                .map_or(0.0, |s| 0.5 * s.angular_velocity().dot(s.momentum));
+        }
+        let shifts: Vec<DVec3> = solids.iter().zip(from).map(|(s, f)| s.end - f).collect();
+        let starts: Vec<DVec3> = solids.iter().map(|s| s.start).collect();
+        for payment in passive::settle(motions, &starts, &shifts, &links, self.time_step.0) {
+            if payment.unfair && fair {
+                return false;
+            }
+            clear &= payment.shift == 1.0 && payment.back.is_none();
+            for i in payment.members {
+                let (solid, body) = (&mut solids[i], &mut next[owners[i]]);
+                solid.end = match payment.back {
+                    Some(shift) => solid.start + shift,
+                    None => solid.end - shifts[i] * (1.0 - payment.shift),
+                };
+                solid.velocity = payment.drift + (solid.velocity - payment.drift) * payment.speed;
+                if let Some(spin) = &mut body.spin {
+                    spin.momentum *= payment.speed;
+                    if payment.back.is_some() {
+                        let start = self.world.spin(body.id).unwrap_or(*spin);
+                        spin.orientation = start.orientation;
+                        solid.orientation = start.orientation;
+                    }
+                }
+            }
+        }
+        let most = if fair { FAST_DEPTH } else { RUBBLE_DEPTH };
+        clear || !contact::deep(solids, most, gaps)
     }
 
     /// Referme les rotules sur les états de fin de pas : positions et

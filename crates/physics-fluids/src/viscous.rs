@@ -2,6 +2,8 @@
 //! minimum (Batty et Bridson, 2008). Voir
 //! `.agents/knowledge/physics/fluid-dynamics/free-surface.md`.
 
+use std::collections::BTreeMap;
+
 use engine_core::{Compute, DMat3, DVec3};
 
 use crate::{
@@ -9,11 +11,20 @@ use crate::{
     body::{Body, Immersion},
     conjugate::NotConverged,
     flow::Faces,
+    precondition::{Blocks, Site, Sweeps},
 };
 
 /// Distance au corps, en mailles, sous laquelle une face le suit : le lien serait
 /// trop raide.
 const CLOSEST: f64 = 0.01;
+
+/// Côté le plus petit d'un bloc rigide du préconditionneur, en mailles, et nombre de blocs
+/// au-delà duquel il double. Sans effet sur la solution.
+const BLOCK: usize = 4;
+const MOST_BLOCKS: usize = 64;
+
+/// Lignes à partir desquelles un produit par la matrice est réparti sur les fils.
+const LONG: usize = 16 * 1024;
 
 /// Vitesses du liquide aux faces, et de translation et rotation des corps ; ou les
 /// efforts qui leur correspondent.
@@ -47,17 +58,70 @@ pub(crate) struct Viscous<'a> {
     shear: [Vec<f64>; 3],
     /// Adhérence aux parois parallèles à la face.
     walls: Faces,
-    /// Inverse de la diagonale : préconditionneur.
-    faces: Faces,
+    /// Frottement de chaque face selon la vitesse des autres.
+    matrix: Matrix,
+    /// Préconditionneur : faces libres (axe, maille), leurs balayages et leurs blocs.
+    free: Vec<(usize, usize)>,
+    sweeps: Sweeps,
+    sites: Vec<Site>,
+    blocks: Blocks,
     /// Le même pour les corps ; nul le long d'un axe tenu.
     inverse: Vec<(DVec3, DMat3)>,
+    /// Liens des faces libres avec les corps : face, corps, effort par vitesse.
+    borders: Vec<(usize, usize, [DVec3; 2])>,
+    /// Matrice pleine des corps entre eux, inertie comprise.
+    solids: Vec<f64>,
+}
+
+/// Vitesses des faces libres, et de translation et rotation des corps à la suite.
+struct Flat {
+    faces: Vec<f64>,
+    bodies: Vec<f64>,
+}
+
+/// Matrice creuse, rangée par ligne ; les faces des trois axes s'y suivent.
+#[derive(Default)]
+struct Matrix {
+    /// Début de chaque ligne dans `entries`, puis la fin.
+    starts: Vec<usize>,
+    /// Colonne et valeur.
+    entries: Vec<(u32, f64)>,
+}
+
+impl Matrix {
+    fn row(&self, row: usize) -> &[(u32, f64)] {
+        &self.entries[self.starts[row]..self.starts[row + 1]]
+    }
+
+    fn times(&self, row: usize, u: &[f64]) -> f64 {
+        (self.row(row).iter())
+            .map(|&(column, value)| value * u[column as usize])
+            .sum()
+    }
+}
+
+/// Une ligne : la face, 2 voisines le long de l'axe, et 3 faces pour chacune de ses 4
+/// arêtes.
+#[derive(Default, Clone, Copy)]
+struct Row {
+    entries: [(u32, f64); 15],
+    count: usize,
+}
+
+impl Row {
+    fn push(&mut self, column: usize, value: f64) {
+        if value != 0.0 {
+            self.entries[self.count] = (column as u32, value);
+            self.count += 1;
+        }
+    }
 }
 
 impl<'a> Viscous<'a> {
     /// `known` : faces dont la vitesse est gardée d'un pas à l'autre. Les autres sont
     /// prolongées : leur liquide est porté par les faces gardées voisines, sans quoi
     /// son poids manquerait au frottement de toute la couche. `amount` vaut `ν dt`
-    /// (m²).
+    /// (m²) dans chaque maille.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         grid: &'a Grid,
@@ -67,7 +131,7 @@ impl<'a> Viscous<'a> {
         bodies: &'a [Body],
         known: &[Vec<bool>; 3],
         density: f64,
-        amount: f64,
+        amount: &[f64],
     ) -> Self {
         let n = grid.len();
         let c = fraction;
@@ -92,9 +156,10 @@ impl<'a> Viscous<'a> {
                     known[axis][i] = false;
                 } else {
                     // La face voisine, dans le corps, compte déjà pour une maille.
-                    let hold = amount * (1.0 / (near * distance) - 1.0 / (near * near));
+                    let hold = 1.0 / (near * distance) - 1.0 / (near * near);
                     let before = grid.neighbor(i, axis, false).unwrap_or(i);
-                    ties[k].push((axis, i, hold * 0.5 * (c[i] + c[before])));
+                    let wet = 0.5 * (amount[i] * c[i] + amount[before] * c[before]);
+                    ties[k].push((axis, i, hold * wet));
                 }
             }
         }
@@ -141,7 +206,15 @@ impl<'a> Viscous<'a> {
                 else {
                     return 0.0;
                 };
-                0.25 * amount * (c[i] + c[left] + c[below] + c[corner])
+                // Moyenne harmonique : entre deux couches, la moins visqueuse glisse.
+                let around = [i, left, below, corner];
+                let wet: f64 = around.iter().map(|&j| c[j]).sum();
+                let ease: f64 = around.iter().map(|&j| c[j] / amount[j]).sum();
+                if wet > 0.0 {
+                    0.25 * wet * wet / ease
+                } else {
+                    0.0
+                }
             })
         });
         let walls = std::array::from_fn(|axis| {
@@ -156,11 +229,13 @@ impl<'a> Viscous<'a> {
                     .map(|b| {
                         let sides =
                             usize::from(at[b] == 0) + usize::from(at[b] + 1 == grid.cells[b]);
-                        amount * sides as f64 * (c[i] + c[j]) / grid.spacing[b].powi(2)
+                        let wet = amount[i] * c[i] + amount[j] * c[j];
+                        sides as f64 * wet / grid.spacing[b].powi(2)
                     })
                     .sum()
             })
         });
+
         let mut system = Self {
             grid,
             compute,
@@ -169,51 +244,118 @@ impl<'a> Viscous<'a> {
             ties,
             unit: density * grid.cell_volume(),
             mass,
-            stretch: c.iter().map(|c| 2.0 * amount * c).collect(),
+            stretch: c.iter().zip(amount).map(|(c, a)| 2.0 * a * c).collect(),
             shear,
             walls,
-            faces: Default::default(),
+            matrix: Matrix::default(),
+            free: Vec::new(),
+            sweeps: Sweeps::default(),
+            sites: Vec::new(),
+            blocks: Blocks::new(0),
             inverse: Vec::new(),
+            borders: Vec::new(),
+            solids: Vec::new(),
         };
+        system.matrix = system.assemble();
         system.precondition();
         system
     }
 
-    fn precondition(&mut self) {
-        let grid = self.grid;
-        let stiffness: Faces = std::array::from_fn(|axis| {
-            self.compute.map(grid.len(), |i| {
+    /// Étirement des mailles, cisaillement des arêtes et parois, réunis par face.
+    fn assemble(&self) -> Matrix {
+        let (grid, n) = (self.grid, self.grid.len());
+        let mut matrix = Matrix::default();
+        matrix.starts.push(0);
+        for axis in 0..3 {
+            let rows = self.compute.map(n, |i| {
+                let mut row = Row::default();
                 let at = grid.coordinates(i);
                 let Some(j) = grid
                     .previous(i, axis, at[axis])
                     .filter(|_| !grid.is_invariant(axis))
                 else {
-                    return 0.0;
+                    return row;
                 };
                 let square = |a: usize| grid.spacing[a] * grid.spacing[a];
-                let mut sum =
-                    self.walls[axis][i] + (self.stretch[i] + self.stretch[j]) / square(axis);
+                let mut own = self.walls[axis][i];
+                for (cell, beside) in [(j, Some(j)), (i, grid.next(i, axis, at[axis]))] {
+                    let weight = self.stretch[cell] / square(axis);
+                    own += weight;
+                    if let Some(beside) = beside {
+                        row.push(axis * n + beside, -weight);
+                    }
+                }
                 for b in (0..3).filter(|&b| b != axis && !grid.is_invariant(b)) {
                     let shear = &self.shear[3 - axis - b];
-                    sum +=
-                        (shear[i] + grid.next(i, b, at[b]).map_or(0.0, |k| shear[k])) / square(b);
+                    let cross = 1.0 / (grid.spacing[axis] * grid.spacing[b]);
+                    let edges = [
+                        (Some(i), grid.previous(i, b, at[b]), 1.0),
+                        (grid.next(i, b, at[b]), grid.next(i, b, at[b]), -1.0),
+                    ];
+                    for (edge, beside, sign) in edges {
+                        let (Some(edge), Some(beside)) = (edge, beside) else {
+                            continue;
+                        };
+                        let weight = shear[edge];
+                        let Some(left) = grid.previous(edge, axis, at[axis]) else {
+                            continue;
+                        };
+                        own += weight / square(b);
+                        row.push(axis * n + beside, -weight / square(b));
+                        row.push(b * n + edge, sign * weight * cross);
+                        row.push(b * n + left, -sign * weight * cross);
+                    }
                 }
-                sum
-            })
-        });
+                row.push(axis * n + i, own);
+                row
+            });
+            for row in rows {
+                matrix.entries.extend_from_slice(&row.entries[..row.count]);
+                matrix.starts.push(matrix.entries.len());
+            }
+        }
+        matrix
+    }
+
+    fn precondition(&mut self) {
+        const NONE: u32 = u32::MAX;
+        let n = self.grid.len();
+        let own = |row: usize| {
+            let mut entries = self.matrix.row(row).iter();
+            entries
+                .find(|(j, _)| *j as usize == row)
+                .map_or(0.0, |e| e.1)
+        };
+        let stiffness: Faces =
+            std::array::from_fn(|axis| self.compute.map(n, |i| own(axis * n + i)));
         let mut held = stiffness.clone();
         for &(axis, i, hold) in self.ties.iter().flatten() {
             held[axis][i] += hold;
         }
         for &(axis, i) in self.covers.iter().flatten() {
-            held[axis][i] = 0.0;
+            held[axis][i] = f64::NAN;
         }
-        self.faces = std::array::from_fn(|axis| {
-            self.compute.map(grid.len(), |i| {
-                let sum = self.mass[axis][i] + held[axis][i];
-                if sum > 0.0 { 1.0 / sum } else { 0.0 }
-            })
-        });
+        // Les trois faces d'une maille se suivent : les balayages y gagnent.
+        let mut rank = vec![NONE; 3 * n];
+        self.free = Vec::with_capacity(n);
+        for i in 0..n {
+            for axis in 0..3 {
+                if self.mass[axis][i] + held[axis][i] > 0.0 {
+                    rank[axis * n + i] = self.free.len() as u32;
+                    self.free.push((axis, i));
+                }
+            }
+        }
+        self.sweeps = Sweeps::default();
+        for &(axis, i) in &self.free {
+            let row = self.matrix.row(axis * n + i).iter();
+            let others = row.map(|&(j, value)| (rank[j as usize], value));
+            self.sweeps.push(
+                self.mass[axis][i] + held[axis][i],
+                others.filter(|(j, _)| *j != NONE),
+            );
+        }
+        self.block(&rank);
 
         self.inverse = self
             .bodies
@@ -242,6 +384,125 @@ impl<'a> Viscous<'a> {
             .collect();
     }
 
+    /// Répartit les faces libres en blocs rigides, suivis des corps. `rank` : place de chaque
+    /// face parmi les libres.
+    fn block(&mut self, rank: &[u32]) {
+        let (grid, n) = (self.grid, self.grid.len());
+        let mut side = BLOCK;
+        let counts = loop {
+            let counts = grid.cells.map(|cells| cells.div_ceil(side));
+            if counts.iter().product::<usize>() <= MOST_BLOCKS {
+                break counts;
+            }
+            side *= 2;
+        };
+        // Les blocs sans liquide n'en sont pas ; l'axe le plus long varie le moins vite.
+        let place = |i: usize| {
+            let [x, y, z] = grid.coordinates(i).map(|k| k / side);
+            y + counts[1] * (z + counts[2] * x)
+        };
+        let mut numbers = vec![usize::MAX; counts.iter().product()];
+        for &(_, i) in &self.free {
+            numbers[place(i)] = 0;
+        }
+        let mut count = 0;
+        for number in numbers.iter_mut().filter(|n| **n == 0) {
+            *number = count;
+            count += 1;
+        }
+        let size = DVec3::from_array(grid.spacing) * side as f64;
+        self.sites = (self.free.iter())
+            .map(|&(axis, i)| {
+                let at = grid.coordinates(i).map(|k| k / side);
+                let center = DVec3::from_array(at.map(|k| k as f64 + 0.5)) * size;
+                let mut along = DVec3::ZERO;
+                along[axis] = 1.0;
+                let lever = (grid.face_center(axis, i) - center).cross(along);
+                Site::new(numbers[place(i)], axis, lever)
+            })
+            .collect();
+        let of_body = |k: usize, axis: usize, i: usize| {
+            Site::new(count + k, axis, self.lever(&self.bodies[k], axis, i))
+        };
+        let mut covered = BTreeMap::new();
+        for (k, cover) in self.covers.iter().enumerate() {
+            for &(axis, i) in cover {
+                covered.insert(axis * n + i, of_body(k, axis, i));
+            }
+        }
+        let site = |row: usize| match rank[row] {
+            u32::MAX => covered.get(&row),
+            rank => Some(&self.sites[rank as usize]),
+        };
+        let mut blocks = Blocks::new(count + self.bodies.len());
+        let mut borders = Vec::new();
+        for (k, cover) in self.covers.iter().enumerate() {
+            for &(axis, i) in cover {
+                let mut along = DVec3::ZERO;
+                along[axis] = 1.0;
+                let lever = self.lever(&self.bodies[k], axis, i);
+                for &(j, value) in self.matrix.row(axis * n + i) {
+                    let face = rank[j as usize];
+                    if face != u32::MAX {
+                        borders.push((face as usize, k, [along * value, lever * value]));
+                    }
+                }
+            }
+        }
+        let rows = (self.free.iter().map(|&(axis, i)| axis * n + i)).chain(covered.keys().copied());
+        for row in rows {
+            let Some(from) = site(row) else { continue };
+            for &(j, value) in self.matrix.row(row) {
+                if let Some(to) = site(j as usize) {
+                    blocks.link(from, to, value);
+                }
+            }
+        }
+        for (site, &(axis, i)) in self.sites.iter().zip(&self.free) {
+            blocks.link(site, site, self.mass[axis][i]);
+        }
+        for (k, ties) in self.ties.iter().enumerate() {
+            for &(axis, i, hold) in ties {
+                let body = of_body(k, axis, i);
+                blocks.link(&body, &body, hold);
+                let face = rank[axis * n + i];
+                if face != u32::MAX {
+                    let site = &self.sites[face as usize];
+                    blocks.link(site, site, hold);
+                    blocks.link(site, &body, -hold);
+                    let mut along = DVec3::ZERO;
+                    along[axis] = -hold;
+                    borders.push((
+                        face as usize,
+                        k,
+                        [along, self.lever(&self.bodies[k], axis, i) * -hold],
+                    ));
+                }
+            }
+        }
+        for (k, body) in self.bodies.iter().enumerate() {
+            let inertia = body.world_inertia();
+            for a in 0..3 {
+                blocks.add(count + k, a, a, body.mass() / self.unit);
+                for b in 0..3 {
+                    blocks.add(count + k, 3 + a, 3 + b, inertia.col(b)[a] / self.unit);
+                }
+            }
+            for a in 0..3 {
+                if body.free_axes()[a] == 0.0 {
+                    blocks.hold(count + k, a);
+                }
+                if !body.spins() {
+                    blocks.hold(count + k, 3 + a);
+                }
+            }
+        }
+        self.solids = blocks.corner(count);
+        self.borders = borders;
+        blocks.factorize();
+        self.blocks = blocks;
+    }
+
     /// Effet d'une rotation unité sur la face `i`, le long de `axis`.
     fn lever(&self, body: &Body, axis: usize, i: usize) -> DVec3 {
         let mut along = DVec3::ZERO;
@@ -265,65 +526,15 @@ impl<'a> Viscous<'a> {
 
     /// Frottement visqueux qui s'oppose au mouvement `motion`.
     fn friction(&self, motion: &Motion) -> Motion {
-        let (grid, compute, n) = (self.grid, self.compute, self.grid.len());
-        let mixed: Faces;
-        let u = if self.bodies.is_empty() {
-            &motion.faces
-        } else {
-            let mut faces = motion.faces.clone();
-            self.follow(&motion.bodies, &mut faces);
-            mixed = faces;
-            &mixed
-        };
-        let stretch: Faces = std::array::from_fn(|a| {
-            if grid.is_invariant(a) {
-                return Vec::new();
+        let n = self.grid.len();
+        let mut u = motion.faces.concat();
+        for (k, cover) in self.covers.iter().enumerate() {
+            for &(axis, i) in cover {
+                u[axis * n + i] = self.speed(k, &motion.bodies[k], axis, i);
             }
-            compute.map(n, |i| {
-                if self.stretch[i] == 0.0 {
-                    return 0.0;
-                }
-                let after = grid
-                    .next(i, a, grid.coordinates(i)[a])
-                    .map_or(0.0, |j| u[a][j]);
-                self.stretch[i] * (after - u[a][i]) / grid.spacing[a]
-            })
-        });
-        let shear: Faces = std::array::from_fn(|along| {
-            let (a, b) = others(along);
-            compute.map(n, |i| {
-                let weight = self.shear[along][i];
-                if weight == 0.0 {
-                    return 0.0;
-                }
-                let at = grid.coordinates(i);
-                let (left, below) = (grid.previous(i, a, at[a]), grid.previous(i, b, at[b]));
-                let (Some(left), Some(below)) = (left, below) else {
-                    return 0.0;
-                };
-                weight
-                    * ((u[a][i] - u[a][below]) / grid.spacing[b]
-                        + (u[b][i] - u[b][left]) / grid.spacing[a])
-            })
-        });
+        }
         let mut faces: Faces = std::array::from_fn(|axis| {
-            if grid.is_invariant(axis) {
-                return vec![0.0; n];
-            }
-            compute.map(n, |i| {
-                let at = grid.coordinates(i);
-                let Some(j) = grid.previous(i, axis, at[axis]) else {
-                    return 0.0;
-                };
-                let mut sum = self.walls[axis][i] * u[axis][i]
-                    + (stretch[axis][j] - stretch[axis][i]) / grid.spacing[axis];
-                for b in (0..3).filter(|&b| b != axis && !grid.is_invariant(b)) {
-                    let shear = &shear[3 - axis - b];
-                    let after = grid.next(i, b, at[b]).map_or(0.0, |k| shear[k]);
-                    sum += (shear[i] - after) / grid.spacing[b];
-                }
-                sum
-            })
+            self.compute.map(n, |i| self.matrix.times(axis * n + i, &u))
         });
         let bodies = (self.bodies.iter().enumerate())
             .map(|(k, body)| {
@@ -336,7 +547,8 @@ impl<'a> Viscous<'a> {
                     give(axis, i, std::mem::take(&mut faces[axis][i]));
                 }
                 for &(axis, i, hold) in &self.ties[k] {
-                    let force = hold * (u[axis][i] - self.speed(k, &motion.bodies[k], axis, i));
+                    let force =
+                        hold * (u[axis * n + i] - self.speed(k, &motion.bodies[k], axis, i));
                     faces[axis][i] += force;
                     give(axis, i, -force);
                 }
@@ -346,54 +558,59 @@ impl<'a> Viscous<'a> {
         Motion { faces, bodies }
     }
 
-    /// Inertie et frottement, pour un changement de vitesse `change`.
-    fn apply(&self, change: &Motion) -> Motion {
-        let mut sum = self.friction(change);
-        for ((sum, mass), x) in sum.faces.iter_mut().zip(&self.mass).zip(&change.faces) {
-            self.compute.for_each_mut(sum, |i, f| *f += mass[i] * x[i]);
+    /// Effort demandé par un changement de vitesse `change`.
+    fn apply(&self, change: &Flat, product: &mut Flat) {
+        self.compute
+            .for_each_mut_from(LONG, &mut product.faces, |i, p| {
+                *p = self.sweeps.row(i, &change.faces);
+            });
+        let bodies = &change.bodies;
+        for (row, p) in product.bodies.iter_mut().enumerate() {
+            let solids = &self.solids[row * bodies.len()..];
+            *p = solids.iter().zip(bodies).map(|(a, x)| a * x).sum();
         }
-        for ((sum, body), x) in sum.bodies.iter_mut().zip(self.bodies).zip(&change.bodies) {
-            sum[0] += x[0] * (body.mass() / self.unit);
-            sum[1] += body.world_inertia() * x[1] * (1.0 / self.unit);
-        }
-        sum
-    }
-
-    fn preconditioned(&self, residual: &Motion) -> Motion {
-        Motion {
-            faces: std::array::from_fn(|axis| {
-                let (r, inverse) = (&residual.faces[axis], &self.faces[axis]);
-                self.compute.map(r.len(), |i| r[i] * inverse[i])
-            }),
-            bodies: residual
-                .bodies
-                .iter()
-                .zip(&self.inverse)
-                .map(|(r, (slide, turn))| [*slide * r[0], *turn * r[1]])
-                .collect(),
+        for (face, k, [push, turn]) in &self.borders {
+            let own = 6 * k..6 * k + 6;
+            let (slide, spin) = pair(&bodies[own.clone()]);
+            product.faces[*face] += push.dot(slide) + turn.dot(spin);
+            let x = change.faces[*face];
+            let given = push.to_array().into_iter().chain(turn.to_array());
+            for (p, a) in product.bodies[own].iter_mut().zip(given) {
+                *p += a * x;
+            }
         }
     }
 
-    fn dot(&self, a: &Motion, b: &Motion) -> f64 {
-        let faces: f64 = (a.faces.iter().zip(&b.faces))
-            .map(|(a, b)| self.compute.sum(a.len(), |i| a[i] * b[i]))
-            .sum();
-        let bodies = a.bodies.iter().zip(&b.bodies);
-        faces
-            + bodies
-                .map(|(a, b)| a[0].dot(b[0]) + a[1].dot(b[1]))
-                .sum::<f64>()
+    fn smooth(&self, residual: &Flat, z: &mut Flat, moves: &mut [f64]) {
+        self.sweeps.apply(&residual.faces, &mut z.faces);
+        moves.fill(0.0);
+        for (site, r) in self.sites.iter().zip(&residual.faces) {
+            Blocks::gather(moves, site, *r);
+        }
+        let first = moves.len() - residual.bodies.len();
+        moves[first..].copy_from_slice(&residual.bodies);
+        self.blocks.solve(moves);
+        for (site, z) in self.sites.iter().zip(&mut z.faces) {
+            *z += Blocks::spread(moves, site);
+        }
+        for (k, (slide, turn)) in self.inverse.iter().enumerate() {
+            let own = 6 * k..6 * k + 6;
+            let (push, twist) = pair(&residual.bodies[own.clone()]);
+            let alone = [*slide * push, *turn * twist];
+            let alone = alone.iter().flat_map(|v| v.to_array());
+            for ((z, m), a) in z.bodies[own.clone()]
+                .iter_mut()
+                .zip(&moves[first..][own])
+                .zip(alone)
+            {
+                *z = m + a;
+            }
+        }
     }
 
-    /// `a += scale · b`.
-    fn add(&self, a: &mut Motion, scale: f64, b: &Motion) {
-        for (a, b) in a.faces.iter_mut().zip(&b.faces) {
-            self.compute.for_each_mut(a, |i, a| *a += scale * b[i]);
-        }
-        for (a, b) in a.bodies.iter_mut().zip(&b.bodies) {
-            a[0] += scale * b[0];
-            a[1] += scale * b[1];
-        }
+    fn dot(&self, a: &Flat, b: &Flat) -> f64 {
+        let bodies: f64 = a.bodies.iter().zip(&b.bodies).map(|(a, b)| a * b).sum();
+        bodies + self.compute.sum(a.faces.len(), |i| a.faces[i] * b.faces[i])
     }
 
     /// Fait agir le frottement sur `motion`, à `tolerance` près (m/s). Rend
@@ -405,44 +622,70 @@ impl<'a> Viscous<'a> {
     ) -> Result<Vec<[DVec3; 2]>, NotConverged> {
         const MOST_ITERATIONS: usize = 5000;
         // L'inconnue est le changement de vitesse : nul pour un mouvement rigide.
-        let mut residual = self.friction(motion);
-        for r in residual.faces.iter_mut().flatten() {
-            *r = -*r;
-        }
-        for r in residual.bodies.iter_mut().flatten() {
-            *r = -*r;
-        }
-        let mut z = self.preconditioned(&residual);
-        let mut direction = z.clone();
-        let mut energy = self.dot(&z, &residual);
-        // Sur les faces, le résidu et non son quotient par la diagonale : celle d'une face
-        // presque sans liquide est minuscule, et sa vitesse sans importance.
-        let largest = |r: &Motion, z: &Motion| {
-            let faces = (r.faces.iter().flatten()).fold(0.0, |m: f64, r| m.max(r.abs()));
-            (z.bodies.iter().zip(self.bodies)).fold(faces, |m, (z, body)| {
-                m.max(z[0].length()).max(z[1].length() * body.radius())
+        let start = self.friction(motion);
+        let mut residual = Flat {
+            faces: (self.free.iter())
+                .map(|&(axis, i)| -start.faces[axis][i])
+                .collect(),
+            bodies: (start.bodies.iter().flatten())
+                .flat_map(|v| (-*v).to_array())
+                .collect(),
+        };
+        let empty = || Flat {
+            faces: vec![0.0; residual.faces.len()],
+            bodies: vec![0.0; residual.bodies.len()],
+        };
+        let (mut change, mut z, mut product) = (empty(), empty(), empty());
+        let mut moves = vec![0.0; self.blocks.size()];
+        self.smooth(&residual, &mut z, &mut moves);
+        let mut direction = empty();
+        let mut energy = f64::INFINITY;
+        // `z` estime l'erreur de vitesse. Sur une face presque sans liquide, sa vitesse est
+        // sans importance : le résidu, bien plus petit, suffit.
+        let largest = |r: &Flat, z: &Flat| {
+            let faces = (r.faces.iter().zip(&z.faces))
+                .fold(0.0, |m: f64, (r, z)| m.max(r.abs().min(z.abs())));
+            (z.bodies.chunks(6).zip(self.bodies)).fold(faces, |m, (z, body)| {
+                let (slide, turn) = pair(z);
+                m.max(slide.length()).max(turn.length() * body.radius())
             })
         };
         let mut iterations = 0;
         while largest(&residual, &z) > tolerance {
-            let product = self.apply(&direction);
+            let next = self.dot(&z, &residual);
+            let turn = next / energy;
+            energy = next;
+            let advance = |d: &mut [f64], z: &[f64]| {
+                for (d, z) in d.iter_mut().zip(z) {
+                    *d = z + turn * *d;
+                }
+            };
+            advance(&mut direction.faces, &z.faces);
+            advance(&mut direction.bodies, &z.bodies);
+            self.apply(&direction, &mut product);
             let step = energy / self.dot(&direction, &product);
             iterations += 1;
             if iterations > MOST_ITERATIONS || !step.is_finite() {
                 return Err(NotConverged);
             }
-            self.add(motion, step, &direction);
-            self.add(&mut residual, -step, &product);
-            z = self.preconditioned(&residual);
-            let next = self.dot(&z, &residual);
-            let turn = next / energy;
-            energy = next;
-            for (d, z) in direction.faces.iter_mut().zip(&z.faces) {
-                self.compute.for_each_mut(d, |i, d| *d = z[i] + turn * *d);
-            }
-            for (d, z) in direction.bodies.iter_mut().zip(&z.bodies) {
-                *d = [z[0] + turn * d[0], z[1] + turn * d[1]];
-            }
+            let add = |a: &mut [f64], scale: f64, b: &[f64]| {
+                for (a, b) in a.iter_mut().zip(b) {
+                    *a += scale * b;
+                }
+            };
+            add(&mut change.faces, step, &direction.faces);
+            add(&mut change.bodies, step, &direction.bodies);
+            add(&mut residual.faces, -step, &product.faces);
+            add(&mut residual.bodies, -step, &product.bodies);
+            self.smooth(&residual, &mut z, &mut moves);
+        }
+        for (&(axis, i), change) in self.free.iter().zip(&change.faces) {
+            motion.faces[axis][i] += change;
+        }
+        for (body, change) in motion.bodies.iter_mut().zip(change.bodies.chunks(6)) {
+            let (slide, turn) = pair(change);
+            body[0] += slide;
+            body[1] += turn;
         }
         if self.bodies.is_empty() {
             return Ok(Vec::new());
@@ -459,4 +702,9 @@ impl<'a> Viscous<'a> {
 /// Les deux autres axes.
 fn others(axis: usize) -> (usize, usize) {
     ((axis + 1) % 3, (axis + 2) % 3)
+}
+
+/// Translation et rotation rangées à la suite.
+fn pair(v: &[f64]) -> (DVec3, DVec3) {
+    (DVec3::from_slice(v), DVec3::from_slice(&v[3..]))
 }

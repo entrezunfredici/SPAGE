@@ -1,8 +1,11 @@
 //! Corps rigides plongés dans un liquide à surface libre.
 
+use std::f64::consts::PI;
+
 use engine_core::{Compute, DMat3, DQuat, DVec3, Primitive, Shape};
 
 use physics_dynamics::{Fluid, drag_force};
+use physics_thermal::Melting;
 
 use crate::{FluidError, Grid, flow::Faces, interface::volume_below};
 
@@ -48,6 +51,13 @@ pub struct Body {
     pub temperature: f64,
     /// Chaleur reçue du fluide, en J.
     pub(crate) warmed: f64,
+    /// Conductivité, en W/(m·K) ; infinie : température uniforme.
+    conductivity: f64,
+    /// Puissance reçue d'ailleurs que du fluide, partout dans le corps, en W : four à
+    /// induction, courant. Sans effet si le corps isole.
+    pub heating: f64,
+    /// Comment le corps fond ; `None` : jamais.
+    pub(crate) melting: Option<Melting>,
 }
 
 impl Body {
@@ -101,6 +111,9 @@ impl Body {
             capacity: None,
             temperature: 0.0,
             warmed: 0.0,
+            conductivity: f64::INFINITY,
+            heating: 0.0,
+            melting: None,
         })
     }
 
@@ -129,8 +142,7 @@ impl Body {
 
     /// Donne au corps une température (K), la même partout en lui, et une capacité
     /// thermique (J/K), infinie pour le tenir à cette température. Valable s'il conduit
-    /// bien mieux la chaleur que l'air ne la lui apporte. Sans cet appel, il isole. Vu
-    /// par [`crate::Flow`] seulement.
+    /// bien mieux la chaleur que le fluide ne la lui apporte. Sans cet appel, il isole.
     pub fn with_heat(mut self, capacity: f64, temperature: f64) -> Result<Self, FluidError> {
         if !(capacity > 0.0 && temperature.is_finite()) {
             return Err(FluidError::InvalidInput(
@@ -140,6 +152,61 @@ impl Body {
         self.capacity = Some(capacity);
         self.temperature = temperature;
         Ok(self)
+    }
+
+    /// Conductivité (W/(m·K)) d'un corps qui a une température : sa surface est alors plus
+    /// froide que sa moyenne quand l'eau bout dessus ([`crate::Quench`]). Sinon infinie.
+    pub fn with_conductivity(mut self, conductivity: f64) -> Result<Self, FluidError> {
+        if conductivity.is_nan() || conductivity <= 0.0 {
+            return Err(FluidError::InvalidInput(
+                "corps : conductivité strictement positive",
+            ));
+        }
+        self.conductivity = conductivity;
+        Ok(self)
+    }
+
+    /// Fait fondre le corps, parti de `temperature` (K), quand il atteint le début de la
+    /// fusion : sa matière passe alors à un [`crate::FreeSurfaceFlow`], qui doit être la
+    /// même une fois liquide. Sa température est la même partout, comme avec
+    /// [`Self::with_heat`] ; il rétrécit en gardant ses proportions.
+    pub fn with_melting(self, melting: Melting, temperature: f64) -> Result<Self, FluidError> {
+        if temperature > melting.range()[0] {
+            return Err(FluidError::InvalidInput("corps encore solide"));
+        }
+        let capacity = self.mass * melting.solid_capacity();
+        let mut body = self.with_heat(capacity, temperature)?;
+        body.melting = Some(melting);
+        Ok(body)
+    }
+
+    /// Masse (kg) que la chaleur reçue au-delà du début de la fusion a fondue, au plus
+    /// `most` de celle du corps. Il redescend à cette température et rétrécit.
+    pub(crate) fn melt(&mut self, most: f64) -> f64 {
+        let (Some(melting), Some(capacity)) = (self.melting, self.capacity) else {
+            return 0.0;
+        };
+        let [start, _] = melting.range();
+        let spare = capacity * (self.temperature - start);
+        if spare <= 0.0 {
+            return 0.0;
+        }
+        let molten = (spare / melting.molten_energy()).min(most * self.mass);
+        let left = 1.0 - molten / self.mass;
+        // Ce qui n'a pas pu fondre reste en chaleur.
+        let kept = (spare - molten * melting.molten_energy()).max(0.0);
+        self.capacity = Some(capacity * left);
+        self.temperature = start + kept / (capacity * left);
+        let factor = left.cbrt();
+        for (piece, center, _) in &mut self.pieces {
+            (*piece, *center) = (piece.scaled(factor), *center * factor);
+        }
+        self.extent *= factor;
+        self.volume *= left;
+        self.mass *= left;
+        self.inertia *= left * factor * factor;
+        self.inverse_mass /= left;
+        molten
     }
 
     /// Chaleur reçue du fluide pendant le dernier `advance`, en J.
@@ -157,9 +224,50 @@ impl Body {
         self.mass
     }
 
+    /// Aire de la surface, en m² ; celle des formes d'un assemblage s'ajoutent, même
+    /// jointes.
+    pub fn area(&self) -> f64 {
+        let own = |piece: &Primitive| match *piece {
+            Primitive::Sphere { radius } => 4.0 * PI * radius * radius,
+            Primitive::Capsule {
+                half_length,
+                radius,
+            } => 4.0 * PI * radius * (radius + half_length),
+            Primitive::Cylinder {
+                half_height,
+                radius,
+            } => 2.0 * PI * radius * (radius + 2.0 * half_height),
+            Primitive::Box { half } => 8.0 * (half.x * half.y + half.y * half.z + half.z * half.x),
+        };
+        self.pieces.iter().map(|(piece, ..)| own(piece)).sum()
+    }
+
+    /// Conductance (W/(m²·K)) entre la moyenne du corps et sa surface, en régime établi
+    /// dans une boule de même rapport du volume à l'aire : `5 k / R`.
+    pub(crate) fn conductance(&self) -> f64 {
+        5.0 * self.conductivity * self.area() / (3.0 * self.volume)
+    }
+
+    /// Part de la surface contre du liquide, lue dans les mailles qui la touchent.
+    /// `outside` : la maille n'est pas prise par un corps.
+    pub(crate) fn wet_share(
+        &self,
+        grid: &Grid,
+        fraction: &[f64],
+        outside: impl Fn(usize) -> bool,
+    ) -> f64 {
+        let widest = grid.spacing.into_iter().fold(0.0, f64::max);
+        let (sum, count) = (self.cells_within(grid, widest).into_iter())
+            .filter(|&i| outside(i) && self.distance(grid.cell_center(i)).0 < widest)
+            .fold((0.0, 0.0), |(sum, count), i| {
+                (sum + fraction[i], count + 1.0)
+            });
+        if count > 0.0 { sum / count } else { 0.0 }
+    }
+
     /// Rayon de la boule de même volume, en m.
     pub fn radius(&self) -> f64 {
-        (0.75 * self.volume / std::f64::consts::PI).cbrt()
+        (0.75 * self.volume / PI).cbrt()
     }
 
     /// Impulsion (N·s) et moment d'impulsion autour du centre de masse (N·m·s)

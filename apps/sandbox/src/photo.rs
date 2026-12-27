@@ -21,6 +21,7 @@ use physics_structures::Family;
 use crate::build::Mesh;
 use crate::camera::{Camera, FIELD_OF_VIEW};
 use crate::mesh::{self, Vertex};
+use crate::scene::water::WATER_MESH;
 use crate::scene::{Drawn, View, Visual, compute};
 use crate::screenshot::{SIZE, write_png};
 use crate::sun;
@@ -39,6 +40,10 @@ const SUNLIGHT: [f64; 3] = [0.75, 0.62, 0.42];
 const GLASS_INDEX: f64 = 1.5;
 /// Épaisseur de verre (m) après laquelle la lumière a pris la couleur du corps.
 const TINT_DEPTH: f64 = 0.3;
+/// Épaisseur (m) de liquide qui donne sa couleur affichée, et indice de l'eau : le premier
+/// est un choix de présentation.
+const POOL_DEPTH: f64 = 2.0;
+const WATER_INDEX: f64 = 1.33;
 /// Passes après lesquelles l'image ne change plus de façon visible.
 const PASSES: u32 = 4096;
 /// Durée visée d'un lot de passes sur la carte graphique.
@@ -197,6 +202,16 @@ fn surface(look: &Visual) -> Result<Surface, OpticsError> {
     })
 }
 
+/// Liquide transparent d'un bassin : indice de l'eau, et la couleur affichée une fois
+/// traversé [`POOL_DEPTH`]. Avec la teinte des pièces, un bassin serait noir.
+fn pool(look: &Visual) -> Result<Surface, OpticsError> {
+    let tint = linear(look.color).map(|c| -c.max(1e-3).ln() * f64::from(look.opacity) / POOL_DEPTH);
+    Ok(Surface::Transparent {
+        index: Spectral::constant(WATER_INDEX),
+        absorption: spectral(tint)?,
+    })
+}
+
 /// Triangles d'un maillage d'affichage, à l'échelle du corps.
 pub fn triangles(vertices: &[Vertex], scale: DVec3) -> Vec<[DVec3; 3]> {
     let point = |v: &Vertex| scale * DVec3::new(v[0].into(), v[1].into(), v[2].into());
@@ -221,7 +236,10 @@ pub fn optics(
     for (index, body) in bodies.iter().enumerate() {
         let look = body.visual;
         let (at, turn, scale) = (body.position, body.orientation, look.scale);
-        let surface = surface(&look)?;
+        let surface = match look.mesh {
+            Mesh::Fragment(WATER_MESH) if look.opacity < 1.0 => pool(&look)?,
+            _ => surface(&look)?,
+        };
         let vertices: Arc<[Vertex]> = match look.mesh {
             Mesh::Sphere => {
                 scene.add(&Sphere::new(scale.x)?, at, turn, surface)?;

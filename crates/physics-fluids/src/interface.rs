@@ -300,15 +300,23 @@ pub(crate) fn extend(
 /// Les fractions restent entre 0 et 1 si le volume qui entre dans chaque maille
 /// ne dépasse pas la moitié de la maille depuis le choix de `pressurized`, fait
 /// là où la fraction dépassait ½.
+///
+/// `heat` est l'énergie massique de chaque maille : elle suit le liquide, et son total
+/// est conservé.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn transport(
     grid: &Grid,
     compute: &Compute,
     fraction: &mut Vec<f64>,
+    mut heat: Option<&mut Vec<f64>>,
     velocity: &[Vec<f64>; 3],
     pressurized: &[bool],
     time_step: f64,
     reversed: bool,
 ) {
+    // Énergie qui compense la compression de chaque axe : la même pour les trois, donc
+    // sans effet sur le total.
+    let resting = heat.as_deref().cloned();
     for pass in 0..3 {
         let axis = if reversed { 2 - pass } else { pass };
         if grid.is_invariant(axis) {
@@ -341,7 +349,7 @@ pub(crate) fn transport(
                 .max(0.0)
                 .copysign(shift)
         });
-        *fraction = compute.map(c.len(), |i| {
+        let moved = compute.map(c.len(), |i| {
             let next = grid.next(i, axis, grid.coordinates(i)[axis]);
             let at_next = |values: &[f64]| next.map_or(0.0, |j| values[j]);
             let mut value = c[i] - (at_next(&flux) - flux[i]);
@@ -351,7 +359,76 @@ pub(crate) fn transport(
             }
             value
         });
+        if let (Some(heat), Some(resting)) = (heat.as_deref_mut(), &resting) {
+            let h = &*heat;
+            // Énergie portée par ce volume : celle du donneur, suivie selon sa pente.
+            let carried = compute.map(c.len(), |i| {
+                if flux[i] == 0.0 {
+                    return 0.0;
+                }
+                let forward = flux[i] > 0.0;
+                let donor = grid
+                    .neighbor(i, axis, false)
+                    .filter(|_| forward)
+                    .unwrap_or(i);
+                let beside = |ahead: bool| {
+                    (grid.neighbor(donor, axis, ahead)).filter(|&j| c[j] > 0.5 && c[donor] > 0.5)
+                };
+                let slope = match (beside(false), beside(true)) {
+                    (Some(low), Some(high)) => limited(h[donor] - h[low], h[high] - h[donor]),
+                    _ => 0.0,
+                };
+                let ahead = 0.5 * (1.0 - (u[i] * scale).abs());
+                flux[i] * (h[donor] + if forward { ahead } else { -ahead } * slope)
+            });
+            *heat = compute.map(c.len(), |i| {
+                if moved[i] < NEGLIGIBLE {
+                    return h[i];
+                }
+                let next = grid.next(i, axis, grid.coordinates(i)[axis]);
+                let at_next = |values: &[f64]| next.map_or(0.0, |j| values[j]);
+                let mut content = c[i] * h[i] - (at_next(&carried) - carried[i]);
+                if pressurized[i] {
+                    content += resting[i] * (at_next(u) - u[i]) * scale;
+                }
+                let value = content / moved[i];
+                if moved[i] > 0.01 {
+                    return value;
+                }
+                // Un filet : le quotient de deux restes, à garder entre ses voisins.
+                let around =
+                    [false, true].map(|f| grid.neighbor(i, axis, f).map_or(h[i], |j| h[j]));
+                let low = h[i].min(around[0]).min(around[1]);
+                let high = h[i].max(around[0]).max(around[1]);
+                value.clamp(low, high)
+            });
+        }
+        *fraction = moved;
     }
+}
+
+/// Pente entre deux différences voisines, nulle à un extremum (limiteur MC).
+fn limited(back: f64, front: f64) -> f64 {
+    if back * front <= 0.0 {
+        return 0.0;
+    }
+    (2.0 * back.abs().min(front.abs()))
+        .min(0.5 * (back + front).abs())
+        .copysign(back)
+}
+
+/// Parts mouillées des faces de la maille `i` : pour chaque axe, basse puis haute.
+pub(crate) fn wetted_faces(grid: &Grid, fraction: &[f64], i: usize) -> [[f64; 2]; 3] {
+    /// Tranche où la mesurer, en part de maille.
+    const THIN: f64 = 1e-3;
+    let content = fraction[i];
+    if content.min(1.0 - content) < NEGLIGIBLE {
+        return [[content.round(); 2]; 3];
+    }
+    let plane = Plane::new(normal(grid, fraction, i), content);
+    std::array::from_fn(|axis| {
+        [0.0, 1.0 - THIN].map(|start| plane.volume_in_slab(axis, start, THIN) / THIN)
+    })
 }
 
 /// Distance du centre de la maille `i`, sous pression, à la surface en allant
@@ -479,6 +556,7 @@ mod tests {
                 &grid,
                 &Compute::serial(),
                 &mut c,
+                None,
                 &velocity,
                 &full,
                 dt,

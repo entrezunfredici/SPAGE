@@ -16,6 +16,7 @@ use glam::Mat4;
 
 use crate::camera::Camera;
 use crate::mesh::Vertex;
+use crate::pace::Pace;
 use crate::photo::{Lens, Light, optics};
 use crate::render::DEPTH;
 use crate::scene::Drawn;
@@ -35,14 +36,6 @@ const BRIGHTEST: f32 = 8.0;
 /// Écart entre voisins à chaque tour du filtre.
 const SPACINGS: [u32; 5] = [1, 2, 4, 8, 16];
 const GROUP: u32 = 8;
-/// Tailles de l'image calculée, en part de la fenêtre.
-const SCALES: [f64; 5] = [1.0, 0.75, 0.5, 0.35, 0.25];
-/// Durée de calcul visée par image, en ms.
-const SLOWEST: f64 = 28.0;
-const FASTEST: f64 = 18.0;
-/// Images entre deux changements de taille.
-const PATIENCE: u32 = 20;
-
 /// Octets par pixel des tampons de `live.wgsl`.
 const PIXEL: u64 = 48;
 const GUIDE: u64 = 16;
@@ -172,12 +165,7 @@ pub struct Live {
     picture: Option<wgpu::BindGroup>,
     before: Option<Before>,
     frame: u32,
-    /// Rang dans [`SCALES`] ; fixe si `steady`.
-    scale: usize,
-    steady: bool,
-    since_scale: u32,
-    /// Durée moyenne d'un calcul, en ms.
-    average: f64,
+    pace: Pace,
 }
 
 impl Live {
@@ -245,57 +233,28 @@ impl Live {
             picture: None,
             before: None,
             frame: 0,
-            scale: 2,
-            steady: false,
-            since_scale: 0,
-            average: 0.0,
+            pace: Pace::live(),
         }
     }
 
     /// Toujours calculer à la taille de la fenêtre.
     #[cfg(test)]
     fn at_full_size(mut self) -> Self {
-        (self.scale, self.steady) = (0, true);
+        self.pace = Pace::fixed();
         self
     }
 
     /// Texte à l'écran.
     pub fn line(&self) -> String {
-        let percent = 100.0 * SCALES[self.scale];
+        let percent = 100.0 * self.pace.part();
         format!(
             "LUMIERE EN DIRECT   {:.0} MS   TAILLE {percent:.0} %   L: ARRETER",
-            self.average
+            self.pace.average()
         )
     }
 
-    /// Choisit la taille de la prochaine image d'après la durée des calculs, en ms.
-    fn adapt(&mut self, time: f64) {
-        self.since_scale += 1;
-        self.average = if self.average == 0.0 {
-            time
-        } else {
-            0.9 * self.average + 0.1 * time
-        };
-        if self.steady || self.since_scale < PATIENCE {
-            return;
-        }
-        let area = |scale: usize| SCALES[scale].powi(2);
-        let next = if self.average > SLOWEST && self.scale + 1 < SCALES.len() {
-            self.scale + 1
-        } else if self.scale > 0 && self.average * area(self.scale - 1) / area(self.scale) < FASTEST
-        {
-            self.scale - 1
-        } else {
-            return;
-        };
-        self.average *= area(next) / area(self.scale);
-        self.scale = next;
-        self.since_scale = 0;
-    }
-
     fn canvas(&mut self, device: &wgpu::Device, window: (u32, u32)) -> Result<(), Box<dyn Error>> {
-        let part = |length: u32| ((f64::from(length) * SCALES[self.scale]) as u32).max(1);
-        let size = (part(window.0), part(window.1));
+        let size = self.pace.size(window);
         if self.canvas.as_ref().is_some_and(|c| c.size == size) {
             return Ok(());
         }
@@ -336,10 +295,7 @@ impl Live {
         let (width, height) = canvas.size;
         let lens = Lens::new(camera, window);
         let (scene, placed) = optics(bodies, fragments)?;
-        let (pieces, mut faces) = solids(&scene)?;
-        if faces.is_empty() {
-            faces.push([0.0; 4]);
-        }
+        let solids = solids(&scene)?;
         let surfaces: Vec<[Row; 5]> = scene
             .surfaces()
             .map(|(surface, orientation)| body(surface, orientation))
@@ -388,14 +344,15 @@ impl Live {
             motions.resize(placed.len() + 1, still);
         }
 
-        self.pieces.fill(device, queue, &pieces);
+        self.pieces.fill(device, queue, &solids.pieces);
         self.surfaces.fill(device, queue, &surfaces);
-        self.numbers.fill(device, queue, &faces);
+        self.numbers.fill(device, queue, &solids.numbers);
         self.motions.fill(device, queue, &motions);
         let mut params = [[0.0; 4]; 9];
         params[..7].copy_from_slice(&lighting(&lens, &Light::new()));
         params[7] = words([width, height, self.frame, 1]);
-        params[8] = words([0, pieces.len() as u32, 0, 0]);
+        let [endless, tree, boxes] = solids.zones;
+        params[8] = words([0, endless, tree, boxes]);
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
         let old = self.before.as_ref().map_or(lens, |before| before.lens);
         let pixel = 2.0 * lens.up.length() / f64::from(height);
@@ -484,7 +441,7 @@ impl Live {
         let start = Instant::now();
         queue.submit([work.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely())?;
-        self.adapt(start.elapsed().as_secs_f64() * 1e3);
+        self.pace.adapt(start.elapsed().as_secs_f64() * 1e3);
         Ok(())
     }
 
@@ -506,26 +463,6 @@ mod tests {
     use crate::render::{Frame, Renderer};
     use crate::scene::{Kind, Scene, compute};
     use crate::screenshot::{FORMAT, SIZE, capture, write_png};
-
-    #[test]
-    #[ignore = "demande une carte graphique"]
-    fn the_image_shrinks_when_slow_and_settles() {
-        let mut live = Studio::new().live;
-        (live.scale, live.steady) = (0, false);
-        // Une carte où l'image entière prend 100 ms, puis 10 ms.
-        for (full, expected) in [(100.0, 2), (10.0, 0)] {
-            let mut last = 0;
-            for frame in 0..600 {
-                let before = live.scale;
-                live.adapt(full * SCALES[live.scale].powi(2));
-                if live.scale != before {
-                    last = frame;
-                }
-            }
-            assert_eq!(live.scale, expected);
-            assert!(last < 200, "encore instable à l'image {last}");
-        }
-    }
 
     #[test]
     fn a_removed_or_added_body_does_not_mix_up_the_others() {
@@ -672,12 +609,13 @@ mod tests {
             .view()
             .drawn(false)
             .collect();
-        for copies in [1, 4, 16] {
+        for copies in [1, 16, 170] {
             let bodies: Vec<Drawn> = (0..copies)
                 .flat_map(|copy| {
                     shapes.iter().map(move |body| {
                         let mut body = *body;
-                        body.position.y += 1.5 * f64::from(copy);
+                        body.position.y += 1.5 * f64::from(copy % 20);
+                        body.position.z += 1.5 * f64::from(copy / 20);
                         body
                     })
                 })
@@ -690,7 +628,120 @@ mod tests {
                 studio.frame(&bodies, &BTreeMap::new(), &camera);
             }
             let time = start.elapsed().as_secs_f64() / 0.06;
-            println!("{} corps : {time:.1} ms par image", bodies.len());
+            // Sans la carte : ranger la scène à chaque image.
+            let start = Instant::now();
+            for _ in 0..10 {
+                let (scene, _) = optics(&bodies, &BTreeMap::new()).unwrap();
+                solids(&scene).unwrap();
+            }
+            let sorting = start.elapsed().as_secs_f64() / 0.01;
+            println!(
+                "{} corps : {time:.1} ms par image, dont {sorting:.1} pour ranger la scène",
+                bodies.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "demande une carte graphique ; écrit des images dans le dossier DIRECT"]
+    fn a_reduced_image_shows_the_same_scene() {
+        let view = Scene::new(Kind::Shapes).unwrap().view();
+        let bodies: Vec<Drawn> = view.drawn(false).collect();
+        let camera = Camera::new();
+        let mut studio = Studio::new();
+        studio
+            .renderer
+            .sync(&studio.device, &studio.queue, view.fragments());
+        let [whole, half] = [None, Some((SIZE.0 / 2, SIZE.1 / 2))].map(|small| {
+            studio.renderer.shrink(&studio.device, small);
+            let frame = Frame {
+                view_projection: camera.view_projection(SIZE.0 as f32 / SIZE.1 as f32),
+                eye: camera.eye,
+                bodies: &bodies,
+                ghost: None,
+                quads: &[],
+                photo: false,
+                live: None,
+                size: SIZE,
+            };
+            let (device, queue) = (&studio.device, &studio.queue);
+            capture(device, queue, |encoder, target| {
+                studio.renderer.draw(device, queue, encoder, target, &frame);
+            })
+            .unwrap()
+        });
+        write("reduite", &half);
+        // Seuls les bords sont plus flous.
+        let gap = gap(&whole, &half);
+        println!("écart : {gap:.1} niveaux");
+        assert!(gap > 0.0 && gap < 12.0);
+    }
+
+    /// Coût de l'affichage ordinaire selon la taille de l'image et le nombre de corps.
+    #[test]
+    #[ignore = "mesure : demande une carte graphique et --release"]
+    fn ordinary_display_cost() {
+        let body = Scene::new(Kind::Wall)
+            .unwrap()
+            .view()
+            .drawn(false)
+            .next()
+            .unwrap();
+        for count in [10, 2000] {
+            let bodies: Vec<Drawn> = (0..count)
+                .map(|i| {
+                    let mut body = body;
+                    let at = [i % 20, i / 20 % 10, i / 200].map(f64::from);
+                    body.position = DVec3::from_array(at) * 0.5;
+                    body
+                })
+                .collect();
+            let mut studio = Studio::new();
+            let camera = Camera::new();
+            for part in [1.0, 0.5] {
+                let small = (part < 1.0).then_some((SIZE.0 / 2, SIZE.1 / 2));
+                studio.renderer.shrink(&studio.device, small);
+                let frame = Frame {
+                    view_projection: camera.view_projection(16.0 / 9.0),
+                    eye: camera.eye,
+                    bodies: &bodies,
+                    ghost: None,
+                    quads: &[],
+                    photo: false,
+                    live: None,
+                    size: SIZE,
+                };
+                let texture = studio.device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: SIZE.0,
+                        height: SIZE.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                let mut time = 0.0;
+                for round in 0..60 {
+                    let start = Instant::now();
+                    let mut encoder = studio.device.create_command_encoder(&Default::default());
+                    let (device, queue) = (&studio.device, &studio.queue);
+                    studio
+                        .renderer
+                        .draw(device, queue, &mut encoder, &view, &frame);
+                    queue.submit([encoder.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if round >= 10 {
+                        time += start.elapsed().as_secs_f64() * 1e3 / 50.0;
+                    }
+                }
+                println!("{count} corps, taille {part} : {time:.2} ms par image");
+            }
         }
     }
 

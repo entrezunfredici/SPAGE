@@ -1,17 +1,24 @@
 //! La photo sur la carte graphique. Même modèle que `physics-optics`, qui reste la
 //! référence, mais en `f32` : assez précis pour une image, pas pour une mesure.
 
+use std::cell::Cell;
 use std::error::Error;
+use std::time::{Duration, Instant};
 
 use engine_core::{DQuat, DVec3};
 use physics_optics::{Scene, Spectral, Surface, Volume};
 
 use crate::photo::{COLOURS, Lens, Light};
+use crate::zones::{self, Zone};
 
-/// Bandes d'une image, envoyées l'une après l'autre : le système arrête une carte
-/// occupée trop longtemps par une seule tâche.
-const BANDS: u32 = 4;
+/// Durée visée d'un envoi, qui calcule une bande de l'image : le système arrête une carte
+/// occupée trop longtemps par une seule tâche (2 s sous Windows).
+const TASK: Duration = Duration::from_millis(100);
 const GROUP: u32 = 8;
+/// Lignes du premier envoi, avant toute mesure.
+const FIRST_LINES: u32 = 4 * GROUP;
+/// Triangles à partir desquels un maillage a son propre arbre.
+const MANY: usize = 16;
 
 pub type Row = [f32; 4];
 
@@ -32,12 +39,23 @@ fn colours(value: &Spectral) -> Row {
     [r, g, b, 0.0]
 }
 
-/// Pièces, puis faces et triangles, comme les lit `tracer.wgsl`.
-pub fn solids(scene: &Scene) -> Result<(Vec<[Row; 4]>, Vec<Row>), String> {
+/// Pièces d'une scène, comme les lit `tracer.wgsl`.
+pub struct Solids {
+    /// Celles sans limite d'abord, puis les autres dans l'ordre de l'arbre.
+    pub pieces: Vec<[Row; 4]>,
+    /// Faces et triangles, puis l'arbre des zones.
+    pub numbers: Vec<Row>,
+    /// Pièces sans limite, première case de l'arbre, nombre de boîtes.
+    pub zones: [u32; 3],
+}
+
+pub fn solids(scene: &Scene) -> Result<Solids, String> {
     let mut numbers: Vec<Row> = Vec::new();
-    let mut pieces = Vec::new();
+    let (mut endless, mut limited, mut zones) = (Vec::new(), Vec::new(), Vec::new());
     for solid in scene.solids() {
         let first = numbers.len();
+        // Première case et nombre de boîtes de l'arbre du maillage.
+        let mut own = [0.0; 2];
         let (kind, half, radius) = match solid.volume {
             Volume::Sphere(radius) => (0, 0.0, *radius),
             Volume::Cylinder(half, radius) => (1, *half, *radius),
@@ -51,26 +69,67 @@ pub fn solids(scene: &Scene) -> Result<(Vec<[Row; 4]>, Vec<Row>), String> {
                 (2, 0.0, 0.0)
             }
             Volume::Mesh(triangles) => {
-                for &([a, b, c], normal) in triangles {
+                let (order, tree) = if triangles.len() < MANY {
+                    ((0..triangles.len()).collect(), Vec::new())
+                } else {
+                    let around =
+                        |(corners, _): &([DVec3; 3], DVec3)| Zone::around(corners.iter().copied());
+                    zones::sort(&Vec::from_iter(triangles.iter().map(around)), 0)
+                };
+                for i in order {
+                    let ([a, b, c], normal) = triangles[i];
                     numbers.extend([a, b - a, c - a, normal].map(|v| row(v, 0.0)));
                 }
+                own = [numbers.len() as f32, (tree.len() / 2) as f32];
+                numbers.extend(tree);
                 (3, 0.0, 0.0)
             }
         };
-        let count = (numbers.len() - first) / if kind == 3 { 4 } else { 1 };
+        let count = match solid.volume {
+            Volume::Mesh(triangles) => triangles.len(),
+            _ => numbers.len() - first,
+        };
         let reach = if solid.reach.is_finite() {
             solid.reach * (1.0 + 1e-6)
         } else {
             -1.0
         };
-        pieces.push([
+        let piece = [
             row(solid.center, reach),
             turn(solid.rotation),
-            [half as f32, radius as f32, 0.0, 0.0],
+            [half as f32, radius as f32, own[0], own[1]],
             words([kind, first as u32, count as u32, solid.body as u32]),
-        ]);
+        ];
+        if !solid.reach.is_finite() {
+            endless.push(piece);
+            continue;
+        }
+        limited.push(piece);
+        zones.push(match solid.volume {
+            // Au plus près : la boule d'une longue poutre couvrirait ses voisines.
+            Volume::Mesh(triangles) => {
+                let corners = triangles.iter().flat_map(|(corners, _)| corners);
+                Zone::around(corners.map(|&p| solid.center + solid.rotation * p))
+            }
+            _ => Zone {
+                low: solid.center - DVec3::splat(solid.reach),
+                high: solid.center + DVec3::splat(solid.reach),
+            },
+        });
     }
-    Ok((pieces, numbers))
+    let (order, tree) = zones::sort(&zones, endless.len());
+    let place = [endless.len(), numbers.len(), tree.len() / 2].map(|v| v as u32);
+    numbers.extend(tree);
+    if numbers.is_empty() {
+        numbers.push([0.0; 4]);
+    }
+    let mut pieces = endless;
+    pieces.extend(order.into_iter().map(|i| limited[i]));
+    Ok(Solids {
+        pieces,
+        numbers,
+        zones: place,
+    })
 }
 
 pub fn body(surface: &Surface, orientation: DQuat) -> [Row; 5] {
@@ -126,8 +185,10 @@ pub struct Tracer {
     reading: wgpu::Buffer,
     /// Réglages fixes : caméra, soleil, ciel.
     fixed: [Row; 7],
-    pieces: u32,
+    zones: [u32; 3],
     size: (u32, u32),
+    /// Lignes par envoi, ajustées à [`TASK`].
+    lines: Cell<u32>,
     /// Nom de la carte.
     pub name: String,
 }
@@ -139,12 +200,13 @@ impl Tracer {
         light: &Light,
         size: (u32, u32),
     ) -> Result<Self, Box<dyn Error>> {
-        let (pieces, mut numbers) = solids(scene)?;
+        let Solids {
+            pieces,
+            numbers,
+            zones,
+        } = solids(scene)?;
         if pieces.is_empty() {
             return Err("scène vide".into());
-        }
-        if numbers.is_empty() {
-            numbers.push([0.0; 4]);
         }
         let bodies: Vec<[Row; 5]> = scene
             .surfaces()
@@ -228,7 +290,7 @@ impl Tracer {
         });
         Ok(Self {
             fixed: lighting(lens, light),
-            pieces: pieces.len() as u32,
+            zones,
             name: info.name,
             device,
             queue,
@@ -238,18 +300,22 @@ impl Tracer {
             total,
             reading,
             size,
+            lines: Cell::new(FIRST_LINES),
         })
     }
 
     /// Ajoute `count` passes à partir de la passe `first`, et attend leur fin.
     pub fn expose(&self, first: u32, count: u32) -> Result<(), Box<dyn Error>> {
         let (width, height) = self.size;
-        let rows = height.div_ceil(BANDS).next_multiple_of(GROUP);
-        for top in (0..height).step_by(rows as usize) {
+        let mut top = 0;
+        while top < height {
+            let start = Instant::now();
+            let lines = self.lines.get().min(height - top);
             let mut params = [[0.0; 4]; 9];
             params[..7].copy_from_slice(&self.fixed);
             params[7] = words([width, height, first, count]);
-            params[8] = words([top, self.pieces, 0, 0]);
+            let [endless, tree, boxes] = self.zones;
+            params[8] = words([top, endless, tree, boxes]);
             self.queue
                 .write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
             let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -257,12 +323,19 @@ impl Tracer {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind, &[]);
-                let lines = rows.min(height - top);
                 pass.dispatch_workgroups(width.div_ceil(GROUP), lines.div_ceil(GROUP), 1);
             }
             self.queue.submit([encoder.finish()]);
+            self.device.poll(wgpu::PollType::wait_indefinitely())?;
+            top += lines;
+            let (time, rows) = (start.elapsed(), self.lines.get());
+            // Une dernière bande, plus courte, ne dit pas si l'on peut faire plus.
+            if time > 2 * TASK {
+                self.lines.set((rows / 2).next_multiple_of(GROUP));
+            } else if time < TASK / 2 && lines == rows && rows < height {
+                self.lines.set(2 * rows);
+            }
         }
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
         Ok(())
     }
 
@@ -281,5 +354,65 @@ impl Tracer {
         };
         self.reading.unmap();
         Ok(pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_triangle_of_a_mesh_is_in_one_leaf_of_its_tree() {
+        // Une boule bosselée (convexe, elle deviendrait des faces), après une autre pièce qui décale les cases.
+        let corner = |i: usize, j: usize| {
+            let (a, b) = (i as f64 * 0.314_159, j as f64 * 0.314_159);
+            let bump = 1.0 + 0.3 * a.sin() * (3.0 * b).cos();
+            bump * DVec3::new(a.sin() * b.cos(), a.sin() * b.sin(), a.cos())
+        };
+        let mut triangles = Vec::new();
+        for (i, j) in (0..10).flat_map(|i| (0..20).map(move |j| (i, j))) {
+            let [p, q, r, s] = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].map(|(i, j)| {
+                if i % 10 == 0 {
+                    corner(i, 0)
+                } else {
+                    corner(i, j % 20)
+                }
+            });
+            triangles.extend(
+                [[p, q, r], [p, r, s]]
+                    .into_iter()
+                    .filter(|[a, b, c]| (*b - *a).cross(*c - *a).length() > 1e-9),
+            );
+        }
+        let mut scene = Scene::new(1.0).unwrap();
+        let matte = || Surface::Matte {
+            albedo: Spectral::constant(0.5),
+        };
+        let cube = engine_core::Cuboid::new(DVec3::ONE).unwrap();
+        (scene.add(&cube, DVec3::X * 5.0, DQuat::IDENTITY, matte())).unwrap();
+        (scene.add_mesh(&triangles, DVec3::ZERO, DQuat::IDENTITY, matte())).unwrap();
+        let solids = solids(&scene).unwrap();
+        let mesh = |p: &&[Row; 4]| p[3][0].to_bits() == 3 && p[2][3] > 0.0;
+        let [_, _, [_, _, tree, boxes], kind] = *solids.pieces.iter().find(mesh).unwrap();
+        let (first, count) = (kind[1].to_bits() as usize, kind[2].to_bits() as usize);
+        assert_eq!(count, triangles.len());
+        assert_eq!(tree as usize, first + 4 * count);
+        let mut found = vec![0; count];
+        for node in 0..boxes as usize {
+            let row = tree as usize + 2 * node;
+            let [low, high] = [solids.numbers[row], solids.numbers[row + 1]];
+            assert!(low[3] as usize > node && low[3] <= boxes);
+            let leaf = high[3] as usize;
+            for k in leaf / 8..leaf / 8 + leaf % 8 {
+                found[k] += 1;
+                let [a, ab, ac] = [0, 1, 2].map(|c| solids.numbers[first + 4 * k + c]);
+                for axis in 0..3 {
+                    for x in [a[axis], a[axis] + ab[axis], a[axis] + ac[axis]] {
+                        assert!(low[axis] <= x && x <= high[axis]);
+                    }
+                }
+            }
+        }
+        assert!(found.iter().all(|&times| times == 1), "{found:?}");
     }
 }

@@ -108,7 +108,7 @@ impl Obstacle {
 
 /// Contacts de chaque corps avec les points `place(i)` désignés par `counts`. Un
 /// point appartient au corps le plus proche.
-fn contacts(
+pub(crate) fn contacts(
     grid: &Grid,
     compute: &Compute,
     bodies: &[Body],

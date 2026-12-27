@@ -889,3 +889,40 @@ fn a_slab_under_a_full_load_holds_on_a_flat_base_and_breaks_across_a_gap() {
     assert_eq!(pressed_slab(&[(0.0, 1.0)], 0.02), 0);
     assert!(pressed_slab(&[(-0.8, 0.2), (0.8, 0.2)], 0.02) > 0);
 }
+
+#[test]
+fn a_melting_block_shrinks_where_it_is_and_an_assembly_does_not() {
+    let mut yard = World::new();
+    let half = DVec3::new(0.2, 0.15, 0.1);
+    let alone = yard.block(DVec3::Z, half, "ALUMINIUM", Fixing::Resting);
+    yard.structures.step(&mut yard.simulation).unwrap();
+    let body = yard.structures.body(alone).unwrap();
+    let before = yard.simulation.body(body).unwrap();
+    let shrunk = yard.structures.shrink(&mut yard.simulation, alone, 0.5);
+    assert!(shrunk.unwrap());
+    assert_eq!(yard.structures.body(alone), Some(body));
+    let after = yard.simulation.body(body).unwrap();
+    assert_eq!(after.position(), before.position());
+    assert_eq!(after.velocity(), before.velocity());
+    assert!((after.mass().0 / before.mass().0 - 0.125).abs() < 1e-12);
+    let volume = yard.simulation.shape(body).unwrap().volume().unwrap();
+    assert!(
+        (volume / (half.x * half.y * half.z) - 1.0).abs() < 1e-12,
+        "{volume}"
+    );
+
+    let low = yard.block(
+        DVec3::new(3.0, 0.0, 1.0),
+        half,
+        "ALUMINIUM",
+        Fixing::Resting,
+    );
+    let at = DVec3::new(3.0, 0.0, 1.2);
+    yard.block(at, half, "ALUMINIUM", Fixing::Weld);
+    assert!(
+        !yard
+            .structures
+            .shrink(&mut yard.simulation, low, 0.5)
+            .unwrap()
+    );
+}

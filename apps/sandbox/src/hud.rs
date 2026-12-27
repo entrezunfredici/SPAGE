@@ -209,6 +209,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
     if let Some(warming) = scene.warming() {
         lines.push(format!("BLOC MOU: ECHAUFFEMENT MAX {warming:.5} K"));
     }
+    lines.extend_from_slice(scene.notes());
     if let Some(pending) = status.placing {
         lines.push(String::new());
         lines.extend(pending.lines());
@@ -233,7 +234,7 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
                 "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
                 "L: LUMIERE EN DIRECT   I: PHOTO CALCULEE   O: SON, REGLAGES",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
-                "1 2 3 4 5 6 7 8: SCENES",
+                "1 A 9, 0 ET TOUCHE SUIVANTE: SCENES",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
                 "O OU ECHAP: PARAMETRES   LABORATOIRE: P LANCER, R REVOIR",
             ]

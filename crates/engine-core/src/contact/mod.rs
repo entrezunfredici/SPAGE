@@ -23,6 +23,7 @@ use crate::{BodyId, Shape, SimulationError};
 mod broad_phase;
 mod cache;
 mod continuous;
+mod fast;
 mod impact;
 mod jamming;
 mod resting;
@@ -33,10 +34,11 @@ use broad_phase::*;
 pub(crate) use cache::Cache;
 use cache::*;
 use continuous::*;
+pub(crate) use fast::solve_fast;
 use impact::*;
 use jamming::*;
 use resting::*;
-pub(crate) use separation::{separate, untwist};
+pub(crate) use separation::{deep, separate, untwist};
 use settling::*;
 
 /// Ce qui permet à un corps d'en toucher un autre.

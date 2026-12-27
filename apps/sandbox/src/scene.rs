@@ -5,15 +5,16 @@ mod air;
 #[cfg(test)]
 mod load;
 mod noise;
-mod water;
+mod states;
+pub mod water;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{
-    BodyId, Collider, ConvexHull, DMat3, DQuat, DVec3, Particle, Plane, Shape, Simulation,
-    SimulationError, convex_triangles, shape_gap,
+    BodyId, Collider, ConvexHull, DMat3, DQuat, DVec3, Oriented, Particle, Plane, Shape,
+    Simulation, SimulationError, convex_triangles, shape_gap,
 };
 use physics_coupling::Coupling;
 use physics_deformable::{Material as Rubber, Obstacle, Solid, TetMesh, Thermal};
@@ -32,7 +33,8 @@ use crate::settings::Precision;
 use crate::sound::Noise;
 use crate::storage::{Fixings, Op, Scenario};
 use air::Air;
-use water::{Liquid, Tank};
+use states::Samples;
+use water::{Hot, Liquid, Tank};
 
 /// Pas fixe de la physique, en secondes.
 pub const TIME_STEP: f64 = 1.0 / 120.0;
@@ -98,14 +100,20 @@ pub enum Kind {
     Soft,
     /// Bassin d'eau où flottent, plongent et coulent les pièces.
     Water,
-    /// Le même bassin, plein de lave.
+    /// Le même bassin, plein de lave qui refroidit et durcit.
     Lava,
     /// Vitrine où une plaque chaude et un ventilateur remuent l'air, et l'air les pièces.
     Air,
+    /// Échantillons dont on règle la température et la pression.
+    States,
+    /// Aluminium liquide où fondent des blocs d'aluminium.
+    Melting,
+    /// Bassin d'eau qui bout sur un fond chauffant.
+    Boiling,
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Wall,
         Self::Tower,
         Self::Shapes,
@@ -114,6 +122,9 @@ impl Kind {
         Self::Water,
         Self::Lava,
         Self::Air,
+        Self::States,
+        Self::Melting,
+        Self::Boiling,
     ];
 
     pub fn name(self) -> &'static str {
@@ -126,6 +137,9 @@ impl Kind {
             Self::Water => "eau",
             Self::Lava => "lave",
             Self::Air => "air",
+            Self::States => "etats",
+            Self::Melting => "fonte",
+            Self::Boiling => "ebullition",
         }
     }
 }
@@ -370,6 +384,10 @@ pub struct Scene {
     ground: BodyId,
     /// Mode éco : voir [`Scene::set_eco`].
     eco: bool,
+    /// Précision maximale : aucun contact rapide.
+    exact: bool,
+    /// Morceaux que la casse a donnés depuis le début de la scène.
+    rubble: usize,
     /// Enregistrement en cours, pour la relecture.
     tape: Option<Tape>,
     /// La scène de départ et ce qui y a été fait avant le premier pas.
@@ -382,6 +400,7 @@ pub struct Scene {
     tank: Option<Tank>,
     /// La vitrine de la scène `air`.
     air: Option<Air>,
+    samples: Option<Samples>,
 }
 
 /// Numéro réservé au maillage du solide déformable, qui change à chaque image.
@@ -597,6 +616,7 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
             }
         }
         // Un seul bloc témoin : le terrain est à construire.
+        Kind::States => {}
         Kind::Site => spawns.push(cube(DVec3::new(1.4, 0.0, 0.2), 0.4, SAND)?),
         // Un cube de 60 cm et 30 kg lâché de 15 cm sur le bloc mou (posé au centre, 0,3 m). Le contact ne
         // tient que par les sommets du bloc : le cube doit en couvrir au moins deux rangées,
@@ -641,9 +661,72 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
             heavy.material = material("ACIER");
             spawns.push(heavy);
         }
+        // Des blocs d'aluminium, qui coulent puis fondent, et un bloc d'acier, qui reste.
+        Kind::Melting => {
+            let block = |at, form, size: DVec3, name: &str, volume: f64| {
+                decor(at, form, size, [0.75, 0.77, 0.80]).map(|s| Spawn {
+                    material: material(name),
+                    mass: material(name).density * volume,
+                    ..s
+                })
+            };
+            let side = DVec3::splat(0.3);
+            for (x, y) in [(-0.7, -0.3), (0.0, 0.35)] {
+                let at = DVec3::new(x, y, 0.95);
+                spawns.push(block(at, Form::Block, side, "ALUMINIUM", 0.027)?);
+            }
+            let ball = std::f64::consts::PI / 6.0 * 0.32f64.powi(3);
+            let at = DVec3::new(0.1, -0.4, 1.0);
+            spawns.push(block(
+                at,
+                Form::Sphere,
+                DVec3::splat(0.32),
+                "ALUMINIUM",
+                ball,
+            )?);
+            let at = DVec3::new(0.8, 0.0, 1.0);
+            let mut steel = block(at, Form::Block, DVec3::splat(0.25), "ACIER", 0.015_625)?;
+            steel.color = [0.12, 0.12, 0.14];
+            spawns.push(steel);
+        }
+        Kind::Boiling => {
+            spawns.push(cube(DVec3::new(-0.5, 0.2, 0.85), 0.35, BRICK)?);
+            let at = DVec3::new(0.6, -0.2, 0.9);
+            spawns.push(decor(at, Form::Sphere, DVec3::splat(0.35), GREEN)?);
+            // Voir `QUENCHED`.
+            for (y, name, color) in [
+                (-0.5, "ACIER", [0.12, 0.12, 0.14]),
+                (0.5, "CUIVRE", [0.72, 0.42, 0.26]),
+            ] {
+                let at = DVec3::new(0.1, y, 0.95);
+                let size = DVec3::splat(0.16);
+                let mut ball = decor(at, Form::Sphere, size, color)?;
+                ball.material = material(name);
+                ball.mass = ball.material.density * std::f64::consts::PI / 6.0 * size.x.powi(3);
+                spawns.push(ball);
+            }
+        }
     }
     Ok(spawns)
 }
+
+/// Boules chaudes de la scène `ebullition`, à 800 et 160 °C. L'acier rougi s'entoure de
+/// vapeur, qui l'isole ; le cuivre, moins chaud, fait bouillir l'eau bien plus fort. Chaleur
+/// massique et conductivité : ordres de grandeur.
+const QUENCHED: [Hot; 2] = [
+    Hot {
+        name: "ACIER",
+        temperature: 1073.15,
+        capacity: 600.0,
+        conductivity: 35.0,
+    },
+    Hot {
+        name: "CUIVRE",
+        temperature: 433.15,
+        capacity: 390.0,
+        conductivity: 390.0,
+    },
+];
 
 /// Boîte alignée sur les axes d'une forme placée.
 fn bounds(shape: &dyn Shape, position: DVec3, orientation: DQuat) -> (DVec3, DVec3) {
@@ -669,6 +752,11 @@ fn stress_color(utilization: f64) -> [f32; 3] {
 const CROWD: usize = 60;
 /// Masse (kg) sous laquelle un morceau peut devenir un débris.
 const LIGHT: f64 = 20.0;
+/// Corps en mouvement à partir desquels les contacts rapides servent, et morceaux
+/// cassés à partir desquels la scène est un tas de gravats.
+const HEAP: usize = 25;
+/// Rapport de masses au plus pour les contacts rapides hors d'un tas de gravats.
+const EVEN: f64 = 30.0;
 /// Morceaux qu'un objet peut donner en mode éco, dans une scène chargée.
 const FRAGMENTS: u32 = 16;
 
@@ -706,6 +794,8 @@ impl Scene {
             target: DVec3::ZERO,
             ground,
             eco: false,
+            exact: false,
+            rubble: 0,
             tape: None,
             kind,
             journal: Vec::new(),
@@ -714,13 +804,17 @@ impl Scene {
             tank: match kind {
                 Kind::Water => Some(Tank::new(Liquid::Water, false)),
                 Kind::Lava => Some(Tank::new(Liquid::Lava, false)),
+                Kind::Melting => Some(Tank::new(Liquid::Aluminium, false)),
+                Kind::Boiling => Some(Tank::new(Liquid::Boiling, false)),
                 _ => None,
             },
             air: (kind == Kind::Air).then(|| Air::new(false)),
+            samples: (kind == Kind::States).then(Samples::new),
         };
         let walls = match kind {
-            Kind::Water | Kind::Lava => Tank::walls().to_vec(),
+            Kind::Water | Kind::Lava | Kind::Melting | Kind::Boiling => Tank::walls().to_vec(),
             Kind::Air => Air::walls().to_vec(),
+            Kind::States => Samples::jars().to_vec(),
             _ => Vec::new(),
         };
         for (center, half) in walls {
@@ -730,6 +824,17 @@ impl Scene {
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
             scene.add(spawn, &[])?;
+        }
+        if kind == Kind::Boiling
+            && let Some(tank) = &mut scene.tank
+        {
+            for (&id, object) in &scene.objects {
+                let name = object.visual.material.map_or("", |m| m.name);
+                let hot = QUENCHED.iter().find(|hot| hot.name == name);
+                if let (Some(hot), Some(body)) = (hot, scene.structures.body(id)) {
+                    tank.warm(body, *hot);
+                }
+            }
         }
         Ok(scene)
     }
@@ -797,6 +902,17 @@ impl Scene {
         Ok(scene)
     }
 
+    /// Change la température et la pression des échantillons, en crans ; sans effet dans
+    /// les autres scènes.
+    pub fn adjust(&mut self, warmer: i32, tighter: i32) {
+        if let Some(samples) = &mut self.samples {
+            samples.adjust(warmer, tighter);
+        }
+        if let Some(tank) = &mut self.tank {
+            tank.heat(tighter);
+        }
+    }
+
     /// Change la précision du calcul, aussi en cours de simulation.
     ///
     /// Au niveau maximal, le bloc mou passe au maillage fin ; le changer le remet au repos
@@ -809,12 +925,19 @@ impl Scene {
         }
         // L'eau repart de zéro avec l'autre grille.
         if let Some(tank) = self.tank.as_mut().filter(|tank| tank.fine != fine) {
+            let (power, hot) = (tank.power_steps(), tank.hot().clone());
             *tank = Tank::new(tank.liquid(), fine);
+            for (id, piece) in hot {
+                tank.warm(id, piece);
+            }
+            tank.heat(power - tank.power_steps());
         }
         if self.air.as_ref().is_some_and(|air| air.fine != fine) {
             self.air = Some(Air::new(fine));
         }
         self.structures.set_detail(effort.detail);
+        self.exact = fine;
+        self.quicken();
         self.simulation
             .set_contact_effort(effort.iterations, effort.separations, effort.slop);
         if effort.sleeping {
@@ -1274,6 +1397,9 @@ impl Scene {
     /// Avance les pièces d'un pas, et l'eau ou l'air avec elles s'il y en a. Si le fluide
     /// échoue, il reste où il est et les pièces avancent sans lui.
     fn advance(&mut self) -> Result<physics_structures::Report, SimulationError> {
+        if let Some(samples) = &mut self.samples {
+            samples.step(TIME_STEP);
+        }
         if self.tank.is_some() || self.air.is_some() {
             // Un assemblage soudé est un seul corps.
             let bodies: BTreeSet<BodyId> = self
@@ -1285,7 +1411,23 @@ impl Scene {
             let bodies = Vec::from_iter(bodies);
             let structures = &mut self.structures;
             let (name, result) = if let Some(tank) = &mut self.tank {
-                tank.follow(&self.simulation, &bodies);
+                let objects = &self.objects;
+                // Un assemblage garde sa forme : seules les pièces isolées fondent.
+                let melts = |body: BodyId| {
+                    let mut parts = objects
+                        .iter()
+                        .filter(|(id, _)| structures.body(**id) == Some(body));
+                    let (Some((_, object)), None) = (parts.next(), parts.next()) else {
+                        return false;
+                    };
+                    let simple = object.shape.primitives().is_some_and(|p| p.len() == 1);
+                    simple
+                        && object
+                            .visual
+                            .material
+                            .is_some_and(|m| m.name == "ALUMINIUM")
+                };
+                tank.follow(&self.simulation, &bodies, melts);
                 let result = tank.step(&mut self.simulation, |s| structures.step(s));
                 ("LIQUIDE", result)
             } else if let Some(air) = &mut self.air {
@@ -1296,7 +1438,10 @@ impl Scene {
                 unreachable!("l'un des deux existe")
             };
             match result {
-                Ok(report) => return Ok(report),
+                Ok(report) => {
+                    self.melt()?;
+                    return Ok(report);
+                }
                 Err(water::Failure::Simulation(error)) => return Err(error),
                 Err(water::Failure::Liquid(error)) => {
                     self.broken = Some(format!("{name}: {error:?}"));
@@ -1304,6 +1449,41 @@ impl Scene {
             }
         }
         self.structures.step(&mut self.simulation)
+    }
+
+    /// Réduit les pièces qui fondent dans le bassin, et retire celles qui ont fondu.
+    fn melt(&mut self) -> Result<(), SimulationError> {
+        let Some(tank) = &mut self.tank else {
+            return Ok(());
+        };
+        for (body, left) in tank.melted(&self.simulation) {
+            let part =
+                (self.objects.keys().copied()).find(|&id| self.structures.body(id) == Some(body));
+            let Some(id) = part else { continue };
+            if left == 0.0 {
+                self.remove_part(id)?;
+                continue;
+            }
+            let factor = left.cbrt();
+            if !self.structures.shrink(&mut self.simulation, id, factor)? {
+                continue;
+            }
+            if let Some(object) = self.objects.get_mut(&id)
+                && let Some([(primitive, _, turn)]) = object.shape.primitives().as_deref()
+            {
+                let shape = primitive.scaled(factor).shape()?;
+                object.shape = if *turn == DQuat::IDENTITY {
+                    shape
+                } else {
+                    Arc::new(Oriented::new(shape, *turn)?)
+                };
+                object.hitbox = Arc::new(object.hitbox.scaled(factor));
+                object.visual.scale *= factor;
+                object.volume *= left;
+                object.mass *= left;
+            }
+        }
+        Ok(())
     }
 
     /// Avance le solide déformable d'un pas et transmet ses poussées aux pièces
@@ -1395,6 +1575,23 @@ impl Scene {
         self.replace(whole, fracture.fragments)
     }
 
+    /// Contacts rapides quand beaucoup de corps bougent, sauf à la précision maximale
+    /// ([`Simulation::use_fast_contacts`]). Tant que peu de choses sont cassées, un
+    /// empilement de masses trop différentes garde le calcul ordinaire : il finirait par
+    /// s'écrouler. Un tas de gravats n'a pas cette stabilité à perdre.
+    fn quicken(&mut self) {
+        if self.exact {
+            self.simulation.stop_fast_contacts();
+            return;
+        }
+        let ratio = if self.rubble < HEAP {
+            EVEN
+        } else {
+            f64::INFINITY
+        };
+        self.simulation.use_fast_contacts(HEAP, ratio);
+    }
+
     /// Beaucoup de pièces bougent.
     fn crowded(&self) -> bool {
         self.len() - self.simulation.sleeping_bodies().min(self.len()) >= CROWD
@@ -1425,6 +1622,8 @@ impl Scene {
     /// Crée l'apparence des morceaux qui remplacent une pièce.
     fn replace(&mut self, whole: Object, fragments: Vec<Fragment>) -> Result<(), SimulationError> {
         self.forget(whole.visual.mesh);
+        self.rubble += fragments.len();
+        self.quicken();
         for fragment in fragments {
             let triangles = convex_triangles(&fragment.vertices);
             let mesh = self.keep_mesh(&triangles);
@@ -1496,12 +1695,18 @@ impl Scene {
                 .into_iter()
                 .flatten()
                 .reduce(f64::max);
+                let mut visual = object.visual;
+                let heat = (self.tank.as_ref())
+                    .and_then(|tank| tank.hot().get(&self.structures.body(id)?));
+                if let Some(color) = heat.and_then(|hot| water::glow(hot.temperature)) {
+                    (visual.color, visual.material) = (color, None);
+                }
                 Some(Seen {
                     id,
                     drawn: Drawn {
                         position,
                         orientation,
-                        visual: object.visual,
+                        visual,
                     },
                     hitbox: object.hitbox.clone(),
                     stress: worst,
@@ -1524,13 +1729,19 @@ impl Scene {
             }
         });
         let mut extras = Vec::from_iter(soft);
+        let mut notes = Vec::new();
         if let Some(tank) = &self.tank {
             let (drawn, surface) = tank.drawn();
-            fragments.insert(water::WATER_MESH, surface);
+            fragments.extend(surface);
             extras.extend(drawn);
+            notes = tank.lines();
         }
         if let Some(air) = &self.air {
             extras.extend(air.drawn());
+        }
+        if let Some(samples) = &self.samples {
+            extras.extend(samples.drawn());
+            notes = samples.lines();
         }
         View {
             parts,
@@ -1561,6 +1772,7 @@ impl Scene {
                     .fold(f64::MIN, f64::max);
                 Some(hottest - AMBIENT)
             }),
+            notes,
         }
     }
 }
@@ -1618,9 +1830,16 @@ pub struct View {
     player: Option<(DVec3, bool)>,
     /// Échauffement maximal du bloc mou (K) au-dessus de l'ambiante.
     warming: Option<f64>,
+    /// Lignes propres à la scène, pour l'affichage.
+    notes: Vec<String>,
 }
 
 impl View {
+    /// Lignes propres à la scène, pour l'affichage.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
     /// Échauffement maximal du solide déformable (K), s'il y en a un.
     pub fn warming(&self) -> Option<f64> {
         self.warming
@@ -1824,6 +2043,99 @@ mod tests {
         let (water, lava) = (fastest(Kind::Water), fastest(Kind::Lava));
         println!("vitesse après 2,5 s : eau {water}, lave {lava} m/s");
         assert!(lava < 0.5 * water);
+    }
+
+    /// Profondeur où une boule d'acier est descendue sous la surface de la lave de `age`
+    /// secondes, 2 s après y avoir été posée, et part de lave figée.
+    fn sinking(age: usize) -> [f64; 2] {
+        let mut scene = Scene::new(Kind::Lava).unwrap();
+        let volume = scene.tank.as_ref().unwrap().volume();
+        let mut before = 0.0;
+        for _ in 0..age {
+            run(&mut scene, 120);
+            let [low, high, solid] = scene.tank.as_ref().unwrap().cooling().unwrap();
+            // Le bilan de chaleur se corrige près des corps : 1,5 K de trop, observé.
+            assert!(solid >= before && low > 292.0 && high < 1413.15 + 3.0);
+            before = solid;
+        }
+        let at = DVec3::new(-0.7, 0.3, 0.8);
+        let mut ball = decor(at, Form::Sphere, DVec3::splat(0.25), SAND).unwrap();
+        ball.mass = 64.0;
+        scene.add(ball, &[]).unwrap();
+        let id = *scene.objects.keys().next_back().unwrap();
+        run(&mut scene, 240);
+        assert_eq!(scene.take_broken(), None);
+        let drift = scene.tank.as_ref().unwrap().volume() / volume - 1.0;
+        let z = scene.placed(id).unwrap().0.z;
+        println!("lave de {age} s : figée à {before:.3}, boule à {z:.3} m, volume {drift:e}");
+        assert!(drift.abs() < 1e-3);
+        [z, before]
+    }
+
+    #[test]
+    #[ignore = "long : 25 s de lave"]
+    fn hardened_lava_slows_a_ball_of_steel() {
+        let ([fresh, _], [old, solid]) = (sinking(3), sinking(18));
+        assert!(solid > 0.2 && old > fresh + 0.1, "{fresh}, {old}, {solid}");
+    }
+
+    #[test]
+    fn aluminium_blocks_melt_and_feed_the_pool() {
+        let mut scene = Scene::new(Kind::Melting).unwrap();
+        let liquid = |scene: &Scene| {
+            let tank = scene.tank.as_ref().unwrap();
+            tank.volume() * 2377.0
+        };
+        let solid = |scene: &Scene| scene.objects.values().map(|o| o.mass).sum::<f64>();
+        let (pool, blocks) = (liquid(&scene), solid(&scene));
+        assert_eq!(scene.objects.len(), 4);
+        let steel = 7800.0 * 0.015_625;
+        // Fonte presque entière : la matière passe des pièces au bain.
+        for _ in 0..60 {
+            run(&mut scene, 60);
+            assert_eq!(scene.take_broken(), None);
+            if scene.objects.len() == 1 {
+                break;
+            }
+        }
+        let (gained, lost) = (liquid(&scene) - pool, blocks - solid(&scene));
+        let time = scene.simulation.time().0;
+        println!("{time:.1} s : {lost:.1} kg fondus, {gained:.1} kg dans le bain");
+        assert!(lost > 0.3 * (blocks - steel), "{lost}");
+        // Une forme n'est refaite que tous les 2 %.
+        assert!((gained - lost).abs() < 0.03 * blocks, "{gained}, {lost}");
+        let body = |id: &PartId| {
+            let body = scene.structures.body(*id).unwrap();
+            scene.simulation.body(body).unwrap().mass().0
+        };
+        for (id, object) in &scene.objects {
+            assert!((body(id) / object.mass - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn the_heated_pool_boils_and_the_arrows_set_its_power() {
+        let mut scene = Scene::new(Kind::Boiling).unwrap();
+        run(&mut scene, 600);
+        assert_eq!(scene.take_broken(), None);
+        let notes = scene.view().notes;
+        println!("{notes:?}");
+        assert!(notes[1].contains("100 KW"), "{notes:?}");
+        assert!(scene.tank.as_ref().unwrap().steam() > 0.0);
+        // Trempe : l'acier rougi, isolé par sa vapeur, perd moins que le cuivre.
+        let hot = scene.tank.as_ref().unwrap().hot().values();
+        let lost = hot
+            .zip(QUENCHED)
+            .map(|(now, start)| start.temperature - now.temperature);
+        let [red, dark] = <[f64; 2]>::try_from(Vec::from_iter(lost)).unwrap();
+        println!("perdu : {red:.1} K et {dark:.1} K");
+        assert!(red > 0.5 && dark > 1.5 * red);
+        for _ in 0..30 {
+            scene.adjust(0, 1);
+        }
+        assert!(scene.view().notes[1].contains("200 KW"));
+        scene.set_precision(Precision::new(Precision::LEVELS));
+        assert!(scene.view().notes[1].contains("200 KW"));
     }
 
     #[test]

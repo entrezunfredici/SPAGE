@@ -113,10 +113,16 @@ impl Air {
     /// L'air ne voit que les boules, capsules, cylindres, pavés et leurs assemblages.
     pub fn follow(&mut self, simulation: &Simulation, candidates: &[BodyId]) {
         let area = (Self::origin(), Self::origin() + SIZE);
-        super::water::follow(&mut self.floating, simulation, candidates, area, |body| {
-            let capacity = body.mass() * SOLID;
-            body.with_heat(capacity, ROOM)
-        });
+        super::water::follow(
+            &mut self.floating,
+            simulation,
+            candidates,
+            area,
+            |_, body| {
+                let capacity = body.mass() * SOLID;
+                body.with_heat(capacity, ROOM)
+            },
+        );
     }
 
     /// Avance l'air et les grains d'un pas, et la simulation, que `step` fait avancer.

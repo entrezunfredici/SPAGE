@@ -26,7 +26,7 @@
 
 ## Hypothèses et limites
 
-- **Viscosité** (`with_viscosity`) — uniforme et constante. Le liquide adhère alors aux parois et aux corps. Utile si la grille voit les couches freinées (miel, lave) ; pour de l'eau à l'échelle du mètre, elles sont trop fines : liquide non visqueux et loi de traînée (`with_drag`).
+- **Viscosité** (`with_viscosity`) — uniforme et constante, sauf pour un liquide qui porte sa chaleur ([fiche](../thermodynamics/melting-liquid.md)). Le liquide adhère alors aux parois et aux corps. Utile si la grille voit les couches freinées (miel, lave) ; pour de l'eau à l'échelle du mètre, elles sont trop fines : liquide non visqueux et loi de traînée (`with_drag`).
 - Sans elle, le liquide glisse sur les parois et rien n'amortit une vague, sauf le schéma.
 - **Tension de surface** (`with_surface_tension`) — uniforme. Une goutte de moins de six mailles de rayon est mal résolue : son oscillation grandit au lieu de durer. Angle de contact droit sur les parois ; un corps n'est tiré que par la pression qu'elle crée, pas par sa ligne de contact.
 - **L'air est ignoré** : une bulle enfermée se referme au lieu de résister.
@@ -47,12 +47,14 @@ Grille décalée de [F1](incompressible-flow.md), une seule phase. Approche de M
 - **Pression** — résolue dans les mailles pleines à plus de moitié. Vers une voisine vide, la surface est à la distance `θ h` du centre et le gradient vaut `−p / (θ h)` (« fluide fantôme », matrice symétrique ; Gibou et al.). `θ` vient de la hauteur de la colonne : exact pour un niveau horizontal. Gradient conjugué avec Cholesky incomplet, arrêté quand l'erreur de volume par maille et par pas est sous `1e-11`.
 - **Vitesse dans le vide** — prolongée par des droites sur deux mailles. Un prolongement constant, essayé d'abord, réduisait l'ordre à 1.
 - **Temps** — demi-déplacement de la surface, mise à jour de la vitesse, demi-déplacement. La vitesse utilise un Runge-Kutta d'ordre 2 avec projection à chaque étage. L'advection est d'ordre 2 en amont, limitée (limiteur MC), sous forme non conservative : une vitesse uniforme reste exacte, mais la quantité de mouvement n'est pas conservée par construction.
+- **Fente** — entre un corps et une paroi ou un autre corps, la vitesse n'est prolongée que depuis des faces déjà calculées. Sinon, elle s'emballait (plus de 1000 m/s dans un cas de fonte).
 - **Pas** — choisi par `advance` : au plus une demi-maille de liquide entrant par maille, et `dt ≤ 0,5 √(h / g)` pour les vagues de la taille d'une maille (estimation, pas une démonstration). Un choc qui accélère trop le liquide fait refaire le pas, deux fois plus court.
 
 ### Viscosité
 
-Méthode de Batty et Bridson (2008), implicite. La vitesse minimise `∫ ρ/2 |u − u*|² + Δt ∫ μ D:D`, chaque terme compté selon la part de liquide autour de son point. L'absence de frottement à la surface en découle, et une rotation d'ensemble n'est pas freinée. Gradient conjugué préconditionné par la diagonale, sans matrice.
+Méthode de Batty et Bridson (2008), implicite. La vitesse minimise `∫ ρ/2 |u − u*|² + Δt ∫ μ D:D`, chaque terme compté selon la part de liquide autour de son point. L'absence de frottement à la surface en découle, et une rotation d'ensemble n'est pas freinée. Matrice assemblée une fois par pas, gradient conjugué.
 
+- **Préconditionneur** — un balayage de Gauss-Seidel symétrique, plus une correction grossière : un mouvement rigide par bloc de 4³ mailles, corps compris. Une lave figée bouge par grands morceaux, que la diagonale seule mettait plus de 100 itérations à accorder. Assemblage propre au projet.
 - **Liquide des mailles de surface** — leur vitesse est prolongée à chaque pas, donc sans mémoire. Leur masse est reportée sur les faces voisines calculées ; sinon son poids manquerait au frottement de toute la couche. Règle propre au projet.
 - **Corps** — une face dont le centre est dans un corps le suit ; une face plus proche qu'une maille lui est liée en raison inverse de sa distance. Propre au projet. Pondérer par la part couverte, essayé d'abord, donnait un tiers à la moitié du couple attendu.
 - **Pression** — celle que demande le frottement est reprise du pas précédent et corrigée, avec le terme `−ν ∇·u` loin de la surface (forme dite rotationnelle). Sans reprise, la force sur une boule changeait de 16 % avec le pas ; avec ce terme jusqu'à la surface, un film devenait instable.

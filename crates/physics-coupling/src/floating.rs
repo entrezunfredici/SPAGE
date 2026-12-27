@@ -135,6 +135,29 @@ struct Pending<F> {
     passes: usize,
 }
 
+impl Floating<FreeSurfaceFlow> {
+    /// Masse (kg) que garde dans le liquide un corps plongé : un corps qui fond en perd, et
+    /// c'est à l'appelant de réduire celui de la simulation.
+    pub fn mass(&self, id: BodyId) -> Option<f64> {
+        let rank = self.bodies.iter().position(|b| *b == id)?;
+        Some(self.flow.bodies()[rank].mass())
+    }
+
+    /// Corps presque fondus, trop petits pour la grille : à verser avec [`Self::absorb`].
+    pub fn molten(&self) -> Vec<BodyId> {
+        let ranks = self.flow.molten_bodies();
+        ranks.into_iter().map(|rank| self.bodies[rank]).collect()
+    }
+
+    /// Verse un corps dans le liquide ([`FreeSurfaceFlow::absorb_body`]) ; faux s'il n'y
+    /// était pas. L'appelant le retire de la simulation.
+    pub fn absorb(&mut self, id: BodyId) -> bool {
+        self.release(id, |flow, rank| {
+            flow.absorb_body(rank);
+        })
+    }
+}
+
 impl<F: Medium> Floating<F> {
     /// Relie `flow`, encore sans corps, à une simulation de même repère.
     pub fn new(flow: F) -> Result<Self, CouplingError> {
@@ -213,10 +236,16 @@ impl<F: Medium> Floating<F> {
     /// Sort un corps du liquide, même s'il n'est plus dans la simulation ; faux
     /// s'il n'y était pas.
     pub fn detach(&mut self, id: BodyId) -> bool {
+        self.release(id, |flow, rank| {
+            flow.remove_body(rank);
+        })
+    }
+
+    fn release(&mut self, id: BodyId, take: impl FnOnce(&mut F, usize)) -> bool {
         let Some(rank) = self.bodies.iter().position(|b| *b == id) else {
             return false;
         };
-        self.flow.remove_body(rank);
+        take(&mut self.flow, rank);
         self.bodies.remove(rank);
         self.extra.remove(rank);
         if let Some(held) = &mut self.held {
@@ -338,6 +367,15 @@ impl<F: Medium> Floating<F> {
             .iter()
             .map(Body::inverse_inertia)
             .collect();
+        // Un corps qui fond est un peu plus lourd dans la simulation, jusqu'à ce que
+        // l'appelant l'y réduise : le même effort lui donne la même vitesse.
+        let ratios: Vec<f64> = (self.bodies.iter().zip(start_flow.bodies()))
+            .map(|(id, body)| {
+                simulation
+                    .body(*id)
+                    .map_or(1.0, |p| p.mass().0 / body.mass())
+            })
+            .collect();
         let mut extra = self.extra.clone();
         let mut relaxation = 1.0;
         let mut last: Option<Vec<[DVec3; 2]>> = None;
@@ -352,9 +390,10 @@ impl<F: Medium> Floating<F> {
                 .bodies()
                 .iter()
                 .zip(&inverse_inertia)
-                .map(|(body, inverse)| {
+                .zip(&ratios)
+                .map(|((body, inverse), ratio)| {
                     let [push, turn] = body.received();
-                    [push * share, *inverse * turn * share]
+                    [push * share * *ratio, *inverse * turn * share]
                 })
                 .collect();
             let ends = (0..self.stride)

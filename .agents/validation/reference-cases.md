@@ -484,6 +484,84 @@ Refusés : grille vide ou trop grande, paroi qui traverse le fluide, masse volum
 
 Trois réglages revus après la première exécution, sans élargir de tolérance physique : `Ra = 10⁴` passé de 32 à 48 mailles (le Nusselt était à `1,1 %`), seuil de convection passé de 8 et 16 à 12 et 24 mailles, énergie rapportée à l'échange au lieu d'une valeur absolue. La scène `air` n'est comparée à aucune mesure.
 
+### États de la matière
+
+[Fiche](../knowledge/physics/thermodynamics/states-of-matter.md) ; `crates/physics-thermal/tests/states.rs`. Tolérances des chaleurs et des métaux fixées après les premières mesures.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Pression de vapeur de l'eau | Valeurs de contrôle IAPWS | `10⁻⁶` relatif | Respecté |
+| Fusion des cinq glaces | Valeurs de contrôle IAPWS | `10⁻³ K` | Respecté |
+| Eau liquide, 300 et 500 K sous 3 MPa | IAPWS : `115,3` et `975,5 kJ/kg` | `3 %` | `2,3` et `2,4 %` |
+| Vapeur d'eau, 300 et 700 K sous 3,5 kPa | IAPWS | `0,1 %` | `10⁻⁴` |
+| Chaleur d'ébullition du CO₂ | Span et Wagner, tableau 34 | `0,2 %` | Respecté |
+| Pression de vapeur du fer, de l'aluminium et du cuivre | JANAF, 2000 et 2500 K ; 1000 K | `0,02` décade ; `0,12` | Respecté ; `0,114` au pire (fer) |
+| Pente des courbes et chaleurs | Clausius-Clapeyron, vapeur parfaite | `7 %` au pire | Eau `0,5 %` ; CO₂ à 190 K `5,6 %` |
+
+### Fusion et solidification
+
+[Fiche](../knowledge/physics/thermodynamics/melting-liquid.md) ; `crates/physics-fluids/tests/melt.rs`. Tolérances fixées après les premières mesures.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Glace qui s'épaissit contre une paroi froide | Solution de Neumann (de mémoire) | `1 %` à 100 mailles | `0,6`, `0,5`, `0,3 %` à 25, 50, 100 |
+| Croûte du lac d'Alae, vitesse de croissance | Peck : `0,00132 m/√s` | `15 %` | `0,00138` (`4,4 %`) |
+| Chaleur d'une éclaboussure isolée | Conservée | `10⁻⁷` relatif | `4·10⁻¹³` |
+| Boule qui rayonne | Température uniforme, équation intégrée | `3 %` de la baisse | `1,5 %` |
+| Lave figée, colonne de 0,4 m, 1 s | Ne s'étale pas | `5 mm` | Moins de `0,1 mm` ; fondue : `1,58 m` |
+| Corps froid dans un liquide chaud | Même température finale, bilan | `10⁻⁹` relatif | Respecté |
+| 1 et 3 fils | Mêmes bits | Exact | Respecté |
+| Scène `lave`, 18 s | Jamais plus chaude qu'au départ | `3 K`, au lieu de `0,05 K` avant le bilan exact des corps | `1,5 K` |
+
+**La croûte d'Alae est trop épaisse en valeur absolue** : `1,22`, `2,15`, `3,07` et `3,78 m` à 10, 30, 60 et 90 jours, pour `1,05`, `1,95`, `2,83` et `3,50 m` mesurés (`8 à 17 %` de trop). Le test ne compare que la croissance entre ces dates. L'écart date surtout des premiers jours ; Peck attribue un retard semblable à une surface restée plus chaude au début, que le modèle n'a pas.
+
+### Fonte des pièces
+
+[Fiche](../knowledge/physics/thermodynamics/melting-liquid.md) ; `crates/physics-fluids/tests/thaw.rs`, `crates/physics-coupling/tests/floating.rs`, `crates/physics-structures/tests/structures.rs`. Tolérances fixées après les premières mesures.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Glace fondue dans l'eau, masse | Tout passe au liquide | `10⁻⁶` relatif | Respecté |
+| Même cas, température finale, 12 et 18 mailles | Bilan de chaleur | `0,02 K` | Moins de `0,001 K` |
+| Boule de glace tenue, 24 et 40 mailles | Rayon perdu, conduction presque stationnaire | `15 %` | `−7,8` et `−6,5 %` |
+| Bloc d'aluminium de 13,8 kg chauffé à puissance fixe | `t = Q/P` : 20 s ; masse | `5 %` ; `10⁻³` | `20,1 s` ; respecté |
+| Boule de glace d'une simulation, réduite au fur et à mesure | Masse totale | `10⁻⁴` | `10⁻¹⁴` |
+| Pièce réduite de moitié | Masse et volume ; place et vitesse gardées | `10⁻¹²` ; exact | Respecté |
+| Scène `fonte` | Masse perdue par les pièces = gagnée par le bain | `3 %` des pièces | `183,3 kg` des deux côtés |
+
+La boule fond moins vite que la théorie, et l'écart diminue peu en raffinant : la solution comparée est elle-même approchée.
+
+### Ébullition d'un bassin
+
+[Fiche](../knowledge/physics/thermodynamics/boiling-liquid.md) ; `crates/physics-fluids/tests/boil.rs`. Tolérances fixées ou ajustées après les premières mesures.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Colonne à 100 °C, fond à 50 kW/m² | Débit de vapeur `Q/L` | `1 %` | `0,1 %` |
+| Même colonne, part de vapeur | `α = j/(j + V)` | `2 %` | `0,1454` pour `0,1453` |
+| Masse et chaleur, liquide seul | Conservées, vapeur sortie comprise | `10⁻⁹` ; `10⁻⁶` | Respecté |
+| Bassin à 2 K de l'ébullition | Presque pas de vapeur à la moitié du temps `m c ΔT/P` (35 s) ; ensuite, chaleur en trop | `10⁻³` ; de `0,7` à `1,05` | `0,84` |
+| Fond bouillant, eau froide au-dessus | Rien ne sort | Exact | Respecté |
+| Eau de 0 à 9 m de profondeur | Température d'ébullition IAPWS | `0,25 K` | `0,18 K` au pire |
+| Boule chaude tenue dans l'eau à 100 °C | Vapeur sortie, en part de la chaleur rendue ; masse | De `0,8` à `1` ; `10⁻⁵` | `0,93` ; `3·10⁻⁶` |
+
+Aucune comparaison à un bassin bouillant mesuré : ces cas vérifient le calcul, pas le modèle.
+
+### Trempe
+
+[Fiche](../knowledge/physics/thermodynamics/quenching.md) ; `crates/physics-fluids/tests/quench.rs`. Tolérances écrites avant la première mesure, sauf la durée après la fin du film (d'abord `3 s`, puis `10 s`, jugées trop courtes).
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Film sur des boules de 6,35 et 9,53 mm, de 278 à 790 °C | Flux de Liu et Theofanous, avec et sans rayonnement | `20 %` | De `−14 %` à `+13 %` |
+| Bille de nickel de 1 cm, de 830 à 250 °C, eau à 98 °C | Loi ajustée de Brissot et al. : `46,9 s` | `20 %` | `41,5 s` |
+| La même jusqu'à 285 °C, eau à 95 °C | Même source : `40,5 s` | `20 %` | `35,5 s` |
+| Après la fin du film | Moins de `15 s` jusqu'à 110 °C ; la mesure est bien plus brève | — | `10,5 s` et `12,5 s` |
+| Courbe | Flux critique jamais dépassé, aucun saut | — | `1,10 MW/m²` |
+| Boule d'acier de 6 cm à 800 °C | Chaleur rendue = chaleur reçue ; vapeur, en part de cette chaleur | `2 %` ; de `0,7` à `1,05` | `4·10⁻¹³` ; `0,93` |
+
+La fin du film est elle-même ajustée sur Brissot et al. : seule la durée est une vraie comparaison.
+
 ### Grands écarts et corps dans l'air
 
 [Fiche](../knowledge/physics/fluid-dynamics/air-and-bodies.md) ; `crates/physics-fluids/tests/air.rs`, et `crates/physics-coupling/tests/floating.rs` pour le couplage. **Tolérances fixées après les premières mesures** : elles gardent le résultat obtenu, elles ne prouvent pas une précision annoncée d'avance. « Long » : test ignoré, à lancer en release.

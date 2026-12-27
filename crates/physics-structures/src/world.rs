@@ -1002,6 +1002,52 @@ impl Structures {
         Ok(id)
     }
 
+    /// Réduit une pièce à `factor` fois sa taille, à masse volumique égale, sans changer son
+    /// mouvement : elle fond. Faux, sans effet, si elle est reliée à d'autres ou si sa forme
+    /// n'est pas simple (boule, capsule, cylindre, pavé).
+    pub fn shrink(
+        &mut self,
+        simulation: &mut Simulation,
+        id: PartId,
+        factor: f64,
+    ) -> Result<bool, SimulationError> {
+        let (Some(piece), false) = (self.pieces.get(&id), self.anchored(id)) else {
+            return Ok(false);
+        };
+        let (Some(body), Some(primitives)) = (piece.body, piece.shape.primitives()) else {
+            return Ok(false);
+        };
+        let [(primitive, _, turn)] = primitives[..] else {
+            return Ok(false);
+        };
+        if self.group(id).len() > 1 {
+            return Ok(false);
+        }
+        let mut shape = primitive.scaled(factor).shape()?;
+        if turn != DQuat::IDENTITY {
+            shape = Arc::new(Oriented::new(shape, turn)?);
+        }
+        let mass = piece.mass * factor.powi(3);
+        let part = Part {
+            offset: DVec3::ZERO,
+            shape: Arc::new(Oriented::new(shape.clone(), piece.rotation)?),
+        };
+        let compound = Arc::new(Compound::with_masses(vec![part], &[mass])?);
+        let collider = Collider::new(compound, self.restitution)?.with_friction(self.friction)?;
+        simulation.reshape(body, Mass(mass), collider)?;
+        self.joints
+            .retain(|joint| joint.part != id && joint.support != Support::Part(id));
+        let vertices = piece.vertices.iter().map(|v| *v * factor).collect();
+        let (offset, rotation) = (piece.offset, piece.rotation);
+        let mut smaller = Piece::new(shape, piece.material, mass, vertices);
+        (smaller.body, smaller.offset, smaller.rotation) = (Some(body), offset, rotation);
+        self.pieces.insert(id, smaller);
+        if let Some(assembly) = self.assemblies.get_mut(&body) {
+            assembly.factors = RefCell::default();
+        }
+        Ok(true)
+    }
+
     /// Retire une pièce : ce qu'elle tenait se sépare.
     pub fn remove(
         &mut self,

@@ -8,19 +8,17 @@
 use engine_core::DVec3;
 
 use crate::Effort;
-use crate::fracture::{Cut, along};
+use crate::fracture::Cut;
 
 /// Écart d'inclinaison (sinus) sous lequel deux faces se touchent à plat : la
 /// tolérance du solveur de contacts pour reconnaître une face.
 const FLAT: f64 = 0.02;
-/// Part de la face que les appuis couvrent pour une coupe en travers.
+/// Part de la face que les appuis couvrent ensemble, près de la coupe.
 const COVERED: f64 = 0.7;
-/// Part de la largeur que couvre un appui compté pour une coupe en long.
-const WIDE: f64 = 0.5;
+/// Points par côté de la grille qui mesure la part couverte d'une face.
+const GRID: u32 = 16;
 /// Poussée de côté retenue par le frottement des faces, en part de celle qui serre.
 const FRICTION: f64 = 0.5;
-/// Jeu entre deux appuis voisins, et retrait admis au bord, en m.
-const PLAY: f64 = 0.02;
 
 /// Axes de la pièce : à chacun, ses deux faces d'extrémité.
 const AXES: [DVec3; 3] = [DVec3::X, DVec3::Y, DVec3::Z];
@@ -201,32 +199,26 @@ fn covers<'a>(
         let area: f64 = facing.map(Bearing::area).sum();
         return area >= COVERED * size[others[0]] * size[others[1]];
     }
-    // En long : un appui continu au moins sur l'épaisseur de part et d'autre.
-    let mut spans: Vec<(f64, f64)> = facing
-        .filter(|b| {
-            // Largeur dans la direction que la coupe ne partage pas.
-            let across = if cut.normal[others[0]].abs() < cut.normal[others[1]].abs() {
-                others[0]
-            } else {
-                others[1]
-            };
-            b.high[across] - b.low[across] >= WIDE * size[across]
-        })
-        .map(|b| along(cut.normal, b.low, b.high))
-        .collect();
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut joined: Vec<(f64, f64)> = Vec::new();
-    for (from, to) in spans {
-        match joined.last_mut() {
-            Some(last) if from <= last.1 + PLAY => last.1 = last.1.max(to),
-            _ => joined.push((from, to)),
+    // En long : part couverte sur l'épaisseur de part et d'autre. Les appuis
+    // comptent ensemble : des gravats tiennent une plaque en mosaïque.
+    let facing: Vec<&Bearing> = facing.collect();
+    let middle = |rank: u32| (f64::from(rank) + 0.5) / f64::from(GRID);
+    let (mut near, mut held) = (0_u32, 0_u32);
+    for (i, j) in (0..GRID).flat_map(|i| (0..GRID).map(move |j| (i, j))) {
+        let mut point = 0.5 * (low + high);
+        point[others[0]] = low[others[0]] + middle(i) * size[others[0]];
+        point[others[1]] = low[others[1]] + middle(j) * size[others[1]];
+        if (point.dot(cut.normal) - cut.at).abs() > size[axis] {
+            continue;
         }
+        near += 1;
+        held += u32::from(facing.iter().any(|b| {
+            others
+                .iter()
+                .all(|&o| b.low[o] <= point[o] && point[o] <= b.high[o])
+        }));
     }
-    let (first, last) = along(cut.normal, low, high);
-    let reach = size[axis];
-    joined.iter().any(|&(from, to)| {
-        from <= (cut.at - reach).max(first + PLAY) && to >= (cut.at + reach).min(last - PLAY)
-    })
+    near > 0 && f64::from(held) >= COVERED * f64::from(near)
 }
 
 #[cfg(test)]
@@ -348,6 +340,33 @@ mod tests {
         // Charge concentrée au milieu, sol partout : pas serrée au-delà.
         let narrow = [block(true, 0.0, 1.0), block(false, 0.0, 0.1)];
         assert!(!is_clamped(DVec3::X, &narrow));
+    }
+
+    #[test]
+    fn a_mosaic_of_rubble_holds_a_plate_like_one_block() {
+        // Pavés de 0,25 × 0,25 m, chacun trop petit pour porter seul.
+        let mosaic = |rising: bool, kept: &dyn Fn(f64) -> bool| -> Vec<Bearing> {
+            let height = if rising { -HALF.z } else { HALF.z };
+            let own = side(DVec3::ZERO, HALF, height);
+            (0..8)
+                .flat_map(|i| (0..4).map(move |j| (f64::from(i), f64::from(j))))
+                .map(|(i, j)| DVec3::new(0.25 * i - 0.875, 0.25 * j - 0.375, 2.0 * height))
+                .filter(|center| kept(center.x))
+                .map(|center| {
+                    let stone = side(center, DVec3::new(0.12, 0.12, 0.1), height);
+                    Bearing::new((2, rising), &own, Some(&stone)).unwrap()
+                })
+                .collect()
+        };
+        let all = [mosaic(true, &|_| true), mosaic(false, &|_| true)].concat();
+        for normal in AXES {
+            assert!(is_clamped(normal, &all), "{normal}");
+        }
+        // Sans pavé sous le milieu, la plaque franchit un vide : elle fléchit.
+        let gap = [mosaic(true, &|x| x.abs() > 0.3), mosaic(false, &|_| true)].concat();
+        assert!(!is_clamped(DVec3::X, &gap));
+        // Tenue d'un seul côté non plus.
+        assert!(!is_clamped(DVec3::X, &mosaic(true, &|_| true)));
     }
 
     #[test]

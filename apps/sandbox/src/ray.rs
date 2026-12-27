@@ -24,6 +24,17 @@ impl Hitbox {
         ])
     }
 
+    /// La même forme, `factor` fois plus grande.
+    pub fn scaled(&self, factor: f64) -> Self {
+        match self {
+            Self::Sphere(radius) => Self::Sphere(radius * factor),
+            Self::Convex(faces) => {
+                let grown = faces.iter().map(|&(normal, d)| (normal, d * factor));
+                Self::Convex(grown.collect())
+            }
+        }
+    }
+
     /// Prisme régulier dont les sommets sont aux angles `2πi/n`.
     pub fn prism(sides: u32, radius: f64, half_height: f64) -> Self {
         let inner = radius * (PI / f64::from(sides)).cos();

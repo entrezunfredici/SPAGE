@@ -13,7 +13,8 @@ struct Params {
     sky: vec4<f32>,
     // Largeur, hauteur, première passe, nombre de passes.
     size: vec4<u32>,
-    // Première ligne, nombre de pièces.
+    // Première ligne ; pièces sans limite, en tête ; arbre des autres : première case
+    // de `numbers` et nombre de boîtes (`zones.rs`).
     span: vec4<u32>,
 }
 
@@ -21,7 +22,7 @@ struct Piece {
     // Centre, rayon de la boule qui contient la pièce (négatif : sans limite).
     center: vec4<f32>,
     rotation: vec4<f32>,
-    // Demi-hauteur et rayon.
+    // Demi-hauteur et rayon ; maillage : première case et nombre de boîtes de son arbre.
     size: vec4<f32>,
     // Forme, première case de `numbers`, nombre de faces, corps.
     kind: vec4<u32>,
@@ -188,10 +189,42 @@ fn span_of(piece: Piece, origin: vec3<f32>, direction: vec3<f32>, after: f32) ->
     // Triangles : première entrée et première sortie après `after`.
     var enter = FAR;
     var exit = FAR;
-    for (var i = first; i < first + 4u * piece.kind.z; i += 4u) {
-        let a = numbers[i].xyz;
-        let ab = numbers[i + 1u].xyz;
-        let ac = numbers[i + 2u].xyz;
+    let tree = u32(piece.size.z);
+    let boxes = u32(piece.size.w);
+    let safe = select(d, vec3<f32>(1e-20), abs(d) < vec3<f32>(1e-20));
+    var node = 0u;
+    // Sans arbre : tous les triangles, comme une seule feuille.
+    var i = first;
+    var end = select(first, first + 4u * piece.kind.z, boxes == 0u);
+    loop {
+        if i >= end {
+            if node >= boxes {
+                break;
+            }
+            let low = numbers[tree + 2u * node];
+            let high = numbers[tree + 2u * node + 1u];
+            let one = (low.xyz - o) / safe;
+            let two = (high.xyz - o) / safe;
+            let near = min(one, two);
+            let far = max(one, two);
+            let into = max(near.x, max(near.y, near.z));
+            let out = min(far.x, min(far.y, far.z));
+            if into > out || out <= after || into > min(enter, exit) {
+                node = u32(low.w);
+                continue;
+            }
+            node += 1u;
+            // Une feuille : huit fois le premier triangle, plus leur nombre.
+            let leaf = u32(high.w);
+            i = first + 4u * (leaf / 8u);
+            end = i + 4u * (leaf % 8u);
+            continue;
+        }
+        let k = i;
+        i += 4u;
+        let a = numbers[k].xyz;
+        let ab = numbers[k + 1u].xyz;
+        let ac = numbers[k + 2u].xyz;
         let p = cross(d, ac);
         let determinant = dot(ab, p);
         if determinant == 0.0 {
@@ -205,14 +238,14 @@ fn span_of(piece: Piece, origin: vec3<f32>, direction: vec3<f32>, after: f32) ->
         if u < 0.0 || v < 0.0 || u + v > 1.0 || t <= after {
             continue;
         }
-        if dot(numbers[i + 3u].xyz, d) < 0.0 {
+        if dot(numbers[k + 3u].xyz, d) < 0.0 {
             if t < enter {
                 enter = t;
-                span.first = i + 3u;
+                span.first = k + 3u;
             }
         } else if t < exit {
             exit = t;
-            span.last = i + 3u;
+            span.last = k + 3u;
         }
     }
     if exit < enter {
@@ -241,6 +274,54 @@ fn normal_at(piece: Piece, point: vec3<f32>, face: u32) -> vec3<f32> {
     return normalize(turn(piece.rotation, normal));
 }
 
+// Parcours des pièces qu'un rayon peut toucher : celles sans limite, puis celles des
+// boîtes traversées. Une boîte évitée fait sauter tout ce qu'elle contient.
+struct Walk {
+    origin: vec3<f32>,
+    inverse: vec3<f32>,
+    // Une boîte quittée avant cet instant ne compte pas.
+    after: f32,
+    node: u32,
+    // Pièces en cours.
+    piece: u32,
+    end: u32,
+}
+
+fn walk(origin: vec3<f32>, direction: vec3<f32>, after: f32) -> Walk {
+    // Jamais zéro : `0 × ∞` n'aurait pas de valeur.
+    let safe = select(direction, vec3<f32>(1e-20), abs(direction) < vec3<f32>(1e-20));
+    return Walk(origin, 1.0 / safe, after, 0u, 0u, params.span.y);
+}
+
+// Pièce suivante, ou NOTHING. Les boîtes atteintes après `limit` sont évitées.
+fn advance(walk: ptr<function, Walk>, limit: f32) -> u32 {
+    while (*walk).piece >= (*walk).end {
+        if (*walk).node >= params.span.w {
+            return NOTHING;
+        }
+        let row = params.span.z + 2u * (*walk).node;
+        let low = numbers[row];
+        let high = numbers[row + 1u];
+        let a = (low.xyz - (*walk).origin) * (*walk).inverse;
+        let b = (high.xyz - (*walk).origin) * (*walk).inverse;
+        let near = min(a, b);
+        let far = max(a, b);
+        let enter = max(near.x, max(near.y, near.z));
+        let exit = min(far.x, min(far.y, far.z));
+        if enter > exit || exit <= (*walk).after || enter > limit {
+            (*walk).node = u32(low.w);
+            continue;
+        }
+        (*walk).node += 1u;
+        // Une feuille : huit fois la première pièce, plus leur nombre.
+        let leaf = u32(high.w);
+        (*walk).piece = leaf / 8u;
+        (*walk).end = leaf / 8u + leaf % 8u;
+    }
+    (*walk).piece += 1u;
+    return (*walk).piece - 1u;
+}
+
 struct Crossing {
     // Corps où se trouve le départ, et corps rencontré ; NOTHING : milieu ambiant.
     here: u32,
@@ -252,7 +333,8 @@ struct Crossing {
 // Corps de plus petit numéro qui contient l'instant `t`.
 fn medium_after(origin: vec3<f32>, direction: vec3<f32>, t: f32, skin: f32) -> u32 {
     var found = NOTHING;
-    for (var i = 0u; i < params.span.y; i++) {
+    var path = walk(origin, direction, t + skin);
+    for (var i = advance(&path, t + skin); i != NOTHING; i = advance(&path, t + skin)) {
         let body = pieces[i].kind.w;
         if body < found {
             let span = span_of(pieces[i], origin, direction, t + skin);
@@ -269,7 +351,8 @@ fn next(origin: vec3<f32>, direction: vec3<f32>) -> Crossing {
     var hit = Crossing(NOTHING, NOTHING, FAR, vec3<f32>(0.0));
     var piece = 0u;
     var face = 0u;
-    for (var i = 0u; i < params.span.y; i++) {
+    var path = walk(origin, direction, skin);
+    for (var i = advance(&path, hit.t + skin); i != NOTHING; i = advance(&path, hit.t + skin)) {
         let span = span_of(pieces[i], origin, direction, skin);
         let body = pieces[i].kind.w;
         if span.enter > span.exit || span.exit <= skin {
@@ -290,7 +373,8 @@ fn next(origin: vec3<f32>, direction: vec3<f32>) -> Crossing {
         hit.t = FAR;
         hit.beyond = NOTHING;
         var leaving = true;
-        for (var i = 0u; i < params.span.y; i++) {
+        path = walk(origin, direction, skin);
+        for (var i = advance(&path, hit.t); i != NOTHING; i = advance(&path, hit.t)) {
             let body = pieces[i].kind.w;
             if body > hit.here {
                 continue;
@@ -326,7 +410,8 @@ fn next(origin: vec3<f32>, direction: vec3<f32>) -> Crossing {
 // Vrai si rien n'arrête la lumière dans cette direction.
 fn open_sky(origin: vec3<f32>, direction: vec3<f32>) -> bool {
     let skin = skin_at(origin);
-    for (var i = 0u; i < params.span.y; i++) {
+    var path = walk(origin, direction, skin);
+    for (var i = advance(&path, FAR); i != NOTHING; i = advance(&path, FAR)) {
         let span = span_of(pieces[i], origin, direction, skin);
         if span.enter <= span.exit && span.exit > skin {
             return false;

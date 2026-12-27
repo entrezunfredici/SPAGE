@@ -1467,6 +1467,7 @@ dependencies = [
  "physics-dynamics",
  "physics-fluids",
  "physics-structures",
+ "physics-thermal",
 ]
 
 [[package]]
@@ -1490,6 +1491,7 @@ version = "0.1.0"
 dependencies = [
  "engine-core",
  "physics-dynamics",
+ "physics-thermal",
 ]
 
 [[package]]
@@ -1505,6 +1507,13 @@ version = "0.1.0"
 dependencies = [
  "engine-core",
  "physics-dynamics",
+]
+
+[[package]]
+name = "physics-thermal"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
 ]
 
 [[package]]
@@ -1802,6 +1811,7 @@ dependencies = [
  "physics-fluids",
  "physics-optics",
  "physics-structures",
+ "physics-thermal",
  "png",
  "pollster",
  "wgpu",

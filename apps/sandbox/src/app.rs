@@ -25,6 +25,7 @@ use crate::hud;
 use crate::live::Live;
 use crate::menu::{Menu, Outcome, Page};
 use crate::mesh::Vertex;
+use crate::pace::Pace;
 use crate::photo::{Engine, Photo};
 use crate::physics::{Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
@@ -79,6 +80,8 @@ enum Action {
     Precision(Precision),
     /// Mode éco d'Optimix, actif ou non.
     Eco(bool),
+    /// Crans de température et de pression des échantillons.
+    Adjust(i32, i32),
     /// Commencer à enregistrer, s'il n'y a pas déjà un enregistrement.
     Record,
     SaveScenario,
@@ -98,6 +101,8 @@ struct Graphics {
     light: bool,
     /// Son calcul, créé à la première demande.
     live: Option<Live>,
+    /// Taille de l'affichage ordinaire selon la puissance de la machine.
+    pace: Pace,
 }
 
 impl Graphics {
@@ -140,6 +145,7 @@ impl Graphics {
             photo: false,
             light: false,
             live: None,
+            pace: Pace::ordinary(),
         })
     }
 
@@ -216,6 +222,9 @@ impl Graphics {
             self.live = None;
             shown.extend(bodies);
         }
+        let ordinary = !light && !self.photo;
+        let small = (ordinary && self.pace.part() < 1.0).then(|| self.pace.size(size));
+        self.renderer.shrink(&self.device, small);
         shown.extend(highlight);
         let content = Frame {
             view_projection: camera.view_projection(width / height),
@@ -229,7 +238,15 @@ impl Graphics {
         };
         self.renderer
             .draw(&self.device, &self.queue, &mut encoder, &view, &content);
+        let start = Instant::now();
         self.queue.submit([encoder.finish()]);
+        if ordinary && self.pace.due() {
+            // Attendre la carte, pas l'écran : sa synchronisation fausserait la durée.
+            match self.device.poll(wgpu::PollType::wait_indefinitely()) {
+                Ok(_) => self.pace.adapt(start.elapsed().as_secs_f64() * 1e3),
+                Err(error) => result = result.and(Err(error.into())),
+            }
+        }
         self.window.pre_present_notify();
         self.queue.present(frame);
         result
@@ -397,6 +414,7 @@ impl App {
             }
             Action::Precision(precision) => scene.set_precision(precision),
             Action::Eco(eco) => scene.set_eco(eco),
+            Action::Adjust(warmer, tighter) => scene.adjust(warmer, tighter),
             Action::Record => scene.record(),
             Action::SaveScenario => {
                 let scenario = scene.scenario(self.settings.precision);
@@ -793,6 +811,13 @@ impl App {
             KeyCode::Digit6 => self.actions.push(Action::Load(Kind::Water)),
             KeyCode::Digit7 => self.actions.push(Action::Load(Kind::Lava)),
             KeyCode::Digit8 => self.actions.push(Action::Load(Kind::Air)),
+            KeyCode::Digit9 => self.actions.push(Action::Load(Kind::States)),
+            KeyCode::Digit0 => self.actions.push(Action::Load(Kind::Melting)),
+            KeyCode::Minus => self.actions.push(Action::Load(Kind::Boiling)),
+            KeyCode::ArrowRight => self.actions.push(Action::Adjust(1, 0)),
+            KeyCode::ArrowLeft => self.actions.push(Action::Adjust(-1, 0)),
+            KeyCode::ArrowUp => self.actions.push(Action::Adjust(0, 1)),
+            KeyCode::ArrowDown => self.actions.push(Action::Adjust(0, -1)),
             // Touches à la même place en AZERTY et en QWERTY.
             KeyCode::KeyG => self.brush.snap = !self.brush.snap,
             // La pose en cours garde sa forme et ses dimensions.
@@ -1145,7 +1170,15 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if event.state == ElementState::Pressed {
                         self.keys.insert(key);
-                        if !event.repeat {
+                        let arrow = matches!(
+                            key,
+                            KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::ArrowUp
+                                | KeyCode::ArrowDown
+                        );
+                        // Une flèche tenue fait défiler la température ou la pression.
+                        if !event.repeat || (arrow && self.kind == Kind::States) {
                             self.key(event_loop, key);
                         }
                     } else {
@@ -1274,6 +1307,15 @@ impl ApplicationHandler for App {
                     && self.menu.is_none()
                 {
                     lines.push(live.line());
+                }
+                if let Some(graphics) = &self.graphics
+                    && !light
+                    && self.photo.is_none()
+                    && self.menu.is_none()
+                    && graphics.pace.part() < 1.0
+                {
+                    let percent = 100.0 * graphics.pace.part();
+                    lines.push(format!("IMAGE REDUITE A {percent:.0} % POUR LA FLUIDITE"));
                 }
                 let highlight = self.placing.as_ref().filter(|_| ghost.is_some());
                 let highlight = highlight.and_then(Pending::highlight);

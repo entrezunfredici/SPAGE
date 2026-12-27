@@ -485,6 +485,9 @@ fn a_bounded_elastic_effort_keeps_heaps_alike() {
 fn building_collapse() {
     let storeys = std::env::var("ETAGES").map_or(3, |n| n.parse().unwrap());
     let mut scene = building(storeys);
+    if std::env::var("ECO").is_ok() {
+        scene.set_eco(true);
+    }
     // Du côté démoli : l'autre moitié, ancrée, peut rester debout.
     let top = |scene: &Scene| {
         let view = scene.view();
@@ -680,22 +683,26 @@ fn pillar_cost() {
     let stone = std::env::var("MATIERE").unwrap_or_else(|_| "BETON".into());
     let precision = read("CRAN", 3.0) as u8;
     let mut scene = pillar(&stone, read("HAUT", 10.0), read("CUBE", 1.8), precision);
-    println!("| Temps (s) | Pièces | Pas moyen (ms) | Pire pas | Recouvrement (m) |");
-    println!("|---|---|---|---|---|");
+    println!(
+        "| Temps (s) | Pièces | Pas moyen (ms) | Pire pas | Recouvrement (m) | Énergie créée (J) |"
+    );
+    println!("|---|---|---|---|---|---|");
+    scene.simulation.track_energy();
     let (begun, allowed) = (Instant::now(), read("CALCUL", 45.0));
     for quarter in 1..=32 {
         if begun.elapsed().as_secs_f64() > allowed {
             break;
         }
-        let (mut total, mut worst) = (0.0, 0.0_f64);
+        let (mut total, mut worst, mut gain) = (0.0, 0.0_f64, 0.0_f64);
         for _ in 0..QUARTER {
             let clock = Instant::now();
             scene.step().unwrap();
             let time = 1e3 * clock.elapsed().as_secs_f64();
             (total, worst) = (total + time, worst.max(time));
+            gain = gain.max(scene.simulation.step_energy_balance().total);
         }
         println!(
-            "| {:.2} | {} | {:.2} | {worst:.0} | {:.1e} | {}",
+            "| {:.2} | {} | {:.2} | {worst:.0} | {:.1e} | {gain:.1e} | {}",
             0.25 * f64::from(quarter),
             scene.len(),
             total / QUARTER as f64,

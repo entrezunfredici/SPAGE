@@ -43,6 +43,34 @@ pub(crate) fn separate(
     clear
 }
 
+/// Vrai si un recouvrement dépasse `limit`, relatif à la taille des pièces.
+pub(crate) fn deep(solids: &[Solid], limit: f64, gaps: &mut Gaps) -> bool {
+    let colliders: Vec<Collider> = solids.iter().map(|s| s.collider.clone()).collect();
+    let items = pieces(solids, &colliders);
+    let boxes: Vec<Bounds> = items
+        .iter()
+        .map(|item| {
+            let end = solids[item.body].end;
+            item.bounds.swept(end, end, 0.0)
+        })
+        .collect();
+    let pairs: Vec<_> = candidates(&items, solids, &boxes)
+        .into_iter()
+        .map(|(first, second)| {
+            let (p, q) = (items[first], items[second]);
+            let (a, b) = (&solids[p.body], &solids[q.body]);
+            let limit = limit * geometry::scale(p.size, q.size);
+            let places = (p.at(a.end, a.orientation), q.at(b.end, b.orientation));
+            (places, limit)
+        })
+        .collect();
+    gaps.prepare(pairs.iter().map(|&(places, _)| places));
+    pairs.into_iter().any(|((on_a, on_b), limit)| {
+        gaps.gap(on_a, on_b)
+            .is_some_and(|gap| gap.distance < -limit)
+    })
+}
+
 /// Recouvrement, relatif à la taille des pièces, au-delà duquel une rotation du pas
 /// peut être annulée ([`untwist`]).
 const TWIST: f64 = 1e-2;

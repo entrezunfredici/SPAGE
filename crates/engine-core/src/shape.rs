@@ -44,6 +44,48 @@ pub enum Primitive {
 }
 
 impl Primitive {
+    /// La même forme, `factor` fois plus grande.
+    pub fn scaled(&self, factor: f64) -> Self {
+        match *self {
+            Self::Sphere { radius } => Self::Sphere {
+                radius: radius * factor,
+            },
+            Self::Capsule {
+                half_length,
+                radius,
+            } => Self::Capsule {
+                half_length: half_length * factor,
+                radius: radius * factor,
+            },
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => Self::Cylinder {
+                half_height: half_height * factor,
+                radius: radius * factor,
+            },
+            Self::Box { half } => Self::Box {
+                half: half * factor,
+            },
+        }
+    }
+
+    /// Forme utilisable par un corps.
+    pub fn shape(&self) -> Result<Arc<dyn Shape>, SimulationError> {
+        Ok(match *self {
+            Self::Sphere { radius } => Arc::new(Sphere::new(radius)?),
+            Self::Capsule {
+                half_length,
+                radius,
+            } => Arc::new(Capsule::new(half_length, radius)?),
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => Arc::new(Cylinder::new(half_height, radius)?),
+            Self::Box { half } => Arc::new(Cuboid::new(half)?),
+        })
+    }
+
     /// Distance signée de `local` (point dans le repère de la forme, origine au
     /// centre) à la surface — négative à l'intérieur — et normale sortante au point
     /// le plus proche (à l'intérieur : celle de la face la plus proche). Formules

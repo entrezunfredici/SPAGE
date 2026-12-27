@@ -9,6 +9,7 @@ use glam::{Mat4, Quat, Vec3};
 
 use crate::backdrop::Backdrop;
 use crate::build::{MAX_SIDES, MIN_SIDES, Mesh};
+use crate::enlarge::Enlarge;
 use crate::hud::Quad;
 use crate::live::Live;
 use crate::mesh::{self, Vertex};
@@ -164,9 +165,10 @@ pub struct Renderer {
     text: wgpu::Buffer,
     depth: wgpu::TextureView,
     backdrop: Backdrop,
+    enlarge: Enlarge,
 }
 
-fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+pub fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("profondeur"),
@@ -431,6 +433,7 @@ impl Renderer {
             text,
             depth: depth_view(device, width, height),
             backdrop: Backdrop::new(device, format),
+            enlarge: Enlarge::new(device, format),
         }
     }
 
@@ -469,6 +472,13 @@ impl Renderer {
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.depth = depth_view(device, width, height);
+    }
+
+    /// Dessine les prochaines scènes dans une image de cette taille, ensuite agrandie ;
+    /// `None` : à la taille de la fenêtre. Ni la photo ni la lumière en direct, qui a sa
+    /// propre taille, n'en dépendent.
+    pub fn shrink(&mut self, device: &wgpu::Device, size: Option<(u32, u32)>) {
+        self.enlarge.set(device, size);
     }
 
     /// Dessine le sol, les corps, l'aperçu, puis le texte par-dessus.
@@ -633,10 +643,13 @@ impl Renderer {
             }
         }
         if frame.photo {
-            let mut pass = self.pass(encoder, target, wgpu::LoadOp::Clear(SKY));
+            let screen = (target, &self.depth);
+            let mut pass = self.pass(encoder, screen, wgpu::LoadOp::Clear(SKY));
             self.backdrop.draw(&mut pass);
         } else {
-            let mut pass = self.pass(encoder, target, wgpu::LoadOp::Clear(SKY));
+            let small = self.enlarge.target().filter(|_| frame.live.is_none());
+            let (color, depth) = small.unwrap_or((target, &self.depth));
+            let mut pass = self.pass(encoder, (color, depth), wgpu::LoadOp::Clear(SKY));
             if let Some(live) = frame.live {
                 live.draw(&mut pass);
                 pass.set_pipeline(&self.pipeline);
@@ -658,10 +671,14 @@ impl Renderer {
                 pass.set_vertex_buffer(0, geometry.buffer.slice(..));
                 pass.draw(0..geometry.count, index..index + 1);
             }
+            drop(pass);
+            if small.is_some() {
+                self.enlarge.draw(encoder, target);
+            }
         }
         if !text.is_empty() {
             // Seconde passe : la profondeur repart de zéro, le texte reste devant.
-            let mut pass = self.pass(encoder, target, wgpu::LoadOp::Load);
+            let mut pass = self.pass(encoder, (target, &self.depth), wgpu::LoadOp::Load);
             pass.set_bind_group(0, &self.screen_bind, &[]);
             pass.set_vertex_buffer(0, self.meshes[0].buffer.slice(..));
             pass.set_vertex_buffer(1, self.text.slice(..));
@@ -673,7 +690,7 @@ impl Renderer {
     fn pass<'a>(
         &self,
         encoder: &'a mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
+        (target, depth): (&wgpu::TextureView, &wgpu::TextureView),
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'a> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -688,7 +705,7 @@ impl Renderer {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth,
+                view: depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,

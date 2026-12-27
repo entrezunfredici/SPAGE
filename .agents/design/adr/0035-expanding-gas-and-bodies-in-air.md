@@ -26,4 +26,4 @@ L'air lent de l'ADR 0034 valait pour une trentaine de degrés d'écart, ignorait
 - Les grands écarts de température sont calculés. Un feu demande encore la combustion, le rayonnement et des ouvertures.
 - Une pièce de quelques mailles est mal freinée si elle est anguleuse (chiffres dans la [fiche](../../knowledge/physics/fluid-dynamics/air-and-bodies.md)).
 - Le modèle de tourbillons est comparé à un panache mesuré, qu'il ne retrouve que si la source couvre plusieurs mailles.
-- La lave reste sans chaleur : `FreeSurfaceFlow` ne porte pas de température.
+- La lave reste sans chaleur : `FreeSurfaceFlow` ne porte pas de température. *Levé par l'[ADR 0036](0036-states-of-matter.md).*

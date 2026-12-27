@@ -1,16 +1,19 @@
 //! Liquide à surface libre : vagues, chutes, éclaboussures. Voir
 //! `.agents/knowledge/physics/fluid-dynamics/free-surface.md`.
 
+use std::collections::BTreeSet;
+
 use engine_core::{Compute, DQuat, DVec3};
 use physics_dynamics::{Density, DynamicViscosity, Fluid};
 
 use crate::{
-    Body, Boundary, FluidError, Grid,
+    Body, Boundary, FluidError, Grid, LiquidHeat, ThermalWall,
     body::{Immersion, Surroundings, hidden, open_volumes},
     conjugate::{Pressure, Tension},
     curvature::curvature,
     flow::{Faces, divergence},
     interface::{self, NEGLIGIBLE, surface_distance, transport},
+    melt::Warmth,
     viscous::{Motion, Viscous},
 };
 
@@ -43,15 +46,15 @@ const LAYERS: usize = 4;
 /// Liquide de masse volumique constante, entouré de vide. Non visqueux par défaut.
 #[derive(Debug, Clone)]
 pub struct FreeSurfaceFlow {
-    grid: Grid,
-    density: f64,
+    pub(crate) grid: Grid,
+    pub(crate) density: f64,
     friction: Friction,
     /// Tension de surface, en N/m.
     tension: f64,
     /// Erreur de volume tolérée par maille et par pas, en parts de maille.
     volume_error: f64,
-    gravity: DVec3,
-    compute: Compute,
+    pub(crate) gravity: DVec3,
+    pub(crate) compute: Compute,
     time: f64,
     state: State,
 }
@@ -68,9 +71,9 @@ enum Friction {
 
 /// Ce qu'un pas modifie.
 #[derive(Debug, Clone)]
-struct State {
+pub(crate) struct State {
     /// Part de liquide de chaque maille.
-    fraction: Vec<f64>,
+    pub(crate) fraction: Vec<f64>,
     /// Vitesse aux faces basses, prolongée un peu au-delà du liquide.
     velocity: Faces,
     /// Mailles dont la pression a été calculée au dernier pas : divergence nulle.
@@ -81,14 +84,18 @@ struct State {
     viscous_pressure: Vec<f64>,
     /// Durée du dernier pas, en s.
     last_step: f64,
-    bodies: Vec<Body>,
+    pub(crate) bodies: Vec<Body>,
     /// Place des corps au milieu du dernier pas.
     immersion: Immersion,
     /// Vitesse qui transporte la surface : celle du liquide, mêlée à celle des
     /// corps là où ils couvrent les faces. Divergence nulle comme elle.
-    carrier: Faces,
+    pub(crate) carrier: Faces,
+    /// Part libre de chaque maille au milieu du dernier pas ; vide sans corps.
+    pub(crate) open: Vec<f64>,
     /// Volume à conserver, en mailles, quand il y a des corps ; `None` : à mesurer.
-    volume: Option<f64>,
+    pub(crate) volume: Option<f64>,
+    /// Chaleur du liquide ; `None` : il n'en a pas.
+    pub(crate) warmth: Option<Warmth>,
     /// Vrai si l'appelant a changé un corps depuis le dernier pas.
     disturbed: bool,
 }
@@ -163,7 +170,9 @@ impl FreeSurfaceFlow {
                 last_step: 0.0,
                 bodies: Vec::new(),
                 immersion: Immersion::default(),
+                open: Vec::new(),
                 volume: None,
+                warmth: None,
                 disturbed: false,
             },
         };
@@ -207,10 +216,97 @@ impl FreeSurfaceFlow {
         Ok(self)
     }
 
+    /// Donne au liquide sa chaleur, et la température `temperature(x)` (K). Il fond ou
+    /// durcit, se refroidit à l'air et chauffe les corps qui ont une température
+    /// ([`Body::with_heat`]). Sa masse volumique ne change pas. Il ne bout qu'avec
+    /// [`LiquidHeat::with_boiling`].
+    pub fn with_heat(
+        mut self,
+        heat: LiquidHeat,
+        temperature: impl Fn(DVec3) -> f64,
+    ) -> Result<Self, FluidError> {
+        let warmth = Warmth::new(heat, &self.grid, temperature)?;
+        if warmth.has_viscosity() {
+            let viscosities = warmth.viscosities(&self.compute, 0.0);
+            if !viscosities.iter().all(|v| v.is_finite() && *v > 0.0) {
+                return Err(FluidError::InvalidInput("viscosité strictement positive"));
+            }
+            self.friction = Friction::Resolved(viscosities[0]);
+        }
+        self.state.warmth = Some(warmth);
+        Ok(self)
+    }
+
+    /// Température moyenne de chaque maille, en K ; `None` sans [`Self::with_heat`]. Sans
+    /// signification hors du liquide.
+    pub fn temperature(&self) -> Option<Vec<f64>> {
+        let warmth = self.state.warmth.as_ref()?;
+        Some((self.compute).map(self.grid.len(), |i| warmth.temperature(i)))
+    }
+
+    /// Température (K) de la surface libre au début du dernier pas, dans les mailles qui en
+    /// ont une ; ailleurs, celle de la maille.
+    pub fn skin_temperature(&self) -> Option<&[f64]> {
+        self.state.warmth.as_ref().map(|w| &*w.skin)
+    }
+
+    /// Part fondue de chaque maille, de 0 (solide) à 1 (liquide).
+    pub fn liquid_share(&self) -> Option<Vec<f64>> {
+        let warmth = self.state.warmth.as_ref()?;
+        Some((self.compute).map(self.grid.len(), |i| warmth.liquid_share(i)))
+    }
+
+    /// Change la paroi haute (`high`) ou basse de l'axe `axis`, vue par la chaleur. Sans
+    /// effet sans [`Self::with_heat`].
+    pub fn set_thermal_wall(&mut self, axis: usize, high: bool, wall: ThermalWall) {
+        if let Some(warmth) = &mut self.state.warmth {
+            warmth.heat.set_wall(axis, high, wall);
+        }
+    }
+
+    /// Part du volume de chaque maille prise par la vapeur ; `None` sans chaleur.
+    pub fn void_fraction(&self) -> Option<Vec<f64>> {
+        let warmth = self.state.warmth.as_ref()?;
+        let cell = self.grid.cell_volume();
+        Some((self.compute).map(self.grid.len(), |i| warmth.void(i, cell)))
+    }
+
+    /// Masse de vapeur (kg) sortie du liquide depuis le départ.
+    pub fn evaporated(&self) -> f64 {
+        self.state.warmth.as_ref().map_or(0.0, |w| w.evaporated)
+    }
+
+    /// Énergie thermique du liquide, en J : nulle au début de la fusion.
+    pub fn heat_content(&self) -> Option<f64> {
+        let warmth = self.state.warmth.as_ref()?;
+        Some(
+            warmth
+                .due
+                .unwrap_or_else(|| self.heat_of(&self.state, warmth)),
+        )
+    }
+
+    /// Énergie (J) des mailles, sans la part prise par les corps.
+    pub(crate) fn heat_of(&self, state: &State, warmth: &Warmth) -> f64 {
+        let (c, open) = (&state.fraction, &state.open);
+        let own = |i: usize| c[i] * open.get(i).copied().unwrap_or(1.0) * warmth.energy[i];
+        self.compute.sum(c.len(), own) * self.density * self.grid.cell_volume() + warmth.latent()
+    }
+
+    /// Chaleur (J) reçue par le liquide depuis le départ : air, parois et corps, moins
+    /// celle que la vapeur emporte.
+    pub fn heat_received(&self) -> Option<f64> {
+        self.state.warmth.as_ref().map(|w| w.received)
+    }
+
     /// Plonge ou pose un corps ; rend son rang. Avant le premier pas, le liquide
     /// qui s'y trouvait est ignoré ; ensuite, il est déplacé : le niveau monte.
     pub fn add_body(&mut self, body: Body) -> usize {
-        self.state.volume = (self.time > 0.0).then(|| self.volume() / self.grid.cell_volume());
+        self.state.volume = (self.time > 0.0).then(|| self.due_volume());
+        let heat = self.heat_content().filter(|_| self.time > 0.0);
+        if let Some(warmth) = &mut self.state.warmth {
+            warmth.due = heat;
+        }
         self.state.bodies.push(body);
         self.state.disturbed = true;
         self.state.bodies.len() - 1
@@ -218,15 +314,120 @@ impl FreeSurfaceFlow {
 
     /// Retire un corps ; les suivants reculent d'un rang. Le liquide prend sa place.
     pub fn remove_body(&mut self, rank: usize) -> Body {
-        let volume = self.volume() / self.grid.cell_volume();
-        let body = self.state.bodies.remove(rank);
-        let open = open_volumes(&self.grid, &self.compute, &self.state.bodies);
-        let mut fraction = std::mem::take(&mut self.state.fraction);
-        self.restore_volume(&mut fraction, &open, volume);
-        self.state.fraction = fraction;
-        self.state.volume = Some(volume);
-        self.state.disturbed = true;
+        self.replace_body(rank, 0.0, 0.0)
+    }
+
+    /// Retire un corps ; le liquide prend sa place, avec `mass` (kg) et `energy` (J) en plus.
+    fn replace_body(&mut self, rank: usize, mass: f64, energy: f64) -> Body {
+        let volume = self.due_volume() + mass / (self.density * self.grid.cell_volume());
+        let heat = self.heat_content().map(|heat| heat + energy);
+        let near = self.beside(&self.state.bodies[rank]);
+        let mut state = self.state.clone();
+        let body = state.bodies.remove(rank);
+        state.open = open_volumes(&self.grid, &self.compute, &state.bodies);
+        self.restore_volume(&mut state.fraction, &state.open, volume);
+        state.volume = Some(volume);
+        if let Some(warmth) = &mut state.warmth {
+            warmth.due = heat;
+        }
+        self.balance_heat(&mut state, &near);
+        state.disturbed = true;
+        self.state = state;
         body
+    }
+
+    /// Rend au liquide la chaleur qui lui est due, dans les mailles `near`.
+    fn balance_heat(&self, state: &mut State, near: &[usize]) {
+        let Some(mut warmth) = state.warmth.take() else {
+            return;
+        };
+        let now = self.heat_of(state, &warmth);
+        let extra = *warmth.due.get_or_insert(now) - now;
+        let full = self.density * self.grid.cell_volume();
+        warmth.share(&state.fraction, &state.open, near, full, extra);
+        state.warmth = Some(warmth);
+    }
+
+    /// Volume que le liquide doit avoir, en mailles : celui d'un corps qui fond n'y est
+    /// ajouté qu'au pas suivant.
+    fn due_volume(&self) -> f64 {
+        let due = self.state.volume.filter(|_| !self.state.bodies.is_empty());
+        due.unwrap_or_else(|| self.volume() / self.grid.cell_volume())
+    }
+
+    /// Rangs des corps qui fondent et sont devenus trop petits pour la grille : à verser dans
+    /// le liquide par [`Self::absorb_body`].
+    pub fn molten_bodies(&self) -> Vec<usize> {
+        let finest = self.grid.spacing.into_iter().fold(f64::MAX, f64::min);
+        let gone = |body: &Body| {
+            (body.melting.as_ref()).is_some_and(|m| body.temperature >= m.range()[0])
+                && body.radius() < 0.5 * finest
+        };
+        (0..self.state.bodies.len())
+            .filter(|&k| gone(&self.state.bodies[k]))
+            .collect()
+    }
+
+    /// Verse dans le liquide la matière d'un corps qui fond ([`Body::with_melting`]), et
+    /// l'enlève ; les suivants reculent d'un rang. Le liquide voisin paie la chaleur qui
+    /// manque pour le fondre. Sans chaleur, ou s'il ne fond pas, comme
+    /// [`Self::remove_body`].
+    pub fn absorb_body(&mut self, rank: usize) -> Body {
+        let body = &self.state.bodies[rank];
+        let Some(melting) = body.melting.filter(|_| self.state.warmth.is_some()) else {
+            return self.remove_body(rank);
+        };
+        let (mass, cold) = (body.mass(), body.temperature - melting.range()[0]);
+        self.replace_body(rank, mass, mass * melting.solid_capacity() * cold)
+    }
+
+    /// Mailles libres qui bordent un corps.
+    fn beside(&self, body: &Body) -> Vec<usize> {
+        let grid = &self.grid;
+        let widest = (0..3)
+            .filter(|&a| !grid.is_invariant(a))
+            .fold(0.0, |m: f64, a| m.max(grid.spacing[a]));
+        let mut cells = body.cells_within(grid, widest);
+        cells.retain(|&i| (0.0..widest).contains(&body.distance(grid.cell_center(i)).0));
+        cells
+    }
+
+    /// Ajoute au liquide `mass` (kg) d'énergie `energy` (J), venue d'un corps qui lui laisse
+    /// `freed` (m³). Le niveau monte au prochain [`Self::immerse`] ; la chaleur se corrige
+    /// dans les mailles `near`.
+    fn pour(&self, state: &mut State, near: &[usize], mass: f64, freed: f64, energy: f64) {
+        let full = self.density * self.grid.cell_volume();
+        if let Some(volume) = &mut state.volume {
+            *volume += mass / full;
+        }
+        let Some(warmth) = &mut state.warmth else {
+            return;
+        };
+        let c = &state.fraction;
+        // La place laissée prend l'énergie des voisines, et la surface qui monte, la sienne.
+        let cut = (0..c.len()).filter(|&i| c[i].min(1.0 - c[i]) > NEGLIGIBLE);
+        let surface = warmth.mean(c, cut).unwrap_or(0.0);
+        warmth.due = warmth.due.map(|due| due + energy);
+        let around = warmth.mean(c, near.iter().copied()).unwrap_or(surface);
+        let filled = self.density * freed;
+        let extra = energy - filled * around - (mass - filled) * surface;
+        warmth.share(c, &state.open, near, full, extra);
+    }
+
+    /// Fait fondre les corps assez chauds : leur matière passe au liquide.
+    fn thaw(&self, state: &mut State) {
+        /// Part d'un corps fondue au plus en un pas.
+        const MOST: f64 = 0.5;
+        for k in 0..state.bodies.len() {
+            let near = self.beside(&state.bodies[k]);
+            let body = &mut state.bodies[k];
+            let before = body.volume();
+            let mass = body.melt(MOST);
+            if let Some(melting) = body.melting.filter(|_| mass > 0.0) {
+                let freed = before - body.volume();
+                self.pour(state, &near, mass, freed, mass * melting.molten_energy());
+            }
+        }
     }
 
     /// Recale un corps d'un écart négligeable, sans réaccorder le liquide : ce
@@ -295,6 +496,9 @@ impl FreeSurfaceFlow {
                 .volume
                 .get_or_insert_with(|| self.free_volume(&state.fraction, &open));
             let inside = hidden(grid, &self.compute, &state.bodies);
+            if let Some(warmth) = &mut state.warmth {
+                warmth.extend(grid, &state.fraction, &inside);
+            }
             interface::extend(
                 grid,
                 &self.compute,
@@ -303,6 +507,17 @@ impl FreeSurfaceFlow {
                 self.gravity,
             );
             self.restore_volume(&mut state.fraction, &open, volume);
+            state.open = open;
+            if state.warmth.is_some() {
+                let near = state.bodies.iter().flat_map(|body| self.beside(body));
+                let near = Vec::from_iter(near.collect::<BTreeSet<usize>>());
+                self.balance_heat(state, &near);
+            }
+        } else {
+            state.open.clear();
+            if let Some(warmth) = &mut state.warmth {
+                warmth.due = None;
+            }
         }
         state.pressurized = state.fraction.iter().map(|c| *c > 0.5).collect();
     }
@@ -338,7 +553,7 @@ impl FreeSurfaceFlow {
             return Err(FluidError::InvalidInput("corps : valeurs finies"));
         }
         for body in &mut self.state.bodies {
-            body.received = [DVec3::ZERO; 2];
+            (body.received, body.warmed) = ([DVec3::ZERO; 2], 0.0);
         }
         if self.state.disturbed {
             self.settle()?;
@@ -437,13 +652,13 @@ impl FreeSurfaceFlow {
     }
 
     /// Volume de liquide hors des corps, en mailles.
-    fn free_volume(&self, fraction: &[f64], open: &[f64]) -> f64 {
+    pub(crate) fn free_volume(&self, fraction: &[f64], open: &[f64]) -> f64 {
         self.compute.sum(fraction.len(), |i| fraction[i] * open[i])
     }
 
     /// Rend à la surface libre le volume que le bord mobile des corps a créé ou
     /// supprimé : un même relèvement de toutes les mailles qu'elle coupe.
-    fn restore_volume(&self, fraction: &mut [f64], open: &[f64], volume: f64) {
+    pub(crate) fn restore_volume(&self, fraction: &mut [f64], open: &[f64], volume: f64) {
         /// Les mailles qui débordent laissent un reste : quelques passages.
         const PASSES: usize = 20;
         let grid = &self.grid;
@@ -588,6 +803,28 @@ impl FreeSurfaceFlow {
             return Ok(None);
         }
         self.drift(&mut state, 0.5 * dt, true);
+        if let Some(warmth) = &mut state.warmth {
+            let (bodies, density) = (&mut state.bodies, self.density);
+            warmth.conduct(
+                &self.grid,
+                &self.compute,
+                &state.fraction,
+                &state.open,
+                bodies,
+                density,
+                dt,
+            )?;
+            if state.bodies.iter().any(|body| body.melting.is_some()) {
+                self.thaw(&mut state);
+            }
+            if state
+                .warmth
+                .as_ref()
+                .is_some_and(|w| w.heat.boiling.is_some())
+            {
+                self.boil(&mut state, dt);
+            }
+        }
         Ok(Some(state))
     }
 
@@ -614,6 +851,13 @@ impl FreeSurfaceFlow {
         };
         let known = std::array::from_fn(|axis| self.known(state, axis));
         let finest = self.grid.spacing.into_iter().fold(f64::MAX, f64::min);
+        let spreads: Vec<f64> = match &state.warmth {
+            Some(warmth) => warmth.viscosities(&self.compute, viscosity),
+            None => vec![viscosity; self.grid.len()],
+        }
+        .into_iter()
+        .map(|viscosity| viscosity / self.density * dt)
+        .collect();
         let received = Viscous::new(
             &self.grid,
             &self.compute,
@@ -622,7 +866,7 @@ impl FreeSurfaceFlow {
             &state.bodies,
             &known,
             self.density,
-            viscosity / self.density * dt,
+            &spreads,
         )
         .solve(&mut motion, self.volume_error * finest / dt)
         .map_err(|_| FluidError::Diverged)?;
@@ -632,9 +876,11 @@ impl FreeSurfaceFlow {
         }
         // Pression due au frottement de la correction elle-même (forme rotationnelle).
         let mixed = (state.immersion).mix(&self.grid, &state.bodies, &state.velocity);
-        let spread = viscosity / self.density * dt;
+        // Vraie pour une viscosité uniforme seulement.
+        let uniform = !(state.warmth.as_ref()).is_some_and(Warmth::has_viscosity);
         let deep = |i: usize| {
-            state.pressurized[i]
+            uniform
+                && state.pressurized[i]
                 && (0..3).filter(|&a| !self.grid.is_invariant(a)).all(|a| {
                     [false, true].into_iter().all(|forward| {
                         (self.grid.neighbor(i, a, forward)).is_none_or(|j| state.pressurized[j])
@@ -643,7 +889,7 @@ impl FreeSurfaceFlow {
         };
         let own = (self.compute).map(self.grid.len(), |i| {
             if deep(i) {
-                spread * divergence(&self.grid, &mixed, i)
+                spreads[i] * divergence(&self.grid, &mixed, i)
             } else {
                 0.0
             }
@@ -675,6 +921,7 @@ impl FreeSurfaceFlow {
             &self.grid,
             &self.compute,
             &mut state.fraction,
+            state.warmth.as_mut().map(|w| &mut w.energy),
             &state.carrier,
             &state.pressurized,
             dt,
@@ -714,6 +961,7 @@ impl FreeSurfaceFlow {
                 &self.grid,
                 &self.compute,
                 &mut ahead,
+                None,
                 &state.carrier,
                 &state.pressurized,
                 LEAD * dt,
@@ -771,12 +1019,19 @@ impl FreeSurfaceFlow {
     fn kick(&self, state: &mut State, around: &[Surroundings], dt: f64) {
         let grid = &self.grid;
         let (u, c) = (&state.velocity, &state.fraction);
+        let light =
+            (state.warmth.as_ref()).and_then(|w| w.lightness(&self.compute, grid.cell_volume()));
+        let weight = |i: usize, j: usize| {
+            let Some(light) = &light else { return 1.0 };
+            1.0 - (c[i] * light[i] + c[j] * light[j]) / (c[i] + c[j])
+        };
         let kicked: Faces = std::array::from_fn(|axis| {
             self.compute.map_from(HEAVY, grid.len(), |i| {
                 let before = grid.previous(i, axis, grid.coordinates(i)[axis]);
                 match before {
                     Some(j) if c[i].max(c[j]) > NEGLIGIBLE => {
-                        u[axis][i] + dt * (self.gravity[axis] - self.advection(u, axis, i))
+                        u[axis][i]
+                            + dt * (self.gravity[axis] * weight(i, j) - self.advection(u, axis, i))
                     }
                     _ => u[axis][i],
                 }
@@ -955,7 +1210,8 @@ impl FreeSurfaceFlow {
                 let most = self.compute.map(u.len(), |i| {
                     let open = immersion.open(axis, i);
                     (known[i] && open > 0.0 && open <= SLIT).then(|| {
-                        let beside = immersion.beside(grid, axis, i);
+                        // Une voisine prolongée peut n'être que la copie de la fente.
+                        let beside = immersion.beside(grid, axis, i).filter(|&j| known[j]);
                         FASTEST_SLIT * beside.fold(quickest, |m, j| m.max(u[j].abs()))
                     })
                 });

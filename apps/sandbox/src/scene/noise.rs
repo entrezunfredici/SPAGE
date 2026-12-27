@@ -13,6 +13,8 @@ const AUDIBLE: f64 = 0.05;
 
 /// Points et impulsions, par pièce touchée, corps et pièce d'en face.
 type Touching = BTreeMap<(PartId, BodyId, Option<PartId>), Vec<Blow>>;
+/// Appuis du dernier pas et pièce en face, par pièce qui les reçoit.
+type Resting = BTreeMap<PartId, Vec<(ContactImpulse, Option<PartId>)>>;
 /// Position, vitesse et rotation d'un corps avant le pas.
 type Motion = (DVec3, DVec3, DVec3);
 
@@ -60,6 +62,10 @@ impl Scene {
                 .or_default()
                 .push((contact.point, contact.impulse));
         }
+        if hits.is_empty() && slides.is_empty() {
+            return;
+        }
+        let resting = self.resting();
         // Vitesse avant le pas ; un corps fixe, ou le sol, n'en a pas.
         let velocity = |body: BodyId, point: DVec3| {
             motions
@@ -97,7 +103,7 @@ impl Scene {
                 body,
                 other: facing,
             };
-            self.noises.extend(self.noise(id, cause));
+            self.noises.extend(self.noise(id, cause, &resting));
         }
         for ((id, against, _), mut blows) in slides {
             let (Some((position, orientation)), Some(own)) =
@@ -126,7 +132,7 @@ impl Scene {
                 speed,
                 body: self.moving_mass(id),
             };
-            self.noises.extend(self.noise(id, cause));
+            self.noises.extend(self.noise(id, cause, &resting));
         }
     }
 
@@ -139,26 +145,41 @@ impl Scene {
         (other.is_some() || body == self.ground).then_some((id, other))
     }
 
-    /// Ce qui touche durablement la pièce, et l'étouffe.
-    fn holds(&self, id: PartId, position: DVec3, orientation: DQuat) -> Vec<Hold> {
-        let back = orientation.inverse();
+    /// Range les appuis du dernier pas une fois pour tous ses bruits : les relire tous
+    /// à chaque bruit coûtait le produit du nombre de bruits et de contacts.
+    fn resting(&self) -> Resting {
+        let mut resting = Resting::new();
         let contacts = self.simulation.contact_impulses().iter();
+        for contact in contacts.filter(|contact| !contact.impact) {
+            if let Some((id, other)) = self.sounding(contact) {
+                resting.entry(id).or_default().push((*contact, other));
+            }
+        }
+        resting
+    }
+
+    /// Ce qui touche durablement la pièce, et l'étouffe.
+    fn holds(
+        &self,
+        id: PartId,
+        (position, orientation): (DVec3, DQuat),
+        resting: &Resting,
+    ) -> Vec<Hold> {
+        let back = orientation.inverse();
+        let contacts = resting.get(&id).into_iter().flatten();
         contacts
-            .filter(|contact| !contact.impact)
-            .filter_map(|contact| {
-                let (own, other) = self.sounding(contact)?;
-                (own == id).then_some(())?;
+            .map(|&(contact, other)| {
                 let facing = other.and_then(|other| {
                     Some((
                         self.structures.material(other)?,
                         self.objects.get(&other)?.mass,
                     ))
                 });
-                Some(Hold {
+                Hold {
                     point: back * (contact.point - position),
                     force: back * contact.impulse / TIME_STEP,
                     other: facing,
-                })
+                }
             })
             .collect()
     }
@@ -204,6 +225,7 @@ impl Scene {
             .map(|(_, (position, _), volume)| *position * *volume)
             .sum::<DVec3>()
             / volume;
+        let resting = self.resting();
         for &(id, (position, orientation), volume) in &placed {
             let (Some(object), Some(material)) =
                 (self.objects.get(&id), self.structures.material(id))
@@ -216,12 +238,12 @@ impl Scene {
             };
             // En flexion, la moitié de la section tire, de 0 à la résistance.
             let force = 0.25 * material.strength.tension * volume.powf(2.0 / 3.0) * toward;
-            let noise = self.noise(id, Cause::Snap { point, force });
+            let noise = self.noise(id, Cause::Snap { point, force }, &resting);
             self.noises.extend(noise);
         }
     }
 
-    fn noise(&self, id: PartId, cause: Cause) -> Option<Noise> {
+    fn noise(&self, id: PartId, cause: Cause, resting: &Resting) -> Option<Noise> {
         let object = self.objects.get(&id)?;
         let fragment = match object.visual.mesh {
             Mesh::Fragment(number) => self.fragments.get(&number).cloned(),
@@ -230,7 +252,7 @@ impl Scene {
         let (position, orientation) = self.placed(id)?;
         Some(Noise {
             part: id.index(),
-            holds: self.holds(id, position, orientation),
+            holds: self.holds(id, (position, orientation), resting),
             material: self.structures.material(id)?,
             mesh: object.visual.mesh,
             scale: object.visual.scale,

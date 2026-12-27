@@ -7,7 +7,8 @@ use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{BodyId, Collider, DVec3, Particle, Plane, Simulation, Sphere};
 use physics_coupling::Floating;
 use physics_dynamics::UniformGravity;
-use physics_fluids::{Body, Boundary, Flow, Fluid, FreeSurfaceFlow, Grid};
+use physics_fluids::{Body, Boundary, Flow, Fluid, FreeSurfaceFlow, Grid, LiquidHeat};
+use physics_thermal::Substance;
 
 const DOWN: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 const LEVEL: f64 = 0.43;
@@ -243,4 +244,44 @@ fn air_lifts_a_balloon_and_blows_a_light_ball_but_not_a_heavy_one() {
     println!("légère {light:.4}, lourde {heavy:.6}");
     assert!(light.x > 5e-3 && light.z.abs() < 5e-3);
     assert!(heavy.x > 0.0 && heavy.x < 0.01 * light.x);
+}
+
+#[test]
+fn a_melting_ball_gives_its_mass_to_the_liquid() {
+    // Boule de glace dans une eau à 350 K, qui conduit assez pour la fondre en quelques
+    // secondes. La simulation la réduit comme le ferait un jeu.
+    let ice = Substance::water().melting(101_325.0).unwrap();
+    let (_, mut simulation, id) = scene(0.917, LEVEL, STEP);
+    let heat = LiquidHeat::new(ice, 1.5e4).unwrap();
+    let flow = water().with_heat(heat, |_| 350.0).unwrap();
+    let mut floating = Floating::new(flow).unwrap();
+    floating
+        .attach_as(&simulation, id, |body| body.with_melting(ice, 273.0))
+        .unwrap();
+    let mass = |floating: &Floating| 1000.0 * floating.flow().volume();
+    let start = mass(&floating) + floating.mass(id).unwrap();
+    let mut gone = false;
+    for _ in 0..500 {
+        floating.advance(&mut simulation).unwrap();
+        if floating.molten() == [id] {
+            assert!(floating.absorb(id));
+            simulation.remove_body(id);
+            gone = true;
+            break;
+        }
+        let left = floating.mass(id).unwrap() / simulation.body(id).unwrap().mass().0;
+        if left < 0.95 {
+            let mass = simulation.body(id).unwrap().mass().0 * left;
+            let radius = (mass / 917.0 * 0.75 / PI).cbrt();
+            let shape = Arc::new(Sphere::new(radius).unwrap());
+            let collider = Collider::new(shape, 0.0).unwrap();
+            simulation.reshape(id, Mass(mass), collider).unwrap();
+        }
+        assert!(simulation.body(id).unwrap().velocity().0.length() < 1.0);
+    }
+    assert!(gone && floating.bodies().is_empty());
+    floating.advance(&mut simulation).unwrap();
+    let end = mass(&floating);
+    println!("{:.2} s, {start} kg, {end} kg", simulation.time().0);
+    assert!((end / start - 1.0).abs() < 1e-4);
 }

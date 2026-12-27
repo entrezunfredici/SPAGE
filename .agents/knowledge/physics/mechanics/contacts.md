@@ -71,6 +71,24 @@ Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre
 - Les écarts entre paires (appuis, groupes serrés, chaque tour de correction des recouvrements) et les premières prédictions de chocs sont calculés sur plusieurs cœurs. Une pièce déplacée entre-temps change de position, donc est recalculée : résultat identique au bit près quel que soit le nombre de threads (`RAYON_NUM_THREADS`).
 - À l'intérieur d'un seul groupe de contacts, la résolution reste **sur un cœur** : chaque impulsion dépend des précédentes.
 
+## Contacts rapides (option)
+
+`Simulation::use_fast_contacts(from, ratio)`, désactivée par défaut (`contact/fast.rs`, `simulation/passive.rs`). Elle remplace l'ordre d'un pas ci-dessus dès que `from` corps mobiles sont éveillés.
+
+1. **Une détection** au début du pas, avec la marge du chemin de chaque corps.
+2. **16 sous-pas** de durée `h' = h / 16` : forces, départ à chaud, une passe de Gauss-Seidel où un recouvrement `s < 0` est repoussé par un ressort amorti, déplacement, puis une passe sans ressort qui retire la vitesse d'écartement (schéma « soft step » de Catto, *Solver2D*). Avec `ω = 2π f`, `f = 120 Hz` (240 contre un corps fixe, au plus `0,25 / h'`), `ζ = 10` et `a = 2ζ + h'ω` : vitesse visée `-(ω / a) s`, au plus `3 m/s` ; part de la masse `h'ωa / (1 + h'ωa)` ; part de l'impulsion relâchée `1 / (1 + h'ωa)`.
+3. **Rebond**, une fois, avec la vitesse au moment du choc.
+4. **Écartement** (celui du pas ordinaire, 8 tours) seulement si un recouvrement dépasse `2e-3` de la taille des pièces.
+5. **Bilan d'énergie**, groupe par groupe : l'excès sur le vol libre, `ΔK − Σ F · (x − x_libre)`, est pris sur les vitesses ; à défaut, l'écartement est repris ; à défaut, le groupe revient à sa pose de départ. Aucun groupe ne finit donc avec plus d'énergie qu'en vol libre. Avant ce bilan, l'écartement soulevait gratuitement les corps : jusqu'à `568 J` créés en un pas sur `763 kJ`.
+
+Le pas est **refait avec le calcul ordinaire** si, après cela, un recouvrement dépasse encore `2e-3`, si deux corps mobiles en contact ont des masses dans un rapport de plus de `ratio`, ou si le bilan retire à un groupe presque immobile plus d'impulsion que ses forces n'en donnent (une pile de 25 blocs annonçait trois fois son poids).
+
+`ratio = ∞` désigne un **tas de gravats** : les rapports de masses et les efforts au repos n'y sont plus contrôlés, et la limite avant de refaire passe à `1e-2`.
+
+**Limites** — Au-delà d'un rapport de masses de 60, un empilement finit par s'écrouler, quel que soit le nombre de sous-pas ; jusqu'à 30, il se pose à la même hauteur. Une pile glisse de moins d'un millimètre par seconde avant de s'endormir et s'enfonce d'environ `0,3 mm` par bloc à 16 blocs. Dans un tas de gravats, les efforts au repos peuvent être faux de plusieurs fois le poids, donc la casse aussi. Un pas refait n'a que les garanties d'énergie du calcul ordinaire. Sans effet avec des rotules, des charnières ou un repère en rotation.
+
+**Cas de référence** (`physics-dynamics/tests/fast_contacts.rs`) : tas de 36 cubes sur 3 départs (énergie créée `≤ 1e-9` de l'énergie de départ, hauteur à `2 mm`), poids d'une pile de 8 et de 25 blocs à `1 %` à chaque pas, glissement sur une pente à `2 %`, rebond, corps en déséquilibre qui tombent.
+
 ## Choix propres au projet
 
 - `e` d'une paire = le plus petit des deux.

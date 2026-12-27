@@ -30,7 +30,7 @@
 
 mod floating;
 
-pub use floating::Floating;
+pub use floating::{Floating, Medium};
 
 use engine_core::quantities::Position;
 use engine_core::{BodyId, Checkpoint, DQuat, DVec3, Integrator, Simulation, SimulationError};

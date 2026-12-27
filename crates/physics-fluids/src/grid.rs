@@ -52,6 +52,9 @@ impl Grid {
         if count.is_none_or(|n| n == 0) {
             return Err(FluidError::InvalidGrid("au moins une maille par axe"));
         }
+        if count.is_some_and(|n| n >= u32::MAX as usize) {
+            return Err(FluidError::InvalidGrid("moins de 2³² mailles"));
+        }
         if !spacing.iter().all(|h| h.is_finite() && *h > 0.0) {
             return Err(FluidError::InvalidGrid("côtés strictement positifs"));
         }
@@ -252,5 +255,45 @@ impl Grid {
         } else {
             self.previous(index, axis, at)
         }
+    }
+}
+
+/// Grille dont les voisines de chaque maille sont rangées d'avance : les retrouver par
+/// divisions coûtait plus que les calculs qui les lisent.
+#[derive(Debug, Clone)]
+pub(crate) struct Links {
+    grid: Grid,
+    /// Côtés bas puis haut de chaque axe ; [`Links::NONE`] contre une paroi.
+    table: std::sync::Arc<[[u32; 6]]>,
+}
+
+impl Links {
+    const NONE: u32 = u32::MAX;
+
+    pub(crate) fn new(grid: Grid) -> Self {
+        let table = (0..grid.len())
+            .map(|i| {
+                std::array::from_fn(|k| {
+                    (grid.neighbor(i, k / 2, k % 2 == 1))
+                        .and_then(|j| u32::try_from(j).ok())
+                        .unwrap_or(Self::NONE)
+                })
+            })
+            .collect();
+        Self { grid, table }
+    }
+
+    /// Comme [`Grid::neighbor`].
+    pub(crate) fn neighbor(&self, index: usize, axis: usize, forward: bool) -> Option<usize> {
+        let j = self.table[index][2 * axis + usize::from(forward)];
+        (j != Self::NONE).then_some(j as usize)
+    }
+}
+
+impl std::ops::Deref for Links {
+    type Target = Grid;
+
+    fn deref(&self) -> &Grid {
+        &self.grid
     }
 }

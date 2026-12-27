@@ -1,6 +1,7 @@
 //! Contenu du bac à sable : la simulation, les pièces et la construction. Aucun
 //! code de rendu ici, pour que la scène se teste sans fenêtre.
 
+mod air;
 #[cfg(test)]
 mod load;
 mod noise;
@@ -30,6 +31,7 @@ use crate::replay::{Chunk, Pose, STEPS_PER_IMAGE};
 use crate::settings::Precision;
 use crate::sound::Noise;
 use crate::storage::{Fixings, Op, Scenario};
+use air::Air;
 use water::{Liquid, Tank};
 
 /// Pas fixe de la physique, en secondes.
@@ -98,10 +100,12 @@ pub enum Kind {
     Water,
     /// Le même bassin, plein de lave.
     Lava,
+    /// Vitrine où une plaque chaude et un ventilateur remuent l'air, et l'air les pièces.
+    Air,
 }
 
 impl Kind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Wall,
         Self::Tower,
         Self::Shapes,
@@ -109,6 +113,7 @@ impl Kind {
         Self::Soft,
         Self::Water,
         Self::Lava,
+        Self::Air,
     ];
 
     pub fn name(self) -> &'static str {
@@ -120,6 +125,7 @@ impl Kind {
             Self::Soft => "mou",
             Self::Water => "eau",
             Self::Lava => "lave",
+            Self::Air => "air",
         }
     }
 }
@@ -374,6 +380,8 @@ pub struct Scene {
     soft: Option<Soft>,
     /// Le bassin des scènes `eau` et `lave`.
     tank: Option<Tank>,
+    /// La vitrine de la scène `air`.
+    air: Option<Air>,
 }
 
 /// Numéro réservé au maillage du solide déformable, qui change à chaque image.
@@ -598,6 +606,16 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
             spawn.mass = 30.0;
             spawns.push(spawn);
         }
+        // Un ballon de baudruche presque aussi léger que l'air, une balle creuse devant le
+        // ventilateur, et un cube de pin que l'air doit contourner.
+        Kind::Air => {
+            let sphere = |at, size, color, mass| {
+                decor(at, Form::Sphere, DVec3::splat(size), color).map(|s| Spawn { mass, ..s })
+            };
+            spawns.push(sphere(DVec3::new(0.3, 0.1, 0.9), 0.35, BRICK, 0.024)?);
+            spawns.push(sphere(DVec3::new(-0.3, 0.0, 0.125), 0.25, BLUE, 0.03)?);
+            spawns.push(cube(DVec3::new(0.1, -0.5, 0.15), 0.3, SAND)?);
+        }
         // Dans le bassin : du pin qui flotte, et une boule d'acier qui coule, creuse dans l'eau.
         Kind::Water | Kind::Lava => {
             spawns.push(cube(DVec3::new(0.35, -0.3, 0.75), 0.4, BRICK)?);
@@ -698,13 +716,16 @@ impl Scene {
                 Kind::Lava => Some(Tank::new(Liquid::Lava, false)),
                 _ => None,
             },
+            air: (kind == Kind::Air).then(|| Air::new(false)),
         };
-        if scene.tank.is_some() {
-            for (center, half) in Tank::walls() {
-                let glass =
-                    Collider::new(water::pane(half)?, RESTITUTION)?.with_friction(FRICTION)?;
-                scene.simulation.add_static(Position(center), glass)?;
-            }
+        let walls = match kind {
+            Kind::Water | Kind::Lava => Tank::walls().to_vec(),
+            Kind::Air => Air::walls().to_vec(),
+            _ => Vec::new(),
+        };
+        for (center, half) in walls {
+            let glass = Collider::new(water::pane(half)?, RESTITUTION)?.with_friction(FRICTION)?;
+            scene.simulation.add_static(Position(center), glass)?;
         }
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
@@ -779,7 +800,7 @@ impl Scene {
     /// Change la précision du calcul, aussi en cours de simulation.
     ///
     /// Au niveau maximal, le bloc mou passe au maillage fin ; le changer le remet au repos
-    /// (les pièces qu'il portait retombent dessus). L'eau du bassin fait de même.
+    /// (les pièces qu'il portait retombent dessus). L'eau du bassin et l'air font de même.
     pub fn set_precision(&mut self, precision: Precision) {
         let effort = precision.effort();
         let fine = precision.level() == Precision::LEVELS;
@@ -789,6 +810,9 @@ impl Scene {
         // L'eau repart de zéro avec l'autre grille.
         if let Some(tank) = self.tank.as_mut().filter(|tank| tank.fine != fine) {
             *tank = Tank::new(tank.liquid(), fine);
+        }
+        if self.air.as_ref().is_some_and(|air| air.fine != fine) {
+            self.air = Some(Air::new(fine));
         }
         self.structures.set_detail(effort.detail);
         self.simulation
@@ -1247,10 +1271,10 @@ impl Scene {
         Ok(())
     }
 
-    /// Avance les pièces d'un pas, et l'eau avec elles s'il y en a. Si l'eau échoue,
-    /// elle reste où elle est et les pièces avancent sans elle.
+    /// Avance les pièces d'un pas, et l'eau ou l'air avec elles s'il y en a. Si le fluide
+    /// échoue, il reste où il est et les pièces avancent sans lui.
     fn advance(&mut self) -> Result<physics_structures::Report, SimulationError> {
-        if let Some(tank) = &mut self.tank {
+        if self.tank.is_some() || self.air.is_some() {
             // Un assemblage soudé est un seul corps.
             let bodies: BTreeSet<BodyId> = self
                 .objects
@@ -1258,13 +1282,24 @@ impl Scene {
                 .filter(|&&id| !self.structures.anchored(id))
                 .filter_map(|&id| self.structures.body(id))
                 .collect();
-            tank.follow(&self.simulation, &Vec::from_iter(bodies));
+            let bodies = Vec::from_iter(bodies);
             let structures = &mut self.structures;
-            match tank.step(&mut self.simulation, |s| structures.step(s)) {
+            let (name, result) = if let Some(tank) = &mut self.tank {
+                tank.follow(&self.simulation, &bodies);
+                let result = tank.step(&mut self.simulation, |s| structures.step(s));
+                ("LIQUIDE", result)
+            } else if let Some(air) = &mut self.air {
+                air.follow(&self.simulation, &bodies);
+                let result = air.step(&mut self.simulation, |s| structures.step(s));
+                ("AIR", result)
+            } else {
+                unreachable!("l'un des deux existe")
+            };
+            match result {
                 Ok(report) => return Ok(report),
                 Err(water::Failure::Simulation(error)) => return Err(error),
                 Err(water::Failure::Liquid(error)) => {
-                    self.broken = Some(format!("LIQUIDE: {error:?}"));
+                    self.broken = Some(format!("{name}: {error:?}"));
                 }
             }
         }
@@ -1494,6 +1529,9 @@ impl Scene {
             fragments.insert(water::WATER_MESH, surface);
             extras.extend(drawn);
         }
+        if let Some(air) = &self.air {
+            extras.extend(air.drawn());
+        }
         View {
             parts,
             extras,
@@ -1706,6 +1744,38 @@ mod tests {
     fn run(scene: &mut Scene, steps: u32) {
         for _ in 0..steps {
             scene.step().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_air_rises_carries_the_balloon_and_pushes_the_ball() {
+        let mut scene = Scene::new(Kind::Air).unwrap();
+        let ids: Vec<PartId> = scene.objects.keys().copied().collect();
+        let at = |scene: &Scene, k: usize| scene.placed(ids[k]).unwrap().0;
+        let start = [0, 1, 2].map(|k| at(&scene, k));
+        run(&mut scene, 480);
+        assert_eq!(scene.take_broken(), None);
+        let [balloon, ball, cube] = [0, 1, 2].map(|k| at(&scene, k) - start[k]);
+        let air = scene.air.as_ref().unwrap();
+        let hottest = (air.flow().temperature().unwrap().iter()).fold(0.0, |m: f64, t| m.max(*t));
+        println!(
+            "ballon {balloon:.2}, balle {ball:.2}, cube {cube:.4}, air à {hottest:.0} K, grain à {:.2} m",
+            air.highest_grain()
+        );
+        assert_eq!(air.flow().bodies().len(), 3);
+        assert!(balloon.z > 0.3 && ball.x > 0.1 && cube.length() < 0.01);
+        assert!(air.highest_grain() > 0.8 && hottest > 300.0);
+    }
+
+    #[test]
+    #[ignore = "mesure de performance, à lancer en --release"]
+    fn probe_air_cost() {
+        for fine in [false, true] {
+            let mut scene = Scene::new(Kind::Air).unwrap();
+            scene.air = Some(Air::new(fine));
+            let start = std::time::Instant::now();
+            run(&mut scene, 360);
+            println!("fin {fine} : 3 s en {:.2} s", start.elapsed().as_secs_f64());
         }
     }
 

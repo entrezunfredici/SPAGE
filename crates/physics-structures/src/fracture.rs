@@ -390,7 +390,7 @@ pub(crate) fn shatter(halves: &[Half]) -> Vec<Half> {
 }
 
 /// Étendue d'une boîte le long de `normal`.
-fn along(normal: DVec3, low: DVec3, high: DVec3) -> (f64, f64) {
+pub(crate) fn along(normal: DVec3, low: DVec3, high: DVec3) -> (f64, f64) {
     let (a, b) = (normal * low, normal * high);
     (a.min(b).element_sum(), a.max(b).element_sum())
 }

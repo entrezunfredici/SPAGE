@@ -59,16 +59,16 @@ impl Tension {
 
 /// Réponse d'un corps à la pression.
 #[derive(Debug, Clone)]
-struct Reaction {
+pub(crate) struct Reaction {
     /// Inconnues bordant le corps, et leur effort pour une pression unité.
-    borders: Vec<(usize, [DVec3; 2])>,
-    body: Body,
+    pub(crate) borders: Vec<(usize, [DVec3; 2])>,
+    pub(crate) body: Body,
     /// Impulsion par unité de potentiel : masse de liquide d'une maille.
-    mass: f64,
+    pub(crate) mass: f64,
 }
 
 impl Reaction {
-    fn impulse(&self, potential: impl Fn(usize) -> f64) -> [DVec3; 2] {
+    pub(crate) fn impulse(&self, potential: impl Fn(usize) -> f64) -> [DVec3; 2] {
         let mut sum = [DVec3::ZERO; 2];
         for (k, [along, turn]) in &self.borders {
             let push = self.mass * potential(*k);
@@ -76,6 +76,17 @@ impl Reaction {
             sum[1] += *turn * push;
         }
         sum
+    }
+
+    /// Ajoute à `product` le débit que le corps, poussé par le potentiel `x`, fait
+    /// entrer dans les mailles.
+    pub(crate) fn react(&self, x: &[f64], product: &mut [f64]) {
+        let mut moved = self.body.clone();
+        (moved.velocity, moved.angular_velocity) = (DVec3::ZERO, DVec3::ZERO);
+        moved.push(self.impulse(|k| x[k]));
+        for (k, [along, turn]) in &self.borders {
+            product[*k] += along.dot(moved.velocity) + turn.dot(moved.angular_velocity);
+        }
     }
 }
 
@@ -222,13 +233,7 @@ impl Pressure {
     /// Ajoute à `product` l'effet de la réaction des corps au potentiel `x`.
     fn react(&self, x: &[f64], product: &mut [f64]) {
         for reaction in &self.bodies {
-            let impulse = reaction.impulse(|k| x[k]);
-            let mut moved = reaction.body.clone();
-            (moved.velocity, moved.angular_velocity) = (DVec3::ZERO, DVec3::ZERO);
-            moved.push(impulse);
-            for (k, [along, turn]) in &reaction.borders {
-                product[*k] += along.dot(moved.velocity) + turn.dot(moved.angular_velocity);
-            }
+            reaction.react(x, product);
         }
     }
 

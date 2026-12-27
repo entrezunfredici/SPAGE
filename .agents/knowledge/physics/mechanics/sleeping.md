@@ -6,15 +6,15 @@
 
 ## Ce qui est conservé
 
-Position et orientation, vitesses mises à zéro, et les **impulsions de contact** du pas d'endormissement, redonnées à chaque pas. Les efforts dans les structures voient donc toujours le poids des corps endormis, et leurs taux de travail ne sont pas recalculés. Les structures ne reclassent pas non plus leurs contacts : les appuis lissés restent ceux de l'endormissement, où ils avaient convergé pendant la durée d'immobilité, et reprennent au réveil.
+Position et orientation, vitesses mises à zéro, et les **impulsions de contact** du pas d'endormissement, redonnées à chaque pas comme des appuis. Les efforts dans les structures voient donc toujours le poids des corps endormis, et leurs taux de travail ne sont pas recalculés. Les structures ne reclassent pas non plus leurs contacts : les appuis lissés restent ceux de l'endormissement, où ils avaient convergé pendant la durée d'immobilité, et reprennent au réveil.
 
 ## Endormissement
 
 Les corps éveillés qui se touchent (à moins de `5 mm`) forment un groupe. Le groupe s'endort quand **chaque** membre :
 
 1. n'a ni dépassé `0.02 m/s` (rotation comprise, au point le plus éloigné), ni bougé de plus de `1 mm`, pendant `0.5 s` ;
-2. a reçu une impulsion de contact, et aucun choc, pendant le pas ;
-3. a son centre de masse au moins `1 mm` à l'intérieur du polygone de ses points de contact, vus à la verticale (direction de l'impulsion reçue). Refusé, le groupe est réexaminé `0.5 s` plus tard.
+2. a reçu une impulsion de contact, et aucun choc, pendant le pas. Un choc entre deux corps immobiles depuis `1 s` (ou avec le décor) ne compte pas : dans une haute pile, les appuis laissent un reste de vitesse que la détection continue rattrape à chaque pas comme un choc ;
+3. a son centre de masse au moins `1 mm` à l'intérieur du polygone de ses points de contact, vus à la verticale : direction opposée à la force des champs et des modèles, que les contacts équilibrent chez un corps immobile (l'impulsion reçue si cette force est nulle). La somme calculée des contacts, mal convergée, penchait de 2° dans une pile de 100 m, assez pour refuser à tort une tranche de 34 m. Refusé, le groupe est réexaminé `0.5 s` plus tard.
 
 La condition 3 écarte un corps posé au ras d'un appui, qui bascule d'abord très lentement. Sans elle, ce cas restait figé en l'air.
 

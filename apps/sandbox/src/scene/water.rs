@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use engine_core::{BodyId, Cuboid, DQuat, DVec3, Shape, Simulation, SimulationError};
-use physics_coupling::{CouplingError, Floating};
-use physics_fluids::{Boundary, FreeSurfaceFlow, Grid};
+use physics_coupling::{CouplingError, Floating, Medium};
+use physics_fluids::{Body, Boundary, FluidError, FreeSurfaceFlow, Grid};
 
 use super::{Drawn, GRAVITY, Mesh, Visual};
 use crate::mesh::Vertex;
@@ -129,35 +129,9 @@ impl Tank {
     /// les autres. Le liquide ne voit que les boules, capsules, cylindres, pavés et
     /// leurs assemblages.
     pub fn follow(&mut self, simulation: &Simulation, candidates: &[BodyId]) {
-        let gone: Vec<BodyId> = self
-            .floating
-            .bodies()
-            .iter()
-            .copied()
-            .filter(|id| !candidates.contains(id) || !self.reaches(simulation, *id))
-            .collect();
-        for id in gone {
-            self.floating.detach(id);
-        }
-        for &id in candidates {
-            if !self.floating.bodies().contains(&id) && self.reaches(simulation, id) {
-                // Refusé : une forme que le liquide ne connaît pas.
-                let _ = self.floating.attach(simulation, id);
-            }
-        }
-    }
-
-    /// Vrai si la boîte du corps touche le bassin.
-    fn reaches(&self, simulation: &Simulation, id: BodyId) -> bool {
-        let (Some(particle), Some(shape)) = (simulation.body(id), simulation.shape(id)) else {
-            return false;
-        };
-        let turn = simulation
-            .rotation(id)
-            .map_or(DQuat::IDENTITY, |r| r.orientation);
-        let (low, high) = super::bounds(&*shape, particle.position().0, turn);
         let origin = self.floating.origin();
-        low.cmplt(origin + SIZE).all() && high.cmpgt(origin).all()
+        let area = (origin, origin + SIZE);
+        follow(&mut self.floating, simulation, candidates, area, Ok);
     }
 
     /// Les vitres et la surface de l'eau, puis le maillage de celle-ci.
@@ -208,6 +182,41 @@ impl Tank {
     pub fn count(&self) -> usize {
         self.floating.bodies().len()
     }
+}
+
+/// Plonge les corps de `candidates` dont la boîte touche `area`, et oublie les autres ;
+/// `prepare` complète ceux qui entrent.
+pub fn follow<F: Medium>(
+    floating: &mut Floating<F>,
+    simulation: &Simulation,
+    candidates: &[BodyId],
+    area: (DVec3, DVec3),
+    prepare: impl Fn(Body) -> Result<Body, FluidError>,
+) {
+    let gone: Vec<BodyId> = (floating.bodies().iter().copied())
+        .filter(|id| !candidates.contains(id) || !reaches(area, simulation, *id))
+        .collect();
+    for id in gone {
+        floating.detach(id);
+    }
+    for &id in candidates {
+        if !floating.bodies().contains(&id) && reaches(area, simulation, id) {
+            // Refusé : une forme que le fluide ne connaît pas.
+            let _ = floating.attach_as(simulation, id, &prepare);
+        }
+    }
+}
+
+/// Vrai si la boîte du corps touche `area`.
+fn reaches(area: (DVec3, DVec3), simulation: &Simulation, id: BodyId) -> bool {
+    let (Some(particle), Some(shape)) = (simulation.body(id), simulation.shape(id)) else {
+        return false;
+    };
+    let turn = simulation
+        .rotation(id)
+        .map_or(DQuat::IDENTITY, |r| r.orientation);
+    let (low, high) = super::bounds(&*shape, particle.position().0, turn);
+    low.cmplt(area.1).all() && high.cmpgt(area.0).all()
 }
 
 /// Collision des vitres.

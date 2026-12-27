@@ -41,7 +41,9 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | F2 Surface libre (fait en local, [ADR 0030](../design/adr/0030-volume-of-fluid-for-free-surfaces.md)) | Vagues et surface déformable | Cas publié avec mesures ; conservation de la masse |
 | F3 Couplage (fait en local, [ADR 0031](../design/adr/0031-coupled-pressure-for-floating-bodies.md)) | Action réciproque entre fluide et corps | Oscillation d'une sphère flottante comparée aux mesures de Kramer et al. (2021) |
 | F4 Paliers Optimix | Choix du niveau de modèle et raccords | Écart avec SimulMax sous un seuil fixé ; gain mesuré |
-| F5 Gaz (mis de côté, la traînée dans un gaz est faite) | Écoulement d'un gaz ; air lent avec chaleur ou gaz compressible, à décider | À fixer après lecture des sources |
+| F5 Air lent avec chaleur (fait en local, [ADR 0034](../design/adr/0034-slow-warm-air.md)) | Convection naturelle dans une boîte pleine d'air | Seuil de convection et cavité de de Vahl Davis (1983) |
+| F6 Objets dans l'air et grands écarts de température (fait en local, [ADR 0035](../design/adr/0035-expanding-gas-and-bodies-in-air.md)) | Air et corps qui agissent l'un sur l'autre, gaz qui se dilate | Le Quéré et al. (2005), ten Cate et al. (2002), panache mesuré |
+| F7 Suite des gaz (à décider) | Feu, gaz compressible | À fixer après lecture des sources |
 
 ## Matière transformable
 
@@ -85,6 +87,6 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 
 ## Prochaine action
 
-Les jalons V0.0 à V0.5 sont terminés (V0.2 à V0.5 vérifiées en local, pas encore toutes en intégration continue ; l'essai à la main de la casse par l'auteur reste à faire). Ordre fixé par le responsable les 25 et 26 décembre 2026 : liquides (F1 à F3, viscosité et tension de surface, faits en local), puis les gaz (jalon à définir : méthode, cas de validation), enfin les états de la matière (M3). M1 est en cours de validation. Voir l'[état actuel](current-state.md).
+Les jalons V0.0 à V0.5 sont terminés (V0.2 à V0.5 vérifiées en local, pas encore toutes en intégration continue ; l'essai à la main de la casse par l'auteur reste à faire). Ordre fixé par le responsable les 25 et 26 décembre 2026 : liquides (F1 à F3, viscosité et tension de surface, faits en local), puis les gaz (air lent, grands écarts et objets dans l'air faits en local ; suite à décider, F7), enfin les états de la matière (M3). M1 est en cours de validation. Voir l'[état actuel](current-state.md).
 
 Les étapes détaillées sont dans la [boucle de simulation](../design/simulation-loop.md) et les [cas de référence](../validation/reference-cases.md). La présentation des phases figure dans le [README](../../README.md).

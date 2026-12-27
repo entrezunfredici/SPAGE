@@ -855,3 +855,37 @@ fn a_held_beam_still_breaks_whatever_the_limit() {
     assert!(free > 0, "la poutre tient");
     assert!(broken(Some(1)) > 0, "la limite a empêché la rupture");
 }
+
+/// Bloc d'acier de 31 t lâché de `drop` sur une dalle de béton de 2 × 1 × 0,1 m
+/// de même emprise, posée sur des blocs de granite `(centre, demi-longueur)`.
+/// Rend le nombre de dalles et de morceaux fendus.
+fn pressed_slab(blocks: &[(f64, f64)], drop: f64) -> usize {
+    let mut world = World::new();
+    for &(x, half) in blocks {
+        world.block(
+            DVec3::new(x, 0.0, 0.201),
+            DVec3::new(half, 0.5, 0.2),
+            "GRANITE",
+            Fixing::Resting,
+        );
+    }
+    let slab = DVec3::new(1.0, 0.5, 0.05);
+    world.block(DVec3::new(0.0, 0.0, 0.452), slab, "BETON", Fixing::Resting);
+    world.run(60);
+    world.block(
+        DVec3::new(0.0, 0.0, 1.503 + drop),
+        DVec3::new(1.0, 0.5, 1.0),
+        "ACIER",
+        Fixing::Resting,
+    );
+    world.run(30);
+    world.fractures.len()
+}
+
+#[test]
+fn a_slab_under_a_full_load_holds_on_a_flat_base_and_breaks_across_a_gap() {
+    // Serrée entre deux faces, 0,15 MPa de compression ; entre deux murs, elle
+    // fléchit, même sous une charge qui la couvre entièrement.
+    assert_eq!(pressed_slab(&[(0.0, 1.0)], 0.02), 0);
+    assert!(pressed_slab(&[(-0.8, 0.2), (0.8, 0.2)], 0.02) > 0);
+}

@@ -20,11 +20,14 @@ use crate::{BodyId, Shape};
 
 /// Vitesse sous laquelle un corps peut s'endormir, en m/s (rotation comprise,
 /// ramenée au point le plus éloigné).
-const SPEED: f64 = 0.02;
+pub(crate) const SPEED: f64 = 0.02;
 /// Déplacement toléré pendant toute la durée d'observation, en m.
 const DRIFT: f64 = 1e-3;
 /// Durée d'immobilité avant le sommeil, en s.
 const TIME: f64 = 0.5;
+/// Durée d'immobilité au-delà de laquelle un choc entre deux corps immobiles ne
+/// les empêche plus de dormir, en s : voir [`Sleeping::settle`].
+const CALM: f64 = 2.0 * TIME;
 /// Distance sous laquelle deux corps se touchent pour le sommeil, en m.
 const MARGIN: f64 = 5e-3;
 /// Le centre de masse doit être au moins à cette distance à l'intérieur du
@@ -77,6 +80,9 @@ pub(crate) struct Awake {
     pub(crate) body: Placed,
     pub(crate) velocity: DVec3,
     pub(crate) angular: DVec3,
+    /// Force des champs et des modèles, hors contacts, en N. Lue seulement pour un
+    /// corps immobile.
+    pub(crate) force: DVec3,
     /// Faux pour un corps qui ne doit pas dormir.
     pub(crate) may_sleep: bool,
 }
@@ -166,23 +172,28 @@ impl<'a> Near<'a> {
 }
 
 /// Vrai si le corps est tenu autour de son centre : vus à la verticale, les
-/// points où il touche quelque chose l'encadrent. La verticale est celle des
-/// forces de contact qu'il a reçues pendant le pas.
+/// points où il touche quelque chose l'encadrent. La verticale est opposée à
+/// `force`, que les contacts équilibrent exactement chez un corps immobile. Leur
+/// somme calculée, elle, peut pencher : dans une haute pile mal convergée, un
+/// écart de 2° déplaçait de 50 cm le centre d'une pièce de 34 m.
 ///
 /// Écarte un corps posé au ras d'un appui, qui peut encore basculer. Les
 /// contacts de côté et du dessus comptent : un débris coincé est bien tenu.
 ///
-/// `total` : somme des impulsions de contact reçues par le corps.
+/// `total` : somme des impulsions de contact reçues par le corps, qui donne la
+/// verticale si rien d'autre n'agit sur lui.
 fn balanced<'a>(
     body: &Placed,
     bounds: Bounds,
     around: impl Iterator<Item = Near<'a>>,
-    total: DVec3,
+    (force, total): (DVec3, DVec3),
     gaps: &mut Gaps,
 ) -> bool {
-    let Some(up) = total.try_normalize() else {
+    // Sans contact qui le porte, il n'est pas tenu.
+    let Some(held) = total.try_normalize() else {
         return false;
     };
+    let up = (-force).try_normalize().unwrap_or(held);
     let reach = inflate(bounds, MARGIN);
     let mut points = Vec::new();
     for other in around {
@@ -593,10 +604,20 @@ impl Sleeping {
         // Un corps s'appuie sur quelque chose et n'a subi aucun choc.
         let mut supported = BTreeSet::new();
         let mut struck = BTreeSet::new();
+        // Dans une pile, les appuis laissent un reste de vitesse que la détection
+        // continue rattrape comme un choc, à chaque pas. Entre deux corps
+        // immobiles depuis longtemps, ce n'en est pas un.
+        let moving: BTreeSet<BodyId> = awake
+            .iter()
+            .map(|item| item.body.id)
+            .filter(|id| self.still.get(id).is_none_or(|still| still.time < CALM))
+            .collect();
         for impulse in impulses {
-            for id in [impulse.body, impulse.other.0] {
+            let ends = [impulse.body, impulse.other.0];
+            let shock = impulse.impact && ends.iter().any(|id| moving.contains(id));
+            for id in ends {
                 supported.insert(id);
-                if impulse.impact {
+                if shock {
                     struck.insert(id);
                 }
             }
@@ -708,7 +729,13 @@ impl Sleeping {
                     .get(&awake[i].body.id)
                     .copied()
                     .unwrap_or(DVec3::ZERO);
-                balanced(&awake[i].body, bounds[i], around, total, gaps)
+                balanced(
+                    &awake[i].body,
+                    bounds[i],
+                    around,
+                    (awake[i].force, total),
+                    gaps,
+                )
             };
             let stable = whole && group.iter().all(|&i| balanced_of(i, gaps));
             // Sommeil partiel : les corps immobiles, en équilibre, dont tous les
@@ -803,10 +830,15 @@ impl Sleeping {
             if !stable {
                 // Inutile de reposer la question au pas suivant.
                 let frozen: BTreeSet<usize> = part.iter().copied().collect();
+                // Un choc peut encore se révéler sans objet, jusqu'à [`CALM`].
+                let pending = group
+                    .iter()
+                    .any(|&i| ready[i] && struck.contains(&awake[i].body.id));
                 for &i in &group {
                     if ready[i]
                         && !frozen.contains(&i)
                         && let Some(still) = self.still.get_mut(&awake[i].body.id)
+                        && (!pending || still.time >= CALM)
                     {
                         still.time = 0.0;
                     }
@@ -874,7 +906,12 @@ impl Sleeping {
                 })
             })
             .collect();
-        for impulse in impulses {
+        // Gardées comme des appuis : redonné à chaque pas, un choc serait sans fin.
+        let resting = impulses.iter().map(|&impulse| ContactImpulse {
+            impact: false,
+            ..impulse
+        });
+        for impulse in resting {
             let a = owner.get(&impulse.body).copied();
             let b = owner.get(&impulse.other.0).copied();
             if let Some(a) = a {
@@ -885,13 +922,13 @@ impl Sleeping {
                             load.outsiders.push(impulse.other.0);
                         }
                     }
-                    _ => kept[a].push(*impulse),
+                    _ => kept[a].push(impulse),
                 }
             }
             if let Some(b) = b.filter(|&b| Some(b) != a)
                 && !(loads[b].is_some() && left.contains(&impulse.body))
             {
-                kept[b].push(*impulse);
+                kept[b].push(impulse);
             }
         }
         if !done.is_empty() {
@@ -918,5 +955,80 @@ impl Sleeping {
             );
         }
         asleep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cuboid, Plane};
+
+    const H: f64 = 0.01;
+
+    fn solid(rank: usize, shape: Arc<dyn Shape>, height: f64) -> Placed {
+        Placed {
+            id: BodyId::from_index(rank),
+            collider: Collider::new(shape, 0.0).unwrap(),
+            position: DVec3::Z * height,
+            orientation: DQuat::IDENTITY,
+        }
+    }
+
+    /// Colonne de 1 × 1 × 40 m, immobile sur le sol, qui reçoit à chaque pas ce
+    /// contact ; `striker` : vitesse d'un second corps, qui la frappe. Retourne
+    /// l'instant où elle s'endort, sur 3 s.
+    fn sleeps_at(impulse: DVec3, impact: bool, striker: Option<f64>) -> Option<f64> {
+        let floor = solid(9, Arc::new(Plane::new(DVec3::Z).unwrap()), 0.0);
+        let item = |body, velocity| Awake {
+            body,
+            velocity,
+            angular: DVec3::ZERO,
+            force: DVec3::NEG_Z * 100.0,
+            may_sleep: true,
+        };
+        let column = Cuboid::new(DVec3::new(0.5, 0.5, 20.0)).unwrap();
+        let mut awake = vec![item(solid(0, Arc::new(column), 20.0), DVec3::ZERO)];
+        if let Some(speed) = striker {
+            let ball = Cuboid::new(DVec3::splat(0.1)).unwrap();
+            awake.push(item(solid(1, Arc::new(ball), 41.0), DVec3::Z * speed));
+        }
+        let contact = ContactImpulse {
+            body: awake[0].body.id,
+            part: 0,
+            other: (
+                awake
+                    .last()
+                    .filter(|_| striker.is_some())
+                    .map_or(floor.id, |a| a.body.id),
+                0,
+            ),
+            point: DVec3::ZERO,
+            impulse,
+            impact,
+        };
+        let mut sleeping = Sleeping::default();
+        let (mut cache, mut gaps) = (Cache::default(), Gaps::default());
+        let fixed = [floor];
+        (1..=300).find_map(|step| {
+            let found = sleeping.settle(&awake, &fixed, &[contact], H, &mut cache, &mut gaps);
+            let slept = found.contains(&contact.body);
+            assert!(!slept || sleeping.impulses().iter().all(|kept| !kept.impact));
+            slept.then(|| f64::from(step) * H)
+        })
+    }
+
+    #[test]
+    fn a_motionless_body_sleeps_despite_endless_false_shocks() {
+        assert!((sleeps_at(DVec3::Z, false, None).unwrap() - TIME).abs() <= 2.0 * H);
+        assert!((sleeps_at(DVec3::Z, true, None).unwrap() - CALM).abs() <= 2.0 * H);
+        // Un corps qui bouge encore donne de vrais chocs.
+        assert_eq!(sleeps_at(DVec3::Z, true, Some(1.0)), None);
+    }
+
+    #[test]
+    fn balance_is_judged_along_the_weight_and_not_a_skewed_contact_sum() {
+        // 3 % de travers : 60 cm à mi-hauteur, au-delà du bord à 50 cm.
+        let skewed = DVec3::new(0.03, 0.0, 1.0);
+        assert!(sleeps_at(skewed, false, None).is_some());
     }
 }

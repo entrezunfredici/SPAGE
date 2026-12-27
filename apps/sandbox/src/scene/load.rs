@@ -586,3 +586,121 @@ fn building_collapse() {
     assert!(created <= GAIN * fastest, "{created} J créés en un pas");
     assert!(deepest <= OVERLAP, "recouvrement de {deepest} m");
 }
+
+/// Cube de tungstène de côté `side` lâché de `drop` sur une pointe, au pied d'un
+/// pilier de 100 m ancré au sol : partie jouée par le responsable le 26 décembre
+/// 2026, matières supposées (`stone` : le pilier et la pointe).
+fn pillar(stone: &str, drop: f64, side: f64, precision: u8) -> Scene {
+    let mut scene = empty();
+    scene.set_precision(Precision::new(precision));
+    let mut place = |form: Form, size: DVec3, at: DVec3| {
+        let brush = Brush {
+            form,
+            sides: 4,
+            material: material(stone),
+            size,
+            snap: false,
+            ..Brush::default()
+        };
+        let mut pending = scene.pending(brush, brush.model().unwrap(), at);
+        for contact in &mut pending.contacts {
+            if contact.lead == Support::Ground {
+                contact.set(Fixing::Anchor);
+            }
+        }
+        scene.confirm(pending).unwrap();
+    };
+    place(
+        Form::Cylinder,
+        DVec3::new(1.2, 1.2, 100.0),
+        DVec3::new(0.0, 6.0, 50.0005),
+    );
+    place(
+        Form::Pyramid,
+        DVec3::new(1.0, 1.0, 1.5),
+        DVec3::new(0.0, 4.0, 0.7505),
+    );
+    run(&mut scene, 120);
+    assert_eq!(
+        scene.objects.values().filter(|o| o.brush.is_some()).count(),
+        2,
+        "le pilier intact s'est cassé"
+    );
+    let heavy = material("TUNGSTENE");
+    let model = model(Form::Block, DVec3::splat(side), 6).unwrap();
+    let spawn = Spawn {
+        position: DVec3::new(0.0, 4.0, 1.6 + drop + 0.5 * side),
+        orientation: DQuat::IDENTITY,
+        velocity: DVec3::ZERO,
+        mass: heavy.density * model.volume,
+        model,
+        color: heavy.color,
+        material: heavy,
+        brush: None,
+    };
+    scene.add(spawn, &[]).unwrap();
+    scene
+}
+
+#[test]
+fn the_slices_of_a_broken_pillar_stop_breaking() {
+    // Les tranches restent empilées. Le solveur ne garde que quelques points
+    // d'appui par face : sans la règle des pièces serrées, il tordait des
+    // plaques immobiles, qui se débitaient sans fin (plus de 100 pièces ici).
+    let mut scene = pillar("BETON", 10.0, 1.8, 3);
+    for _ in 0..42 {
+        run(&mut scene, 10);
+        assert!(scene.len() <= 40, "{} pièces", scene.len());
+    }
+    assert!(scene.len() > 3, "le pilier n'a pas été touché");
+    // Immobile, la pile s'endort malgré le reste de vitesse que laissent les
+    // appuis d'une colonne de 100 m, pris à chaque pas pour un choc.
+    run(&mut scene, 360);
+    let (asleep, all) = (
+        scene.simulation.sleeping_bodies(),
+        scene.simulation.bodies().count(),
+    );
+    assert!(2 * asleep > all, "{asleep} endormis sur {all}");
+}
+
+/// Coût de la chute du cube au pied du pilier, voir [`pillar`].
+/// `MATIERE=<nom>` (pilier et pointe, `BETON` par défaut), `HAUT=<m>` (chute, 10
+/// par défaut), `CUBE=<m>` (1,8 par défaut), `CRAN=<n>` (précision, 3 par défaut),
+/// `CALCUL=<s>` : durée de calcul au bout de laquelle la mesure s'arrête (45).
+///
+/// ```sh
+/// cargo test --release -p sandbox pillar_cost -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "mesure de performance, à lancer seule et en --release"]
+fn pillar_cost() {
+    let read = |name: &str, default: f64| -> f64 {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let stone = std::env::var("MATIERE").unwrap_or_else(|_| "BETON".into());
+    let precision = read("CRAN", 3.0) as u8;
+    let mut scene = pillar(&stone, read("HAUT", 10.0), read("CUBE", 1.8), precision);
+    println!("| Temps (s) | Pièces | Pas moyen (ms) | Pire pas | Recouvrement (m) |");
+    println!("|---|---|---|---|---|");
+    let (begun, allowed) = (Instant::now(), read("CALCUL", 45.0));
+    for quarter in 1..=32 {
+        if begun.elapsed().as_secs_f64() > allowed {
+            break;
+        }
+        let (mut total, mut worst) = (0.0, 0.0_f64);
+        for _ in 0..QUARTER {
+            let clock = Instant::now();
+            scene.step().unwrap();
+            let time = 1e3 * clock.elapsed().as_secs_f64();
+            (total, worst) = (total + time, worst.max(time));
+        }
+        println!(
+            "| {:.2} | {} | {:.2} | {worst:.0} | {:.1e} | {}",
+            0.25 * f64::from(quarter),
+            scene.len(),
+            total / QUARTER as f64,
+            overlap(&scene),
+            scene.take_broken().unwrap_or_default(),
+        );
+    }
+}

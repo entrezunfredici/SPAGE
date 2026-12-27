@@ -35,7 +35,7 @@ use camera::Camera;
 use scene::{Kind, Scene, TIME_STEP};
 
 const USAGE: &str = "\
-Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave] [options]
+Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air] [options]
 
 La fenêtre s'ouvre sur le choix du mode : jeu ou laboratoire.
 
@@ -63,7 +63,7 @@ Commandes dans la fenêtre :
   V               corps physique (pousse) ou caméra libre (traverse)
   L               lumière en direct : ombres et reflets calculés, ou affichage
                   ordinaire
-  1 2 3 4 5 6 7   scènes mur, tour, formes, chantier, mou, eau, lave
+  1 2 3 4 5 6 7 8 scènes mur, tour, formes, chantier, mou, eau, lave, air
   Retour / P / H  recommencer / pause / aide
 
 Options :
@@ -117,6 +117,10 @@ fn main() -> ExitCode {
             }
             "lave" => {
                 kind = Kind::Lava;
+                true
+            }
+            "air" => {
+                kind = Kind::Air;
                 true
             }
             "--screenshot" => {

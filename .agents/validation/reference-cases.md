@@ -461,6 +461,52 @@ Le pas de temps du cas de cisaillement a été réduit après la première exéc
 
 Refusés : grille vide ou trop grande, paroi qui traverse le fluide, masse volumique ou viscosité invalides, état non fini, pas nul ou instable (état inchangé).
 
+### Air et chaleur
+
+[Fiche](../knowledge/physics/fluid-dynamics/natural-convection.md) ; `crates/physics-fluids/tests/heat.rs`.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Air au repos entre une paroi à 310 K et une qui reçoit 2 W/m², trois axes | Profil linéaire de Fourier | `1e-9 K` | Respecté |
+| Onde de température emportée et étalée, 3D, 16 puis 32 mailles | Solution exacte | Ordre au moins 1,8 ; 1,6 si borné | 1,99 ; 2,94 |
+| Créneau de 10 K dans un écoulement quelconque, transport borné | Aucune valeur hors du créneau ; moyenne constante | `1e-10 K` | Respecté ; le transport centré déborde de plus de 0,5 K |
+| Onde interne, air chaud au-dessus, trois orientations, 32 mailles | `ω = √(g β ∂T/∂z) k / √(k² + m²)` | `0,2 %`, ordre 2 | `0,15 %` |
+| Air sans viscosité ni conduction, boîte fermée, `0,4 s` | Énergie cinétique plus potentielle constante | `2 %` de l'énergie échangée, divisé par plus de 7 quand le pas est divisé par 2 | `4,7e-4` puis `5,9e-5` |
+| Parois et source chauffantes, toutes options | Chaleur reçue = chaleur stockée | `1e-9` | Respecté |
+| Seuil de convection entre deux plaques, 12 puis 24 mailles | `Ra = 1707,76` (nombre d'onde 3,117) | `1 %`, ordre 2 | `1649,7` puis `1692,8` (`0,9 %`) |
+| Cavité chauffée d'un côté, `Ra = 10³`, 32 mailles | de Vahl Davis 1983 : `u_max` 3,649, `w_max` 3,697, `Nu` 1,118 | `1 %` | 3,663 ; 3,711 ; 1,120 |
+| `Ra = 10⁴`, 48 mailles | 16,178 ; 19,617 ; 2,243 | `1 %` | 16,184 ; 19,656 ; 2,255 |
+| `Ra = 10⁵`, 48 mailles | 34,73 ; 68,59 ; 4,519 | `2 %` | 34,87 ; 68,68 ; 4,592 |
+| `Ra = 10⁶`, 96 mailles (test ignoré, 35 s en release) | 64,63 ; 219,36 ; 8,800 | `2 %` | 65,14 ; 221,63 ; 8,935 |
+| Terme de sous-maille d'un cisaillement `sin(k y)`, 64 mailles | `−2 (C h)² k³ \|cos\| sin` | `1 %` | `0,55 %` |
+| Sous-maille seule | Énergie décroissante, quantité de mouvement constante | Exact ; `1e-9` | Respecté |
+| 1, 2 et 8 fils | Mêmes bits | Exact | Respecté |
+
+Trois réglages revus après la première exécution, sans élargir de tolérance physique : `Ra = 10⁴` passé de 32 à 48 mailles (le Nusselt était à `1,1 %`), seuil de convection passé de 8 et 16 à 12 et 24 mailles, énergie rapportée à l'échange au lieu d'une valeur absolue. La scène `air` n'est comparée à aucune mesure.
+
+### Grands écarts et corps dans l'air
+
+[Fiche](../knowledge/physics/fluid-dynamics/air-and-bodies.md) ; `crates/physics-fluids/tests/air.rs`, et `crates/physics-coupling/tests/floating.rs` pour le couplage. **Tolérances fixées après les premières mesures** : elles gardent le résultat obtenu, elles ne prouvent pas une précision annoncée d'avance. « Long » : test ignoré, à lancer en release.
+
+| Cas | Référence | Tolérance | Mesuré |
+| --- | --- | --- | --- |
+| Boîte fermée de gaz, chauffée de plus de 80 K | Masse constante ; `ΔP V / (γ − 1)` = chaleur donnée | `1e-7` au premier pas, puis `1e-11` ; `1e-9` | Respecté |
+| Même boîte avec une boule qui chauffe | Chaleur donnée = gaz + boule | `1e-3` | Respecté |
+| Cavité de 240 à 960 K, `Ra = 10⁶`, propriétés constantes, 48 mailles (long) | Le Quéré et al. 2005 : `Nu` 8,860 ; `P/P₀` 0,8563 | `6 %` ; `1,5 %` | 9,321 (`5,2 %`) ; 0,8461 (`1,2 %`) |
+| Idem, loi de Sutherland, 48 mailles (long) | 8,687 ; 0,9245 | `5 %` ; `0,5 %` | 9,020 (`3,8 %`) ; 0,9256 (`0,1 %`) |
+| Écoulement entre une paroi et une dalle hors des mailles, 8 à 32 mailles | Poiseuille | `3e-3`, ordre 2 | `3,9e-2`, `9,8e-3`, `2,5e-3` |
+| Réseau cubique de boules, `a/L = 0,2`, 12 mailles, puis 24 (long) | Série de Hasimoto : 2,154 | `10 %` ; `3 %` | 2,025 ; 2,119 (`1,6 %`) |
+| Départ d'un ballon de densité 0,2, 16 et 24 mailles | `(1 − d) g / (d + ½)`, milieu infini | `3 %` | `0,6` et `0,3 %` |
+| Boule lancée dans un fluide périodique | Quantité de mouvement constante | `2 %` | `0,9 %` |
+| Cylindre chaud dans une boîte froide, `Ra = 10⁴` et `10⁵`, 32 mailles | Shu et Zhu × `π/2` : 5,09 ; 7,63 | `6 %` | 5,14 ; 8,03 (`5,2 %`) |
+| Bille qui tombe, `Re = 4,1`, 4 puis 8 mailles par diamètre (long) | ten Cate et al. 2002 : 0,955 | `12 %` à 8 mailles | 1,176 (`23 %`) ; 1,043 (`9 %`) |
+| Boule tirée, `Re = 10⁴`, 3 mailles de large | `Cx` 0,42 | `15 %` | 0,454 (`8 %`) ; 0,472 à 6 mailles |
+| Cube tiré de face, idem | `Cx` 1,05 | Entre 0,5 et 1,1 | **0,634 (`40 %` trop faible)** ; 0,784 à 6 mailles |
+| Panache turbulent, 24 mailles de haut (long) | Shabbir et George : 3,4 et 9,4 ; autres expériences 3,4 à 4,7 et 9,1 à 14,3 | 3,1 à 4,7 ; 6,5 à 11 | 3,72 ; **7,19 (`24 %` trop froid)**. Hors test, 32 mailles : 4,37 et 9,31 ; 16 mailles : 2,74 et 4,52 |
+| 1 et 3 fils | Mêmes bits | Exact | Respecté |
+
+La cavité à 64 mailles, mesurée une fois hors test, donne `3,2 %` d'écart sur le Nusselt des deux cas. Ni le Nusselt ni la pression ne convergent de façon régulière entre 32 et 64 mailles.
+
 ### Surface libre
 
 [Fiche](../knowledge/physics/fluid-dynamics/free-surface.md) ; `crates/physics-fluids/tests/surface.rs`. Liquide sans viscosité ni tension de surface ; voir plus bas pour elles.

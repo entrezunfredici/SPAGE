@@ -24,8 +24,8 @@ La pression équilibre aussi `g` : elle contient la pression hydrostatique.
 
 - Fluide newtonien, masse volumique et viscosité uniformes. Vitesse petite devant celle du son : ni choc, ni onde sonore.
 - **Le fluide remplit toute la boîte** : ni surface libre, ni vague ([F2](free-surface.md)), ni objet plongé ([F3](floating-bodies.md), avec surface libre seulement), ni entrée ou sortie de fluide.
-- Aucun modèle de turbulence. Une échelle plus petite que la maille n'est pas représentée ; rien n'avertit que le maillage est trop grossier.
-- Pas de température, donc pas de convection naturelle.
+- Aucun modèle de turbulence par défaut ; Smagorinsky en option ([fiche](natural-convection.md)). Une échelle plus petite que la maille n'est pas représentée ; rien n'avertit que le maillage est trop grossier.
+- Température en option : voir [air chauffé](natural-convection.md).
 - Grille régulière : une couche limite mince demande de raffiner partout.
 
 ## Conditions initiales et aux limites

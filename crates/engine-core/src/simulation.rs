@@ -12,7 +12,7 @@ const PIN_ROUNDS: usize = 6;
 use crate::memo::Gaps;
 use crate::quantities::{Acceleration, Energy, Force, Mass, Position, Time, Velocity};
 use crate::rotation::{Spin, world_inverse};
-use crate::sleep::{Awake, Mover, Placed, Sleeping, Woken};
+use crate::sleep::{Awake, Mover, Placed, SPEED, Sleeping, Woken};
 use crate::solver::Solid;
 use crate::world::World;
 use crate::{
@@ -1109,6 +1109,11 @@ impl Simulation {
                     },
                     velocity: body.particle.velocity().0,
                     angular: body.spin.map_or(DVec3::ZERO, |s| s.angular_velocity()),
+                    force: if body.particle.velocity().0.length() <= SPEED {
+                        self.pull(body)
+                    } else {
+                        DVec3::ZERO
+                    },
                     may_sleep: may_sleep
                         && self.loads[body.id.index()].is_empty()
                         && !self.is_pinned(body.id),
@@ -1711,6 +1716,20 @@ impl Simulation {
             .iter()
             .chain(&self.loads[id.index()])
             .map(Box::as_ref)
+    }
+
+    /// Force des champs et des modèles sur un corps dans l'état donné, en N.
+    fn pull(&self, body: &Next) -> DVec3 {
+        let shape = self.world.shape(body.id);
+        let state = BodyState {
+            particle: body.particle,
+            shape: shape.as_deref(),
+            orientation: body.spin.map_or(DQuat::IDENTITY, |s| s.orientation),
+            angular_velocity: body.spin.map_or(DVec3::ZERO, |s| s.angular_velocity()),
+        };
+        self.models(body.id)
+            .map(|model| model.force(&state, self.time()).0)
+            .sum()
     }
 
     /// `ΣF / (m + Σ m_a)` pour un état, après contrôle de la forme et des

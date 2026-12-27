@@ -1,4 +1,4 @@
-//! Corps d'une simulation dans un liquide à surface libre. Cas « Fluides » de
+//! Corps d'une simulation dans un liquide à surface libre ou dans l'air. Cas « Fluides » de
 //! `.agents/validation/reference-cases.md`.
 
 use std::{f64::consts::PI, sync::Arc};
@@ -7,7 +7,7 @@ use engine_core::quantities::{Acceleration, Mass, Position, Time, Velocity};
 use engine_core::{BodyId, Collider, DVec3, Particle, Plane, Simulation, Sphere};
 use physics_coupling::Floating;
 use physics_dynamics::UniformGravity;
-use physics_fluids::{Body, Boundary, FreeSurfaceFlow, Grid};
+use physics_fluids::{Body, Boundary, Flow, Fluid, FreeSurfaceFlow, Grid};
 
 const DOWN: DVec3 = DVec3::new(0.0, 0.0, -engine_core::EARTH_GRAVITY);
 const LEVEL: f64 = 0.43;
@@ -210,4 +210,37 @@ fn a_body_can_leave_a_tank_placed_elsewhere() {
     floating.advance(&mut simulation).unwrap();
     let fall = simulation.body(id).unwrap().velocity().0.z - speed;
     assert!((fall + 9.81 * STEP).abs() < 1e-3, "{fall}");
+}
+
+/// Boule posée sur le fond, dans une boîte d'air de 0,8 m : déplacement en 0,4 s.
+fn ball_in_air(density: f64, wind: f64) -> DVec3 {
+    let (_, mut simulation, id) = scene(density / 1000.0, RADIUS, STEP);
+    let start = simulation.body(id).unwrap().position().0;
+    let grid = Grid::new([16; 3], [0.05; 3], [Boundary::STILL; 3]).unwrap();
+    let air = Fluid::new(1.2, 1.8e-5).unwrap();
+    let mut flow = Flow::new(grid, air, DOWN, |_| DVec3::ZERO)
+        .and_then(|flow| flow.with_volume_error(1e-7))
+        .unwrap();
+    // Un ventilateur le long d'une paroi : partout, il ne ferait que monter la pression.
+    flow.set_force(|x| DVec3::X * if x.x < 0.15 && x.z < 0.4 { wind } else { 0.0 })
+        .unwrap();
+    let mut floating = Floating::new(flow).unwrap();
+    floating.attach(&simulation, id).unwrap();
+    for _ in 0..80 {
+        floating.advance(&mut simulation).unwrap();
+    }
+    assert!((floating.flow().time() - simulation.time().0).abs() < 1e-9);
+    simulation.body(id).unwrap().position().0 - start
+}
+
+#[test]
+fn air_lifts_a_balloon_and_blows_a_light_ball_but_not_a_heavy_one() {
+    // Sans traînée, un ballon de densité moitié monterait de `½ g t² / 2` : 0,39 m.
+    let balloon = ball_in_air(0.6, 0.0);
+    println!("ballon {balloon:.3}");
+    assert!(balloon.z > 0.1 && balloon.z < 0.4 && balloon.x.abs() < 1e-3);
+    let [light, heavy] = [3.0, 3000.0].map(|density| ball_in_air(density, 20.0));
+    println!("légère {light:.4}, lourde {heavy:.6}");
+    assert!(light.x > 5e-3 && light.z.abs() < 5e-3);
+    assert!(heavy.x > 0.0 && heavy.x < 0.01 * light.x);
 }

@@ -21,6 +21,24 @@ Le taux de travail est celui des formules ci-dessous, avec la **résistance du m
 
 **Confirmation sur le pas courant.** Les appuis sont lissés pour ne pas casser sur un tremblement du solveur, mais ce lissage retient quelques pas des forces disparues, et les replace là où la face touche maintenant : un gravat qui n'était plus pincé se fendait sous son propre poids. Une coupe n'est donc dépassée que si les appuis lissés **et** les contacts du seul pas courant la dépassent (le plus faible des deux taux, coupe par coupe ; les chocs comptent dans les deux). Choix propre au projet. Les liaisons n'ont pas cette confirmation.
 
+### Pièce serrée entre deux faces
+
+Le solveur ne garde que quelques points d'appui par face, différents d'une face à l'autre. Dans une pile immobile, ils tordaient (2 à 37 MPa) des plaques qui touchent leurs voisines partout, et chaque casse en préparait d'autres. Une coupe dépassée est donc rejugée quand la matière est **appuyée à plat sur deux faces opposées** de la pièce :
+
+- appui à plat : face contre face, inclinaison d'au plus `2 %` (tolérance du solveur pour reconnaître une face), ou sol rigide perpendiculaire à la gravité ;
+- coupe en long : appui continu, au moins sur l'épaisseur `e` de part et d'autre du plan ; coupe en travers : au moins `70 %` de la face. Une dalle entre deux murs n'est donc pas concernée.
+
+Soit `N` la poussée qui serre, `T` les poussées de côté (résultante de chaque face serrée, et chaque autre force séparément) et `l` la plus petite largeur :
+
+```text
+T e / N <= l / 6 et T <= 0,5 N   ni flexion, ni cisaillement, ni torsion : les appuis, déplacés
+                                 dans le tiers central, équilibrent T sans traction
+sinon                            flexion et torsion <= T/2 × (e, plus la largeur autour de
+                                 l'axe serré) ; cisaillement <= T
+```
+
+La compression ou la traction de la section n'est jamais réduite. Pour une coupe en long, le frottement des deux faces se compense sur place : il ne compte que pour `1,5 e / l`. Limites : une torsion réelle entre deux faces qui pivotent est ignorée ; la face d'une pièce ronde est comptée comme son rectangle englobant ; les morceaux d'un objet percé sont exclus. Le tiers central est un résultat classique de la résistance des matériaux, repris sans source consultée ; la règle et ses seuils sont propres au projet. **Module** : `bearing.rs`.
+
 ### Casse précise et adaptative
 
 Aux crans 4 et 5 de précision, des plans **fins** s'ajoutent aux plans ordinaires :

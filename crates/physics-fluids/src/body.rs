@@ -42,6 +42,12 @@ pub struct Body {
     pub(crate) received: [DVec3; 2],
     /// Impulsion de traînée reçue pendant le pas en cours.
     pub(crate) dragged: DVec3,
+    /// Capacité thermique, en J/K ; `None` : le corps isole.
+    pub(crate) capacity: Option<f64>,
+    /// Température, en K ; sans effet si le corps isole.
+    pub temperature: f64,
+    /// Chaleur reçue du fluide, en J.
+    pub(crate) warmed: f64,
 }
 
 impl Body {
@@ -92,6 +98,9 @@ impl Body {
             torque: DVec3::ZERO,
             dragged: DVec3::ZERO,
             received: [DVec3::ZERO; 2],
+            capacity: None,
+            temperature: 0.0,
+            warmed: 0.0,
         })
     }
 
@@ -118,6 +127,31 @@ impl Body {
         self
     }
 
+    /// Donne au corps une température (K), la même partout en lui, et une capacité
+    /// thermique (J/K), infinie pour le tenir à cette température. Valable s'il conduit
+    /// bien mieux la chaleur que l'air ne la lui apporte. Sans cet appel, il isole. Vu
+    /// par [`crate::Flow`] seulement.
+    pub fn with_heat(mut self, capacity: f64, temperature: f64) -> Result<Self, FluidError> {
+        if !(capacity > 0.0 && temperature.is_finite()) {
+            return Err(FluidError::InvalidInput(
+                "corps : capacité thermique strictement positive, température finie",
+            ));
+        }
+        self.capacity = Some(capacity);
+        self.temperature = temperature;
+        Ok(self)
+    }
+
+    /// Chaleur reçue du fluide pendant le dernier `advance`, en J.
+    pub fn heat_received(&self) -> f64 {
+        self.warmed
+    }
+
+    /// Volume, en m³.
+    pub fn volume(&self) -> f64 {
+        self.volume
+    }
+
     /// Masse, en kg.
     pub fn mass(&self) -> f64 {
         self.mass
@@ -141,7 +175,7 @@ impl Body {
     }
 
     /// Mailles qui peuvent être à moins de `margin` du corps.
-    fn cells_within(&self, grid: &Grid, margin: f64) -> Vec<usize> {
+    pub(crate) fn cells_within(&self, grid: &Grid, margin: f64) -> Vec<usize> {
         grid.around(self.position, self.extent + margin)
     }
 
@@ -161,7 +195,7 @@ impl Body {
     }
 
     /// Vitesse du corps au point `x`, le long de `axis`.
-    fn speed_at(&self, x: DVec3, axis: usize) -> f64 {
+    pub(crate) fn speed_at(&self, x: DVec3, axis: usize) -> f64 {
         (self.velocity + self.angular_velocity.cross(x - self.position))[axis]
     }
 
@@ -208,6 +242,31 @@ impl Body {
         ]);
     }
 
+    /// Rayon d'une boule centrée sur le corps et qui le contient, en m.
+    pub(crate) fn extent(&self) -> f64 {
+        self.extent
+    }
+
+    /// Reçoit la chaleur `heat` (J).
+    pub(crate) fn warm(&mut self, heat: f64) {
+        if let Some(capacity) = self.capacity {
+            self.temperature += heat / capacity;
+            self.warmed += heat;
+        }
+    }
+
+    /// Mélange les vitesses, la température et ce qui a été reçu avec l'état `start` : un
+    /// étage de Runge-Kutta.
+    pub(crate) fn blend(&mut self, start: &Self, first: f64, now: f64) {
+        self.velocity = first * start.velocity + now * self.velocity;
+        self.angular_velocity = first * start.angular_velocity + now * self.angular_velocity;
+        self.temperature = first * start.temperature + now * self.temperature;
+        self.warmed = first * start.warmed + now * self.warmed;
+        for (received, start) in self.received.iter_mut().zip(start.received) {
+            *received = first * start + now * *received;
+        }
+    }
+
     pub(crate) fn drift(&mut self, dt: f64) {
         self.position += self.velocity * dt;
         let turn = DQuat::from_scaled_axis(self.angular_velocity * dt);
@@ -221,6 +280,7 @@ impl Body {
             && self.angular_velocity.is_finite()
             && self.load.is_finite()
             && self.torque.is_finite()
+            && self.temperature.is_finite()
     }
 }
 
@@ -340,7 +400,7 @@ impl Surroundings {
 }
 
 /// Part du pavé de centre `x` et de côtés `size` occupée par `body`.
-fn covered(body: &Body, x: DVec3, size: DVec3, parts: [usize; 3]) -> f64 {
+pub(crate) fn covered(body: &Body, x: DVec3, size: DVec3, parts: [usize; 3]) -> f64 {
     let reach = 0.5 * size.length();
     if body.is_beyond(x, reach) {
         return 0.0;
@@ -376,7 +436,7 @@ pub(crate) struct Immersion {
     /// Part libre du volume entourant chaque face. Vide s'il n'y a pas de corps.
     open: Faces,
     /// Pour chaque corps, les faces qu'il couvre : axe, maille, part couverte.
-    covers: Vec<Vec<(usize, usize, f64)>>,
+    pub(crate) covers: Vec<Vec<(usize, usize, f64)>>,
 }
 
 impl Immersion {
@@ -413,6 +473,19 @@ impl Immersion {
             covers.push(cover);
         }
         Self { open, covers }
+    }
+
+    /// Ferme les faces presque fermées, de part libre sous `least` : la pression y est
+    /// indéterminée, et la vitesse démesurée.
+    pub(crate) fn seal(mut self, least: f64) -> Self {
+        for (axis, i, share) in self.covers.iter_mut().flatten() {
+            let open = &mut self.open[*axis][*i];
+            if *open > 0.0 && *open < least {
+                *share += *open;
+                *open = 0.0;
+            }
+        }
+        self
     }
 
     /// Part libre autour de la face basse de la maille `i`.
@@ -521,7 +594,7 @@ pub(crate) fn hidden(grid: &Grid, compute: &Compute, bodies: &[Body]) -> Vec<Opt
         .collect()
 }
 /// Subdivisions pour mesurer un volume couvert.
-fn parts(grid: &Grid) -> [usize; 3] {
+pub(crate) fn parts(grid: &Grid) -> [usize; 3] {
     std::array::from_fn(|a| if grid.is_invariant(a) { 1 } else { 2 })
 }
 

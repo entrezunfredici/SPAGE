@@ -34,6 +34,8 @@
 | [ADR 0031 — F3 : corps et pression résolus ensemble](design/adr/0031-coupled-pressure-for-floating-bodies.md) | Accepté, implémenté |
 | [ADR 0032 — Une traînée commune aux gaz et aux liquides](design/adr/0032-drag-of-any-shape.md) | Accepté, implémenté |
 | [ADR 0033 — Viscosité et tension de surface](design/adr/0033-viscosity-and-surface-tension.md) | Accepté, implémenté |
+| [ADR 0034 — Air lent et chaleur](design/adr/0034-slow-warm-air.md) | Accepté, implémenté |
+| [ADR 0035 — Gaz qui se dilate et corps dans l'air](design/adr/0035-expanding-gas-and-bodies-in-air.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

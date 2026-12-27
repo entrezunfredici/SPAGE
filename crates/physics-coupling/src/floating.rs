@@ -1,14 +1,93 @@
-//! Corps d'une simulation qui flottent dans un liquide.
+//! Corps d'une simulation plongés dans un liquide ou dans l'air.
 
 use engine_core::{
     BodyId, Checkpoint, DMat3, DQuat, DVec3, Simulation, SimulationError, quantities::Position,
 };
-use physics_fluids::{Body, FreeSurfaceFlow};
+use physics_fluids::{Body, Flow, FluidError, FreeSurfaceFlow};
 
 use crate::CouplingError;
 
-/// Un liquide à surface libre et les corps d'une [`Simulation`] qui y sont
-/// plongés.
+/// Fluide où des corps peuvent être plongés : liquide à surface libre, ou fluide qui
+/// remplit sa boîte. Chaque méthode est celle de même nom du fluide.
+pub trait Medium: Clone {
+    /// Avance d'une durée, en s.
+    fn advance(&mut self, duration: f64) -> Result<usize, FluidError>;
+    /// Les corps, dans l'ordre d'ajout.
+    fn bodies(&self) -> &[Body];
+    /// Les corps, pour changer leur mouvement.
+    fn bodies_mut(&mut self) -> &mut [Body];
+    /// Plonge un corps.
+    fn add_body(&mut self, body: Body) -> Result<(), FluidError>;
+    /// Retire un corps.
+    fn remove_body(&mut self, rank: usize) -> Body;
+    /// Recale un corps d'un écart négligeable.
+    fn nudge_body(&mut self, rank: usize, motion: [DVec3; 3], orientation: DQuat);
+    /// Charge un corps d'une force (N) et d'un moment (N·m).
+    fn load_body(&mut self, rank: usize, load: DVec3, torque: DVec3);
+    /// Pesanteur, en m/s².
+    fn gravity(&self) -> DVec3;
+}
+
+impl Medium for FreeSurfaceFlow {
+    fn advance(&mut self, duration: f64) -> Result<usize, FluidError> {
+        self.advance(duration)
+    }
+    fn bodies(&self) -> &[Body] {
+        self.bodies()
+    }
+    fn bodies_mut(&mut self) -> &mut [Body] {
+        self.bodies_mut()
+    }
+    fn add_body(&mut self, body: Body) -> Result<(), FluidError> {
+        self.add_body(body);
+        Ok(())
+    }
+    fn remove_body(&mut self, rank: usize) -> Body {
+        self.remove_body(rank)
+    }
+    fn nudge_body(&mut self, rank: usize, motion: [DVec3; 3], orientation: DQuat) {
+        self.nudge_body(rank, motion, orientation);
+    }
+    fn load_body(&mut self, rank: usize, load: DVec3, torque: DVec3) {
+        self.load_body(rank, load, torque);
+    }
+    fn gravity(&self) -> DVec3 {
+        self.gravity()
+    }
+}
+
+impl Medium for Flow {
+    fn advance(&mut self, duration: f64) -> Result<usize, FluidError> {
+        self.advance(duration)
+    }
+    fn bodies(&self) -> &[Body] {
+        self.bodies()
+    }
+    fn bodies_mut(&mut self) -> &mut [Body] {
+        self.bodies_mut()
+    }
+    fn add_body(&mut self, body: Body) -> Result<(), FluidError> {
+        self.add_body(body).map(|_| ())
+    }
+    fn remove_body(&mut self, rank: usize) -> Body {
+        self.remove_body(rank)
+    }
+    fn nudge_body(&mut self, rank: usize, motion: [DVec3; 3], orientation: DQuat) {
+        let body = &mut self.bodies_mut()[rank];
+        [body.position, body.velocity, body.angular_velocity] = motion;
+        body.orientation = orientation;
+    }
+    fn load_body(&mut self, rank: usize, load: DVec3, torque: DVec3) {
+        let body = &mut self.bodies_mut()[rank];
+        (body.load, body.torque) = (load, torque);
+    }
+    fn gravity(&self) -> DVec3 {
+        self.acceleration()
+    }
+}
+
+/// Un fluide ([`Medium`]) et les corps d'une [`Simulation`] qui y sont plongés. Il est
+/// appelé « liquide » ci-dessous.
 ///
 /// À chaque pas, le liquide avance autour des corps, en les laissant répondre à
 /// leur poids et à sa pression ; la simulation reçoit l'impulsion qu'il leur a
@@ -18,11 +97,11 @@ use crate::CouplingError;
 ///
 /// - La simulation doit appliquer aux corps la **même pesanteur** que le liquide,
 ///   et ni poussée d'Archimède, ni masse ajoutée, ni traînée : le liquide s'en
-///   charge ([`FreeSurfaceFlow::with_drag`]).
+///   charge ([`FreeSurfaceFlow::with_drag`] ; calculé dans un [`Flow`]).
 /// - Le liquide ne voit que les parois de sa grille et les corps plongés.
 #[derive(Debug)]
-pub struct Floating {
-    flow: FreeSurfaceFlow,
+pub struct Floating<F = FreeSurfaceFlow> {
+    flow: F,
     /// Coin bas de la grille dans la simulation.
     origin: DVec3,
     bodies: Vec<BodyId>,
@@ -47,8 +126,8 @@ struct Held {
 }
 
 /// Pas du liquide, que la simulation n'a pas encore confirmé.
-struct Pending {
-    flow: FreeSurfaceFlow,
+struct Pending<F> {
+    flow: F,
     extra: Vec<[DVec3; 2]>,
     /// Impulsion du liquide et changement de vitesse angulaire de chaque corps, par pas
     /// de la simulation.
@@ -56,9 +135,9 @@ struct Pending {
     passes: usize,
 }
 
-impl Floating {
+impl<F: Medium> Floating<F> {
     /// Relie `flow`, encore sans corps, à une simulation de même repère.
-    pub fn new(flow: FreeSurfaceFlow) -> Result<Self, CouplingError> {
+    pub fn new(flow: F) -> Result<Self, CouplingError> {
         if !flow.bodies().is_empty() {
             return Err(CouplingError::Body("liquide contenant déjà des corps"));
         }
@@ -99,6 +178,17 @@ impl Floating {
     /// Plonge un corps de la simulation : boules, capsules, cylindres, pavés et
     /// leurs assemblages. Un corps sans rotation dans la simulation n'en reçoit pas.
     pub fn attach(&mut self, simulation: &Simulation, id: BodyId) -> Result<(), CouplingError> {
+        self.attach_as(simulation, id, Ok)
+    }
+
+    /// Comme [`Self::attach`], en laissant `prepare` compléter le corps vu par le fluide :
+    /// sa température ([`Body::with_heat`]), par exemple.
+    pub fn attach_as(
+        &mut self,
+        simulation: &Simulation,
+        id: BodyId,
+        prepare: impl FnOnce(Body) -> Result<Body, FluidError>,
+    ) -> Result<(), CouplingError> {
         let (Some(particle), Some(shape)) = (simulation.body(id), simulation.shape(id)) else {
             return Err(CouplingError::Body("corps inconnu ou sans forme"));
         };
@@ -111,7 +201,7 @@ impl Floating {
             body = body.without_spin();
         }
         start.give_to(&mut body);
-        self.flow.add_body(body);
+        self.flow.add_body(prepare(body)?)?;
         self.bodies.push(id);
         self.extra.push([DVec3::ZERO; 2]);
         if let Some(held) = &mut self.held {
@@ -141,8 +231,14 @@ impl Floating {
     }
 
     /// Le liquide, dans le repère de sa grille.
-    pub fn flow(&self) -> &FreeSurfaceFlow {
+    pub fn flow(&self) -> &F {
         &self.flow
+    }
+
+    /// Le fluide, pour changer ce qui le chauffe ou le souffle. Ses corps restent ceux de
+    /// la simulation.
+    pub fn flow_mut(&mut self) -> &mut F {
+        &mut self.flow
     }
 
     /// Coin bas de la grille dans la simulation (m).
@@ -222,7 +318,7 @@ impl Floating {
         &self,
         simulation: &mut Simulation,
         checkpoint: &Checkpoint,
-    ) -> Result<Pending, CouplingError> {
+    ) -> Result<Pending<F>, CouplingError> {
         let duration = self.stride as f64 * simulation.time_step().0;
         let tolerance = self.tolerance(duration);
         let starts = self.motions(simulation)?;

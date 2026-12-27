@@ -12,6 +12,7 @@ use engine_core::{
 };
 
 use crate::analysis::{Factors, solve_kept};
+use crate::bearing::{Bearing, clamped, outward, pushed};
 use crate::carve::{Section, Side, footprint, seam, sides, subtract};
 use crate::fracture::{
     Cut, Detail, Motion, STRESSED, Spread, carried, cut_at, cuts, energy_threshold, ratios,
@@ -175,6 +176,8 @@ struct Patch {
     high: DVec3,
     /// L'autre côté n'est pas une pièce construite : le sol.
     foundation: bool,
+    /// Corps qui touche, et rang de sa pièce.
+    against: Option<(BodyId, usize)>,
 }
 
 impl Patch {
@@ -184,6 +187,7 @@ impl Patch {
         low: DVec3::INFINITY,
         high: DVec3::NEG_INFINITY,
         foundation: false,
+        against: None,
     };
 
     fn add(&mut self, point: DVec3, force: DVec3) {
@@ -1432,6 +1436,7 @@ impl Structures {
             // Un corps mobile non construit (un joueur) n'est pas un sol rigide.
             patch.foundation = !self.assemblies.contains_key(&contact.other.0)
                 && simulation.body(contact.other.0).is_none();
+            patch.against = Some(contact.other);
             patch.add(point, back * contact.impulse / time);
         }
         for (&id, piece) in &mut self.pieces {
@@ -1454,6 +1459,7 @@ impl Structures {
                 patch.moment += new.moment * SMOOTHING;
                 (patch.low, patch.high) = (new.low, new.high);
                 patch.foundation = new.foundation;
+                patch.against = new.against;
             }
             // Un appui disparu s'efface.
             piece.resting.retain(|_, patch| patch.force.length() > 1e-6);
@@ -1547,6 +1553,8 @@ impl Structures {
                                 *value = value.min(whole);
                             }
                         }
+                    } else if values.iter().any(|&value| value > 1.0) {
+                        self.relieve(simulation, assembly, &states, &analysis, index, &mut values);
                     }
                 }
                 let worst = values
@@ -1719,6 +1727,73 @@ impl Structures {
             }
         }
         values
+    }
+
+    /// Ôte des coupes dépassées d'une pièce serrée entre deux appuis à plat la
+    /// flexion qui ne vient que des points d'appui choisis par le solveur.
+    fn relieve(
+        &self,
+        simulation: &Simulation,
+        assembly: &Assembly,
+        states: &[State],
+        analysis: &Analysis,
+        index: usize,
+        values: &mut [f64],
+    ) {
+        let piece = &self.pieces[&assembly.parts[index]];
+        let bearings = self.bearings(simulation, piece, &states[index]);
+        if bearings.is_empty() {
+            return;
+        }
+        let (actions, motion) = self.actions(assembly, states, analysis, index, false);
+        let forces: Vec<DVec3> = actions.iter().map(|action| action.force).collect();
+        let volume = piece.mass / piece.material.density;
+        let length = piece.material.characteristic_length();
+        for (rank, value) in values.iter_mut().enumerate() {
+            let Some(cut) = piece.cut(rank).filter(|_| *value > 1.0) else {
+                continue;
+            };
+            let Some(clamp) = clamped(cut, &piece.vertices, &bearings, &forces) else {
+                continue;
+            };
+            let effort = clamp.limit(cut, section(cut, piece.mass, &motion, &actions));
+            let limited = utilization(&effort, cut.half, &piece.material.strength)
+                / energy_threshold(cut.half, volume, length);
+            *value = value.min(limited);
+        }
+    }
+
+    /// Appuis à plat du dernier pas sur les faces d'une pièce.
+    fn bearings(&self, simulation: &Simulation, piece: &Piece, state: &State) -> Vec<Bearing> {
+        let back = state.orientation.inverse();
+        let down = back * self.gravity.normalize_or_zero();
+        piece
+            .patches(true)
+            .filter_map(|patch| {
+                let (axis, rising) = pushed(patch.force);
+                let out = outward(axis, rising);
+                let own = piece.shape.feature(out);
+                if patch.foundation {
+                    // Un sol n'est rigide et plan que sous la pièce.
+                    return (down.dot(out) > 1.0 - 5e-5)
+                        .then(|| Bearing::new((axis, rising), &own, None))?;
+                }
+                let (body, part) = patch.against?;
+                let id = *self.assemblies.get(&body)?.parts.get(part)?;
+                let there = self.state(simulation, id)?;
+                let towards = state.orientation * -out;
+                let other: Vec<DVec3> = face(
+                    self.pieces[&id].shape.as_ref(),
+                    there.position,
+                    there.orientation,
+                    towards,
+                )
+                .into_iter()
+                .map(|p| back * (p - state.position))
+                .collect();
+                Bearing::new((axis, rising), &own, Some(&other))
+            })
+            .collect()
     }
 
     /// Vrai si la matière continue de l'autre côté d'une face de la pièce.

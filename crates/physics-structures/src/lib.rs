@@ -2,6 +2,7 @@
 //! Voir `.agents/knowledge/physics/mechanics/structures.md`.
 
 mod analysis;
+mod bearing;
 mod carve;
 mod elasticity;
 mod fixing;

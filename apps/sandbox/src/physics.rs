@@ -14,6 +14,7 @@ use engine_core::SimulationError;
 
 use crate::scene::{Scene, TIME_STEP};
 use crate::sound::{Noise, Obstacle, loudest};
+use crate::spectacle::Event;
 
 /// Au-delà de ce temps, en s, la scène revient avant d'avoir fait tous les pas
 /// demandés : l'affichage et les demandes du joueur n'attendent pas plus.
@@ -26,6 +27,8 @@ pub struct Report {
     pub seconds: f64,
     /// Dernière rupture.
     pub broken: Option<String>,
+    /// Ce qui a explosé, cassé ou commencé à tomber.
+    pub events: Vec<Event>,
     /// Bruits les plus forts.
     pub noises: Vec<Noise>,
     /// Ce qui renvoie le son, s'il y a du bruit.
@@ -51,6 +54,7 @@ fn run(mut scene: Scene, steps: u32) -> (Scene, Report) {
         steps: 0,
         seconds: 0.0,
         broken: None,
+        events: Vec::new(),
         noises: Vec::new(),
         around: Vec::new(),
         error: None,
@@ -64,6 +68,7 @@ fn run(mut scene: Scene, steps: u32) -> (Scene, Report) {
             noise.time = f64::from(report.steps) * TIME_STEP;
             report.noises.push(noise);
         }
+        report.events.extend(scene.take_events());
         report.steps += 1;
         report.broken = scene.take_broken().or(report.broken);
         if start.elapsed().as_secs_f64() > BATCH {

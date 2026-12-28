@@ -13,6 +13,9 @@ use crate::{
     weighted::Weighted,
 };
 
+/// Mailles à partir desquelles une boucle se partage entre les fils : chacune demande bien
+/// plus de travail que ce que suppose le seuil ordinaire.
+pub(crate) const HEAVY: usize = 512;
 /// Part du pas que porte la pression de chaque étage de [`STAGES`].
 const SHARES: [f64; 3] = [1.0, 0.25, 2.0 / 3.0];
 
@@ -38,6 +41,8 @@ pub(crate) struct Mixed {
     carrier: Faces,
     /// Sa divergence voulue : la dilatation du gaz, en 1/s.
     swelling: Vec<f64>,
+    /// Part de `swelling` due au gaz qui sort par l'air frais ; vide : aucune.
+    vent: Vec<f64>,
 }
 
 /// Le milieu à un étage du pas : tout ce que lisent les dérivées.
@@ -61,6 +66,23 @@ struct Heating {
     rise: f64,
     /// Dilatation des mailles, en 1/s.
     swelling: Vec<f64>,
+    /// Volume du combustible ajouté, et du gaz qui sort par l'air frais (1/s) ; vides sans
+    /// eux.
+    added: Vec<f64>,
+    vent: Vec<f64>,
+}
+
+impl Heating {
+    /// Divergence de la vitesse qui en résulte.
+    fn divergence(&self) -> Vec<f64> {
+        let mut sum = self.swelling.clone();
+        for part in [&self.added, &self.vent] {
+            for (sum, part) in sum.iter_mut().zip(part) {
+                *sum += part;
+            }
+        }
+        sum
+    }
 }
 
 impl Flow {
@@ -214,7 +236,14 @@ impl Flow {
             let most = blow.iter().flatten().fold(0.0, |m: f64, f| m.max(f.abs()));
             force += most / self.fluid.density();
         }
-        (finest / force).sqrt().min((3.0 * finest / heating).cbrt())
+        let step = (finest / force).sqrt().min((3.0 * finest / heating).cbrt());
+        match (&self.burning, &self.warmth) {
+            (Some(burning), Some(warmth)) => {
+                let size = self.grid.cell_volume().cbrt();
+                step.min(burning.longest_step(warmth, self.fluid.density(), gravity, size))
+            }
+            _ => step,
+        }
     }
 
     pub(crate) fn max_mixed_step(&self) -> f64 {
@@ -232,7 +261,7 @@ impl Flow {
             let open = immersion.open(axis, i);
             self.velocity[axis][i].abs() * if open > 0.5 { 1.0 } else { open }
         };
-        let crossing = self.compute.map(grid.len(), |i| {
+        let crossing = self.compute.map_from(HEAVY, grid.len(), |i| {
             (active.iter())
                 .map(|&a| {
                     let after = grid.neighbor(i, a, true).map_or(0.0, |j| speed(a, j));
@@ -298,7 +327,7 @@ impl Flow {
 
     fn densities(&self, warmth: Option<&Warmth>) -> Vec<f64> {
         match warmth {
-            Some(w) if w.heat.is_gas() => (self.compute).map(self.grid.len(), |i| {
+            Some(w) if w.heat.is_gas() => (self.compute).map_from(HEAVY, self.grid.len(), |i| {
                 w.density(w.stage[i], self.fluid.density())
             }),
             _ => Vec::new(),
@@ -327,7 +356,7 @@ impl Flow {
                     *nu = 0.0;
                 }
             }
-            eddies = self.compute.map(n, |i| {
+            eddies = self.compute.map_from(HEAVY, n, |i| {
                 subgrid.viscosity[i] * density.get(i).copied().unwrap_or(nominal)
             });
             shears.clone_from(&subgrid.shears);
@@ -337,7 +366,7 @@ impl Flow {
             if eddies.is_empty() {
                 shear_all(&self.compute, &self.links, &velocity, slip, &mut shears);
             }
-            viscosity = self.compute.map(n, |i| {
+            viscosity = self.compute.map_from(HEAVY, n, |i| {
                 self.fluid.viscosity() * warmth.heat.scale(warmth.stage[i])
                     + eddies.get(i).copied().unwrap_or(0.0)
             });
@@ -452,7 +481,7 @@ impl Flow {
         let prandtl = self.subgrid.as_ref().map_or(1.0, |s| s.prandtl);
         let eddies = (!medium.eddies.is_empty()).then_some((&medium.eddies[..], prandtl));
         let passes = |axis, i| o.passes(axis, i);
-        let mut power = (self.compute).map(self.grid.len(), |i| {
+        let mut power = (self.compute).map_from(HEAVY, self.grid.len(), |i| {
             warmth.power(&self.links, t, eddies, passes, i)
         });
         for (body, contact) in bodies.iter().zip(&o.cells) {
@@ -461,15 +490,27 @@ impl Flow {
                 power[i] += warmth.conductivity(film) * tie * (body.temperature - t[i]);
             }
         }
+        if let Some(burning) = &self.burning {
+            for (power, fire) in power.iter_mut().zip(&burning.power) {
+                *power += fire;
+            }
+        }
         power
     }
 
-    /// Montée de la pression du gaz (Pa/s) qui garde nul le débit total, et dilatation
-    /// de chaque maille (1/s).
-    fn swell(&self, warmth: &Warmth, power: &[f64], o: &Obstacle) -> (f64, Vec<f64>) {
+    /// Ce que la chaleur `power` et le combustible ajouté font au gaz : montée de la pression
+    /// d'une boîte fermée, qui garde nul le débit total, ou sortie par l'air frais.
+    fn swell(&self, warmth: &Warmth, power: Vec<f64>, o: &Obstacle) -> Heating {
         let n = power.len();
+        let mut heating = Heating {
+            power,
+            rise: 0.0,
+            swelling: vec![0.0; n],
+            added: Vec::new(),
+            vent: Vec::new(),
+        };
         if !warmth.heat.is_gas() {
-            return (0.0, vec![0.0; n]);
+            return heating;
         }
         let mut free: Vec<bool> = vec![true; n];
         for contact in &o.cells {
@@ -483,16 +524,86 @@ impl Flow {
             self.compute
                 .sum(n, |i| if free[i] { value(i) } else { 0.0 })
         };
+        let power = &heating.power;
         let stiffness = warmth.stiffness();
-        let rise = stiffness * over(&|i| power[i]) / (over(&|_| 1.0) * (1.0 - stiffness));
-        let swelling = self.compute.map(n, |i| {
+        let nominal = self.fluid.density();
+        if let Some(burning) = self.burning.as_ref().filter(|b| !b.supply.is_empty()) {
+            heating.added = self.compute.map_from(HEAVY, n, |i| {
+                if free[i] {
+                    burning.supply[i] / warmth.density(warmth.stage[i], nominal)
+                } else {
+                    0.0
+                }
+            });
+        }
+        let added = over(&|i| heating.added.get(i).copied().unwrap_or(0.0));
+        let grown = stiffness * over(&|i| power[i]) + warmth.pressure * added;
+        let renewed = if self.renewal.is_empty() {
+            0.0
+        } else {
+            over(&|i| self.renewal[i])
+        };
+        // Air frais tout entier caché par des corps : la boîte est fermée.
+        let rise = if renewed > 0.0 {
+            0.0
+        } else {
+            grown / (over(&|_| 1.0) * (1.0 - stiffness))
+        };
+        let swelling = self.compute.map_from(HEAVY, n, |i| {
             if free[i] {
                 (stiffness * (power[i] + rise) - rise) / warmth.pressure
             } else {
                 0.0
             }
         });
-        (rise, swelling)
+        if renewed > 0.0 {
+            let out = grown / (warmth.pressure * renewed);
+            heating.vent = self
+                .compute
+                .map(n, |i| if free[i] { -out * self.renewal[i] } else { 0.0 });
+        }
+        (heating.rise, heating.swelling) = (rise, swelling);
+        heating
+    }
+
+    /// Fait brûler le gaz pendant `dt`, avant le reste du pas.
+    fn burn(&mut self, warmth: &Warmth, dt: f64) {
+        let Some(mut burning) = self.burning.take() else {
+            return;
+        };
+        let nominal = self.fluid.density();
+        let density = (self.compute).map_from(HEAVY, self.grid.len(), |i| {
+            warmth.density(warmth.temperature[i], nominal)
+        });
+        let eddies: Vec<f64> = match &self.subgrid {
+            Some(s) => (s.viscosity.iter().zip(&density))
+                .map(|(nu, rho)| nu * rho)
+                .collect(),
+            None => Vec::new(),
+        };
+        let gravity = self.acceleration.length();
+        let (compute, grid) = (&self.compute, &self.links);
+        burning.burn(compute, grid, warmth, &density, &eddies, gravity, dt);
+        self.burning = Some(burning);
+    }
+
+    /// Mêle de l'air frais au gaz, à volume constant.
+    fn renew(&mut self, dt: f64) {
+        let Some(warmth) = &mut self.warmth else {
+            return;
+        };
+        let nominal = self.fluid.density();
+        let room = warmth.heat.reference();
+        let fresh = warmth.density(room, nominal);
+        for (i, rate) in self.renewal.iter().enumerate().filter(|(_, r)| **r > 0.0) {
+            let kept = 1.0 / (1.0 + rate * dt);
+            let t = &mut warmth.temperature[i];
+            // `ρ T` est le même partout : la moyenne porte sur `1/T`.
+            *t = 1.0 / (kept / *t + (1.0 - kept) / room);
+            if let Some(burning) = &mut self.burning {
+                burning.renew(i, kept, fresh);
+            }
+        }
     }
 
     /// Un pas de Runge-Kutta, avec les corps au milieu de leur trajet. En cas d'erreur,
@@ -500,22 +611,36 @@ impl Flow {
     pub(crate) fn step_mixed(&mut self, dt: f64) -> Result<(), FluidError> {
         let mut mixed = std::mem::take(&mut self.mixed);
         let mut warmth = self.warmth.take();
-        let before = (warmth.clone(), mixed.potential.clone());
+        let before = (
+            warmth.clone(),
+            mixed.potential.clone(),
+            self.burning.clone(),
+        );
+        if let Some(warmth) = &warmth {
+            self.burn(warmth, dt);
+        }
         let result = self.stages(&mut mixed, &mut warmth, dt);
         self.mixed = mixed;
         match result {
-            Ok(bodies) => {
+            Ok(mut bodies) => {
+                if let Some(burning) = &mut self.burning {
+                    burning.finish();
+                    if let Some(warmth) = &warmth {
+                        burning.shine(&mut bodies, warmth.heat.reference(), dt);
+                    }
+                }
                 if let Some(warmth) = &mut warmth {
                     std::mem::swap(&mut warmth.temperature, &mut warmth.stage);
                 }
                 self.warmth = warmth;
                 self.bodies = bodies;
                 std::mem::swap(&mut self.velocity, &mut self.stage);
+                self.renew(dt);
                 self.time += dt;
                 Ok(())
             }
             Err(error) => {
-                (self.warmth, self.mixed.potential) = before;
+                (self.warmth, self.mixed.potential, self.burning) = before;
                 Err(error)
             }
         }
@@ -544,9 +669,16 @@ impl Flow {
             for (body, contact) in bodies.iter().zip(&obstacle.cells) {
                 for &i in &contact.covers {
                     warmth.temperature[i] = body.temperature;
+                    if let Some(burning) = &mut self.burning {
+                        let density = warmth.density(body.temperature, self.fluid.density());
+                        burning.clear(i, density);
+                    }
                 }
             }
             warmth.stage.clone_from(&warmth.temperature);
+            if let Some(burning) = &mut self.burning {
+                burning.start();
+            }
         }
         self.stage.clone_from(&self.velocity);
         mixed.potential.resize(n, 0.0);
@@ -572,13 +704,17 @@ impl Flow {
             if let Some(warmth) = warmth.as_mut() {
                 let heating = heating.take().unwrap_or_else(|| {
                     let power = self.powers(warmth, &medium, &seen, obstacle);
-                    let (rise, swelling) = self.swell(warmth, &power, obstacle);
-                    Heating {
-                        power,
-                        rise,
-                        swelling,
-                    }
+                    self.swell(warmth, power, obstacle)
                 });
+                self.carry_gases(
+                    warmth,
+                    &medium,
+                    &carrier,
+                    obstacle,
+                    &mixed.vent,
+                    dt,
+                    [first, previous],
+                );
                 let heats = self.heat_up(warmth, &carrier, &heating, obstacle, &seen, dt);
                 for ((body, start), heat) in bodies.iter_mut().zip(&start).zip(heats) {
                     body.warm(heat);
@@ -610,21 +746,19 @@ impl Flow {
             if let Some(warmth) = warmth.as_mut() {
                 if warmth.stage.iter().any(|t| !t.is_finite())
                     || (warmth.heat.is_gas() && warmth.stage.iter().any(|t| *t <= 0.0))
+                    || self.burning.as_ref().is_some_and(|b| !b.is_finite())
                 {
                     return Err(FluidError::Diverged);
                 }
                 let power = self.powers(warmth, &medium, &bodies, obstacle);
-                let (rise, next) = self.swell(warmth, &power, obstacle);
-                swelling.clone_from(&next);
-                heating = Some(Heating {
-                    power,
-                    rise,
-                    swelling: next,
-                });
+                let next = self.swell(warmth, power, obstacle);
+                swelling = next.divergence();
+                mixed.vent.clone_from(&next.vent);
+                heating = Some(next);
             }
             let density = self.densities(warmth.as_ref());
             let share = SHARES[stage] * dt;
-            let mut potential = compute.map(n, |i| mixed.potential[i] * share);
+            let mut potential = compute.map_from(HEAVY, n, |i| mixed.potential[i] * share);
             let system = self.system(&density, obstacle, &borders, &bodies);
             self.stage = self.project_mixed(
                 &system,
@@ -659,6 +793,56 @@ impl Flow {
         Ok(bodies)
     }
 
+    /// Avance le combustible, l'oxygène et la fumée de l'étage. `vent` : sortie par l'air
+    /// frais quand `carrier` a été calculé.
+    #[allow(clippy::too_many_arguments)]
+    fn carry_gases(
+        &mut self,
+        warmth: &Warmth,
+        medium: &Medium,
+        carrier: &Faces,
+        o: &Obstacle,
+        vent: &[f64],
+        dt: f64,
+        weights: [f64; 2],
+    ) {
+        let Some(mut burning) = self.burning.take() else {
+            return;
+        };
+        let (grid, t) = (&self.links, &warmth.stage);
+        let prandtl = self.subgrid.as_ref().map_or(1.0, |s| s.prandtl);
+        let capacity = warmth.heat.capacity();
+        // Le gaz se mêle aussi vite que la chaleur se répand (nombre de Lewis 1).
+        let mix = |a: usize, i: usize, j: usize| {
+            let calm = 0.5 * (warmth.conductivity(t[i]) + warmth.conductivity(t[j])) / capacity;
+            let stirred = if medium.eddies.is_empty() {
+                0.0
+            } else {
+                0.5 * (medium.eddies[i] + medium.eddies[j]) / prandtl
+            };
+            let upper = if grid.neighbor(i, a, true) == Some(j) {
+                j
+            } else {
+                i
+            };
+            (calm + stirred) * o.passes(a, upper)
+        };
+        // La divergence vraie, à l'erreur de la pression près : la masse se conserve.
+        let loss = |i: usize| divergence(grid, carrier, i) - vent.get(i).copied().unwrap_or(0.0);
+        burning.carry(
+            &self.compute,
+            grid,
+            warmth,
+            carrier,
+            &medium.density,
+            mix,
+            loss,
+            dt,
+            weights,
+        );
+        self.burning = Some(burning);
+    }
+
     /// Avance la vitesse de l'étage et les corps de `dt`, sans la pression. Ce que
     /// l'un perd par frottement, l'autre le reçoit.
     fn kick(
@@ -671,8 +855,9 @@ impl Flow {
         dt: f64,
     ) {
         let (grid, n) = (self.links.clone(), self.grid.len());
-        let rubbing: Faces =
-            std::array::from_fn(|a| (self.compute).map(n, |i| self.rubbing(medium, warmth, a, i)));
+        let rubbing: Faces = std::array::from_fn(|a| {
+            (self.compute).map_from(HEAVY, n, |i| self.rubbing(medium, warmth, a, i))
+        });
         let mut stage = std::mem::take(&mut self.stage);
         for (a, u) in stage.iter_mut().enumerate() {
             self.compute.for_each_mut(u, |i, u| {
@@ -755,22 +940,25 @@ impl Flow {
             power,
             rise,
             swelling,
+            ..
         } = heating;
         let old = std::mem::take(&mut warmth.stage);
         let (grid, n, nominal) = (&self.links, old.len(), self.fluid.density());
         let mut new = if warmth.heat.is_gas() {
             // `∂ρ/∂t = −∇·(ρ u)` : la dilatation porte déjà la chaleur reçue.
-            let density = self.compute.map(n, |i| warmth.density(old[i], nominal));
-            let at_wall = |t| warmth.density(t, nominal);
+            let density = self
+                .compute
+                .map_from(HEAVY, n, |i| warmth.density(old[i], nominal));
+            let at_wall = |t| Some(warmth.density(t, nominal));
             let later = warmth.pressure + dt * rise;
-            self.compute.map(n, |i| {
+            self.compute.map_from(HEAVY, n, |i| {
                 let carried = warmth.carry(grid, carrier, &density, at_wall, i);
                 let next = density[i] + dt * (carried - density[i] * swelling[i]);
                 old[i] * density[i] / next * (later / warmth.pressure)
             })
         } else {
-            self.compute.map(n, |i| {
-                let carried = warmth.carry(grid, carrier, &old, |t| t, i);
+            self.compute.map_from(HEAVY, n, |i| {
+                let carried = warmth.carry(grid, carrier, &old, Some, i);
                 old[i] + dt * (carried + power[i] / warmth.volumetric(old[i]))
             })
         };
@@ -793,7 +981,7 @@ impl Flow {
             for &i in &contact.covers {
                 heats[rank] += volume * dt * power[i];
                 if !warmth.heat.is_gas() {
-                    let carried = warmth.carry(grid, carrier, &old, |t| t, i);
+                    let carried = warmth.carry(grid, carrier, &old, Some, i);
                     heats[rank] += volume * dt * warmth.volumetric(old[i]) * carried;
                 }
             }
@@ -812,7 +1000,7 @@ impl Flow {
     ) -> Weighted<'a> {
         let (grid, n) = (&self.links, self.grid.len());
         let weights: Faces = std::array::from_fn(|a| {
-            self.compute.map(n, |i| {
+            self.compute.map_from(HEAVY, n, |i| {
                 if grid.is_invariant(a) || grid.neighbor(i, a, false).is_none() {
                     return 0.0;
                 }
@@ -857,7 +1045,9 @@ impl Flow {
     ) -> Result<Faces, FluidError> {
         let grid = &self.links;
         let mixed = o.immersion.mix(grid, bodies, &self.stage);
-        let source = (self.compute).map(grid.len(), |i| swelling[i] - divergence(grid, &mixed, i));
+        let source = (self.compute).map_from(HEAVY, grid.len(), |i| {
+            swelling[i] - divergence(grid, &mixed, i)
+        });
         system
             .solve(&source, potential, self.volume_error / dt)
             .map_err(|_| FluidError::Diverged)?;
@@ -868,7 +1058,7 @@ impl Flow {
         }
         let potential = &*potential;
         Ok(std::array::from_fn(|a| {
-            self.compute.map(grid.len(), |i| {
+            self.compute.map_from(HEAVY, grid.len(), |i| {
                 let u = self.stage[a][i];
                 if grid.is_invariant(a) {
                     return u;

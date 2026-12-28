@@ -287,6 +287,11 @@ impl Body {
         grid.around(self.position, self.extent + margin)
     }
 
+    /// Vrai si le point `x` est dans le corps.
+    pub fn contains(&self, x: DVec3) -> bool {
+        self.distance(x).0 < 0.0
+    }
+
     /// Distance signée au corps, négative dedans, et normale sortante.
     pub(crate) fn distance(&self, point: DVec3) -> (f64, DVec3) {
         let local = self.orientation.inverse() * (point - self.position);

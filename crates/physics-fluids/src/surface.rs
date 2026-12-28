@@ -13,7 +13,8 @@ use crate::{
     curvature::curvature,
     flow::{Faces, divergence},
     interface::{self, NEGLIGIBLE, surface_distance, transport},
-    melt::Warmth,
+    layers::Light,
+    melt::{self, Warmth},
     viscous::{Motion, Viscous},
 };
 
@@ -56,7 +57,7 @@ pub struct FreeSurfaceFlow {
     pub(crate) gravity: DVec3,
     pub(crate) compute: Compute,
     time: f64,
-    state: State,
+    pub(crate) state: State,
 }
 
 /// Ce que la viscosité dynamique (Pa·s) freine.
@@ -75,9 +76,9 @@ pub(crate) struct State {
     /// Part de liquide de chaque maille.
     pub(crate) fraction: Vec<f64>,
     /// Vitesse aux faces basses, prolongée un peu au-delà du liquide.
-    velocity: Faces,
+    pub(crate) velocity: Faces,
     /// Mailles dont la pression a été calculée au dernier pas : divergence nulle.
-    pressurized: Vec<bool>,
+    pub(crate) pressurized: Vec<bool>,
     /// Pression moyenne du dernier pas, divisée par la masse volumique.
     pressure: Vec<f64>,
     /// Part de cette pression due au frottement visqueux.
@@ -96,6 +97,8 @@ pub(crate) struct State {
     pub(crate) volume: Option<f64>,
     /// Chaleur du liquide ; `None` : il n'en a pas.
     pub(crate) warmth: Option<Warmth>,
+    /// Second liquide, qui flotte ; jamais avec `warmth`.
+    pub(crate) light: Option<Light>,
     /// Vrai si l'appelant a changé un corps depuis le dernier pas.
     disturbed: bool,
 }
@@ -173,6 +176,7 @@ impl FreeSurfaceFlow {
                 open: Vec::new(),
                 volume: None,
                 warmth: None,
+                light: None,
                 disturbed: false,
             },
         };
@@ -225,6 +229,11 @@ impl FreeSurfaceFlow {
         heat: LiquidHeat,
         temperature: impl Fn(DVec3) -> f64,
     ) -> Result<Self, FluidError> {
+        if self.state.light.is_some() {
+            return Err(FluidError::InvalidInput(
+                "second liquide ou chaleur, pas les deux",
+            ));
+        }
         let warmth = Warmth::new(heat, &self.grid, temperature)?;
         if warmth.has_viscosity() {
             let viscosities = warmth.viscosities(&self.compute, 0.0);
@@ -499,6 +508,9 @@ impl FreeSurfaceFlow {
             if let Some(warmth) = &mut state.warmth {
                 warmth.extend(grid, &state.fraction, &inside);
             }
+            if let Some(light) = &mut state.light {
+                melt::extend(&mut light.share, grid, &state.fraction, &inside);
+            }
             interface::extend(
                 grid,
                 &self.compute,
@@ -508,6 +520,7 @@ impl FreeSurfaceFlow {
             );
             self.restore_volume(&mut state.fraction, &open, volume);
             state.open = open;
+            self.balance_light(state);
             if state.warmth.is_some() {
                 let near = state.bodies.iter().flat_map(|body| self.beside(body));
                 let near = Vec::from_iter(near.collect::<BTreeSet<usize>>());
@@ -803,6 +816,7 @@ impl FreeSurfaceFlow {
             return Ok(None);
         }
         self.drift(&mut state, 0.5 * dt, true);
+        self.separate(&mut state, dt);
         if let Some(warmth) = &mut state.warmth {
             let (bodies, density) = (&mut state.bodies, self.density);
             warmth.conduct(
@@ -921,7 +935,11 @@ impl FreeSurfaceFlow {
             &self.grid,
             &self.compute,
             &mut state.fraction,
-            state.warmth.as_mut().map(|w| &mut w.energy),
+            match (&mut state.warmth, &mut state.light) {
+                (Some(warmth), _) => Some(&mut warmth.energy),
+                (_, Some(light)) => Some(&mut light.share),
+                _ => None,
+            },
             &state.carrier,
             &state.pressurized,
             dt,
@@ -1019,8 +1037,10 @@ impl FreeSurfaceFlow {
     fn kick(&self, state: &mut State, around: &[Surroundings], dt: f64) {
         let grid = &self.grid;
         let (u, c) = (&state.velocity, &state.fraction);
-        let light =
-            (state.warmth.as_ref()).and_then(|w| w.lightness(&self.compute, grid.cell_volume()));
+        let light = match (&state.warmth, &state.light) {
+            (Some(warmth), _) => warmth.lightness(&self.compute, grid.cell_volume()),
+            (_, light) => light.as_ref().map(Light::lightness),
+        };
         let weight = |i: usize, j: usize| {
             let Some(light) = &light else { return 1.0 };
             1.0 - (c[i] * light[i] + c[j] * light[j]) / (c[i] + c[j])

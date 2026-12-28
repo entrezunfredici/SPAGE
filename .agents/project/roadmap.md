@@ -44,7 +44,9 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | F5 Air lent avec chaleur (fait en local, [ADR 0034](../design/adr/0034-slow-warm-air.md)) | Convection naturelle dans une boîte pleine d'air | Seuil de convection et cavité de de Vahl Davis (1983) |
 | F6 Objets dans l'air et grands écarts de température (fait en local, [ADR 0035](../design/adr/0035-expanding-gas-and-bodies-in-air.md)) | Air et corps qui agissent l'un sur l'autre, gaz qui se dilate | Le Quéré et al. (2005), ten Cate et al. (2002), panache mesuré |
 | T1 États de la matière (fait en local, [ADR 0036](../design/adr/0036-states-of-matter.md), [ADR 0037](../design/adr/0037-melting-bodies-and-boiling.md)) | État selon la température et la pression ; lave qui durcit ; pièces qui fondent ; eau qui bout | Tables IAPWS, Span et Wagner, JANAF ; Neumann ; croûte du lac d'Alae |
-| F7 Suite des gaz (avec la thermodynamique, plus tard) | Feu, gaz compressible | À fixer après lecture des sources |
+| F7 Feu, explosions et chimie (fait en local, [ADR 0038](../design/adr/0038-fire-explosions-and-chemistry.md)) | Réactions et équilibre ; nappes et bois qui brûlent ; ondes de choc | McCaffrey (1979), Díaz et Rigby (2022), Sedov, calculs de Cantera |
+| F8 Eau hors des bassins (fait en local, [ADR 0039](../design/adr/0039-shallow-water.md)) | Nappe peu profonde, jet, pièces portées, poussées et mouillées | Ritter, Stoker, Thacker, barrage-poids |
+| F9 Deux liquides, bassins remplis, toits et flammes déviées (fait en local, [ADR 0040](../design/adr/0040-two-liquids-and-poured-tanks.md)) | Pétrole sur l'eau ; eau versée dans les bassins ; nappes en hauteur ; pièces dans l'air du feu | Onde entre deux liquides, bilans de volume |
 
 ## Matière transformable
 

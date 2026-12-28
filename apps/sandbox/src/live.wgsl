@@ -58,6 +58,11 @@ const NO_BODY = 0xffffu;
 const DARKEST = 0.02;
 // Erreur estimée qui ne se voit pas.
 const INVISIBLE = 0.002;
+// Sous cette part de la lumière de départ, un parcours peut s'arrêter.
+const WEAK = 0.5;
+// Images en mémoire à partir desquelles un point n'est refait qu'une image sur `TURNS`.
+const KNOWN = 8.0;
+const TURNS = 4u;
 
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -180,6 +185,138 @@ fn old_number(body: u32) -> u32 {
     return u32(motions[body].old_at.w);
 }
 
+fn see_through(body: u32) -> bool {
+    return body < NO_BODY && bodies[body].kind.x == TRANSPARENT;
+}
+
+// Part renvoyée par un miroir, pour les trois couleurs.
+fn mirrors(cosine: f32, before: f32, index: vec3<f32>, extinction: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        mirror(cosine, before, index.x, extinction.x),
+        mirror(cosine, before, index.y, extinction.y),
+        mirror(cosine, before, index.z, extinction.z),
+    );
+}
+
+// Luminance reçue pour les trois couleurs à la fois : même moyenne que trois appels à
+// `radiance`, pour un seul parcours. Au premier verre rencontré, une seule couleur
+// tirée au hasard continue, comptée trois fois : elles n'y suivent plus le même chemin.
+fn radiance_together(eye: vec3<f32>, look: vec3<f32>) -> vec3<f32> {
+    var origin = eye;
+    var direction = look;
+    var lit = vec3<f32>(0.0);
+    var carried = vec3<f32>(1.0);
+    var lost = false;
+    // Couleur qui continue seule ; 3 : toutes.
+    var alone = 3u;
+    // Densité avec laquelle la direction du soleil a pu être tirée.
+    var counted = 0.0;
+    let solid = params.sun_light.w;
+    for (var event = 0u; event < MAX_EVENTS; event++) {
+        let hit = next(origin, direction);
+        var inside = 1.0;
+        if hit.here != NOTHING {
+            if bodies[hit.here].kind.x != TRANSPARENT {
+                return lit;
+            }
+            inside = bodies[hit.here].index[min(alone, 2u)];
+            carried *= exp(-bodies[hit.here].second.xyz * min(hit.t, 1e6));
+        }
+        if hit.t >= FAR {
+            var sun = vec3<f32>(0.0);
+            if dot(direction, params.sun.xyz) >= params.sun.w {
+                sun = (1.0 - counted) * params.sun_light.xyz;
+            }
+            return lit + carried * (sun + params.sky.xyz);
+        }
+        let point = origin + hit.t * direction;
+        let normal = hit.normal;
+        let skin = skin_at(point);
+        let cosine = clamp(-dot(direction, normal), 0.0, 1.0);
+        counted = 0.0;
+        var kept = vec3<f32>(1.0);
+        if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == MATTE {
+            kept = bodies[hit.beyond].second.xyz;
+            let sun = toward_sun();
+            let slope = dot(normal, sun);
+            if slope > 0.0 && hit.here == NOTHING && open_sky(point + skin * normal, sun) {
+                lit += carried * params.sun_light.xyz * solid * kept * slope / PI;
+            }
+            counted = 1.0;
+            let z = 2.0 * uniform_draw() - 1.0;
+            let angle = 2.0 * PI * uniform_draw();
+            let r = sqrt(max(1.0 - z * z, 0.0));
+            let out = normal + vec3<f32>(r * cos(angle), r * sin(angle), z);
+            direction = select(normal, normalize(out), dot(out, out) > 1e-8);
+        } else if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == METAL {
+            let metal = bodies[hit.beyond];
+            if metal.finish.x > 0.0 {
+                // Facettes à miroir parfait : la part de chaque couleur vient après.
+                var facets = facets_at(direction, normal, hit.beyond, vec3<f32>(inside, 0.0, 1e6));
+                let sun = toward_sun();
+                let share = facet_toward(facets, sun);
+                if share.x > 0.0 && hit.here == NOTHING && open_sky(point + skin * normal, sun) {
+                    let m = normalize(facets.viewer + sun * facets.axes);
+                    let part = mirrors(clamp(dot(facets.viewer, m), 0.0, 1.0), inside, metal.index.xyz, metal.second.xyz);
+                    lit += carried * params.sun_light.xyz * solid * share.x * part / (1.0 + share.y * solid);
+                }
+                let out = facet_scatter(facets);
+                if out.w <= 0.0 {
+                    return lit;
+                }
+                let m = normalize(facets.viewer + out.xyz * facets.axes);
+                kept = out.w * mirrors(clamp(dot(facets.viewer, m), 0.0, 1.0), inside, metal.index.xyz, metal.second.xyz);
+                direction = out.xyz;
+                if dot(direction, params.sun.xyz) >= params.sun.w {
+                    counted = 1.0 / (1.0 + facet_toward(facets, direction).y * solid);
+                }
+            } else {
+                kept = mirrors(cosine, inside, metal.index.xyz, metal.second.xyz);
+                direction = normalize(reflect(direction, normal));
+            }
+        } else {
+            if alone == 3u {
+                alone = min(u32(3.0 * uniform_draw()), 2u);
+                var only = vec3<f32>(0.0);
+                only[alone] = 3.0;
+                carried *= only;
+                if hit.here != NOTHING {
+                    inside = bodies[hit.here].index[alone];
+                }
+            }
+            var beyond = 1.0;
+            if hit.beyond != NOTHING {
+                beyond = bodies[hit.beyond].index[alone];
+            }
+            let through = refract(direction, normal, inside / beyond);
+            if dot(through, through) > 0.0 && uniform_draw() >= mirror(cosine, inside, beyond, 0.0) {
+                direction = normalize(through);
+            } else {
+                direction = normalize(reflect(direction, normal));
+            }
+        }
+        carried *= kept;
+        // La première perte allège le parcours sans l'arrêter ; ensuite, il s'arrête au
+        // hasard d'autant plus qu'il porte peu. La moyenne reste la même.
+        let strongest = max(carried.x, max(carried.y, carried.z));
+        if strongest <= 0.0 {
+            return lit;
+        }
+        if any(kept < vec3<f32>(1.0)) {
+            if lost && strongest < WEAK {
+                if uniform_draw() * WEAK >= strongest {
+                    return lit;
+                }
+                carried *= WEAK / strongest;
+            }
+            lost = true;
+        }
+        // Départ du bon côté de la surface.
+        origin = point + select(-skin, skin, dot(direction, normal) > 0.0) * normal;
+    }
+    return lit;
+}
+
 @compute @workgroup_size(8, 8)
 fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = params.size.xy;
@@ -194,15 +331,6 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let look = normalize(axis);
     let seen = see(eye, look);
     let tint = max(seen.tint, vec3<f32>(DARKEST));
-
-    let shift = fract(0.5 + vec2<f32>(0.7548777, 0.5698403) * f32(frame % 4096u)) - 0.5;
-    let ray = normalize(look_through(center + live.rule.y * shift));
-    var light = vec3<f32>(0.0);
-    for (var colour = 0u; colour < 3u; colour++) {
-        // Même tirage pour les trois couleurs : le grain est gris, moins visible.
-        state = hash(slot + hash(frame));
-        light[colour] = radiance(eye, ray, colour);
-    }
 
     // Mémoire : où se voyait ce point à l'image précédente.
     let direct = seen.first == seen.reach || seen.first == FAR;
@@ -249,6 +377,35 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
             weight_kept += w;
         }
     }
+    let ids = seen.body | (seen.first_body << 16u);
+    let along = 1.0 / length(axis);
+    let first = select(seen.first * along, FAR, seen.first == FAR);
+    guides[slot] = Guide(pack_normal(seen.normal), ids, seen.reach * along, first);
+    // Mémoire assez longue : ce carré attend son tour. Par carrés entiers, car la carte
+    // calcule un carré à la vitesse de son point le plus lent.
+    let tile = id.xy / 8u;
+    if weight_kept > 0.01 && kept.w >= KNOWN * weight_kept
+        && (tile.x + 2u * (tile.y % 2u) + tile.y / 2u + frame) % TURNS != 0u {
+        kept /= weight_kept;
+        pixels[slot] = Pixel(seen.point, ids, kept.xyz, min(kept.w, live.rule.x), tint, moment / weight_kept);
+        return;
+    }
+
+    let shift = fract(0.5 + vec2<f32>(0.7548777, 0.5698403) * f32(frame % 4096u)) - 0.5;
+    let ray = normalize(look_through(center + live.rule.y * shift));
+    var light = vec3<f32>(0.0);
+    if seen.first < FAR && see_through(seen.first_body) {
+        // Le verre sépare les couleurs : un parcours pour chacune.
+        for (var colour = 0u; colour < 3u; colour++) {
+            // Même tirage pour les trois couleurs : le grain est gris, moins visible.
+            state = hash(slot + hash(frame));
+            light[colour] = radiance(eye, ray, colour);
+        }
+    } else {
+        state = hash(slot + hash(frame));
+        light = radiance_together(eye, ray);
+    }
+
     // Un éclat rare laisserait une tache : plafonné, mais de moins en moins quand la
     // mémoire s'allonge et qu'il pèse moins.
     let strongest = max(max(tint.x, max(tint.y, tint.z)), 0.3);
@@ -265,11 +422,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         moment = bright * bright;
     }
-    let ids = seen.body | (seen.first_body << 16u);
     pixels[slot] = Pixel(seen.point, ids, light, count, tint, moment);
-    let along = 1.0 / length(axis);
-    let first = select(seen.first * along, FAR, seen.first == FAR);
-    guides[slot] = Guide(pack_normal(seen.normal), ids, seen.reach * along, first);
 }
 
 // Position vue par ce pixel, comme si miroirs et verres étaient des fenêtres.

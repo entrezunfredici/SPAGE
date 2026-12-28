@@ -12,7 +12,7 @@ const PIN_ROUNDS: usize = 6;
 use crate::memo::Gaps;
 use crate::quantities::{Acceleration, Energy, Force, Mass, Position, Time, Velocity};
 use crate::rotation::{Spin, world_inverse};
-use crate::sleep::{Awake, Mover, Placed, SPEED, Sleeping, Woken};
+use crate::sleep::{Awake, Mover, Placed, SPEED, Sleeping, Touches, Woken};
 use crate::solver::Solid;
 use crate::world::World;
 use crate::{
@@ -65,6 +65,8 @@ pub struct Simulation {
     impulses: Vec<ContactImpulse>,
     /// Corps endormis ; `None` tant que le sommeil n'est pas demandé.
     sleep: Option<Sleeping>,
+    /// Corps au contact léger ([`Simulation::set_light_touch`]).
+    touches: Touches,
     /// Corps qui subissent la scène sans agir sur elle ([`Simulation::set_debris`]).
     debris: Debris,
     /// Rotules entre corps, ou entre un corps et le monde.
@@ -135,7 +137,7 @@ pub struct Checkpoint {
 type Obstacle = (BodyId, DVec3, DQuat, Collider);
 
 /// Corps éveillés qui heurtent, avec le déplacement proposé.
-fn movers(world: &World, next: &[Next]) -> Vec<Mover> {
+fn movers(world: &World, next: &[Next], touches: &Touches) -> Vec<Mover> {
     next.iter()
         .filter_map(|body| {
             let current = world.particle(body.id)?;
@@ -149,6 +151,7 @@ fn movers(world: &World, next: &[Next]) -> Vec<Mover> {
                         .map_or(DQuat::IDENTITY, |s| s.orientation),
                 },
                 end: body.particle.position().0,
+                touch: touches.get(&body.id).copied(),
             })
         })
         .collect()
@@ -254,6 +257,7 @@ impl Simulation {
             report: ContactReport::default(),
             impulses: Vec::new(),
             sleep: None,
+            touches: Touches::new(),
             debris: Debris::default(),
             pins: Vec::new(),
             hinges: Vec::new(),
@@ -315,6 +319,31 @@ impl Simulation {
         if let Some(sleep) = &mut self.sleep {
             sleep.partial = true;
         }
+    }
+
+    /// Déclare que le contact de ce corps est **léger** : il pousse d'au plus `force` N.
+    /// Un corps au repos au moins cent fois plus lourd (`force` sous 1 % de son poids)
+    /// s'endort et dort alors sans s'occuper de lui, et l'arrête comme un décor fixe. Il
+    /// se réveille si la poussée dépasse quand même cette part, ou si un choc pouvait lui
+    /// donner plus de 1 cm/s. Pour un personnage, ou une boule, qui ne s'endort jamais.
+    /// Sans effet sans [`Simulation::use_sleeping`]. `None` annule.
+    pub fn set_light_touch(
+        &mut self,
+        id: BodyId,
+        force: Option<f64>,
+    ) -> Result<(), SimulationError> {
+        if force.is_some_and(|force| !(force.is_finite() && force >= 0.0)) {
+            return Err(SimulationError::NonFiniteInput("force"));
+        }
+        if self.world.particle(id).is_none() {
+            return Err(SimulationError::IncompatibleModel("corps mobile inconnu"));
+        }
+        self.reconfigure();
+        match force {
+            Some(force) => self.touches.insert(id, force),
+            None => self.touches.remove(&id),
+        };
+        Ok(())
     }
 
     /// Annule [`Simulation::use_sleeping`] : les corps endormis se réveillent et
@@ -909,6 +938,7 @@ impl Simulation {
             sleep.remove(id, &mut self.cache);
         }
         self.debris.remove(id);
+        self.touches.remove(&id);
         let removed = self.world.despawn(id);
         if removed {
             self.reconfigure();
@@ -976,7 +1006,7 @@ impl Simulation {
         if let Some(sleep) = &self.sleep
             && sleep.count() > 0
         {
-            woken = sleep.reached(&movers(&self.world, &next), &mut gaps);
+            woken = sleep.reached(&movers(&self.world, &next, &self.touches), &mut gaps);
             if !woken.is_empty() {
                 for id in sleep.members(&woken) {
                     if !held.contains(&id) {
@@ -1003,7 +1033,7 @@ impl Simulation {
         {
             // Un corps tenu y est déjà, même s'il dort ; un réveillé avance.
             let awake = sleep.members(&woken);
-            let sleepers = sleep.obstacles(&movers(&self.world, &next));
+            let sleepers = sleep.obstacles(&movers(&self.world, &next, &self.touches));
             obstacles.extend(
                 sleepers
                     .into_iter()
@@ -1047,7 +1077,7 @@ impl Simulation {
         if let Some(sleep) = &mut self.sleep
             && sleep.count() > 0
         {
-            let movers = movers(&self.world, &next);
+            let movers = movers(&self.world, &next, &self.touches);
             woken = sleep.disturb(&movers, &mut self.cache, gaps);
         }
         let (next, cache, report, log) = match self.resolve_step(next, &woken, step, gaps) {
@@ -1131,7 +1161,7 @@ impl Simulation {
         if let Some(sleep) = &self.sleep
             && sleep.count() > 0
         {
-            obstacles = sleep.obstacles(&movers(&self.world, &next));
+            obstacles = sleep.obstacles(&movers(&self.world, &next, &self.touches));
         }
         let mut report = self.report;
         let mut log = Log::default();
@@ -1185,6 +1215,7 @@ impl Simulation {
                     } else {
                         DVec3::ZERO
                     },
+                    mass: body.particle.mass().0,
                     may_sleep: may_sleep
                         && self.loads[body.id.index()].is_empty()
                         && !self.is_pinned(body.id),
@@ -1210,7 +1241,9 @@ impl Simulation {
         let track = self.track_energy;
         // Réveillés immobiles : rien d'autre à changer.
         sleep.check_loads(impulses, &mut self.cache);
-        for id in sleep.settle(&awake, &fixed, impulses, h, &mut self.cache, gaps) {
+        sleep.check_touches(impulses, &self.touches, h, &mut self.cache);
+        let (rule, cache) = ((&self.touches, h), &mut self.cache);
+        for id in sleep.settle(&awake, &fixed, impulses, rule, cache, gaps) {
             if track {
                 change -= self.energy_of(id).0;
             }

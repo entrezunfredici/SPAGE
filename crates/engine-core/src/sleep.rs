@@ -39,6 +39,12 @@ const LOAD_TOLERANCE: f64 = 0.05;
 /// Sommeil partiel : un corps éveillé doit reposer sur la partie endormie, avec
 /// une impulsion reçue à moins de 45° de sa direction d'appui (cosinus).
 const RESTS_ON: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// Corps au contact léger ([`crate::Simulation::set_light_touch`]) : poussée qu'un corps
+/// au repos encaisse sans bouger, relative à son poids. Frottement et assise retiennent
+/// bien plus, sauf un corps plus de cent fois plus haut que large.
+const RESISTS: f64 = 0.01;
+/// Le même, pour un choc : vitesse qu'il pourrait lui donner, en m/s. Sous [`SPEED`].
+const SHRUGS_OFF: f64 = 0.5 * SPEED;
 
 /// Corps tel que le sommeil le regarde.
 #[derive(Clone)]
@@ -73,6 +79,8 @@ pub(crate) struct Mover {
     pub(crate) body: Placed,
     /// Position proposée à la fin du pas.
     pub(crate) end: DVec3,
+    /// Poussée qu'il exerce au plus, en N, si son contact est léger.
+    pub(crate) touch: Option<f64>,
 }
 
 /// Corps éveillé à la fin d'un pas.
@@ -83,8 +91,18 @@ pub(crate) struct Awake {
     /// Force des champs et des modèles, hors contacts, en N. Lue seulement pour un
     /// corps immobile.
     pub(crate) force: DVec3,
+    /// En kg.
+    pub(crate) mass: f64,
     /// Faux pour un corps qui ne doit pas dormir.
     pub(crate) may_sleep: bool,
+}
+
+/// Corps au contact léger, et la poussée qu'ils exercent au plus, en N.
+pub(crate) type Touches = BTreeMap<BodyId, f64>;
+
+/// Vrai si un corps au repos de ce poids (N) ne sent pas cette poussée.
+fn resists(weight: f64, push: f64) -> bool {
+    push <= RESISTS * weight
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +112,9 @@ struct Sleeper {
     orientation: DQuat,
     /// Calculée à l'endormissement : un dormeur ne bouge pas.
     bounds: Bounds,
+    /// En N, et en kg.
+    weight: f64,
+    mass: f64,
     group: u64,
 }
 
@@ -126,6 +147,12 @@ struct Still {
     position: DVec3,
     orientation: DQuat,
     time: f64,
+}
+
+/// Vrai si un corps au repos encaisse ces impulsions : la somme des appuis, puis celle
+/// des chocs.
+fn unmoved([push, shock]: [DVec3; 2], (weight, mass): (f64, f64), time_step: f64) -> bool {
+    resists(weight, push.length() / time_step) && shock.length() <= SHRUGS_OFF * mass
 }
 
 /// Vrai si `center` est franchement à l'intérieur du polygone des points, vus
@@ -446,17 +473,18 @@ impl Sleeping {
         let mut order = Vec::new();
         let mut gone = BTreeSet::new();
         // Chaque perturbateur, la boîte qu'il balaie et sa portée pendant le pas.
-        let mut queue: Vec<(Placed, Bounds, f64)> = movers
+        let mut queue: Vec<(Placed, Bounds, f64, Option<f64>)> = movers
             .iter()
             .map(|mover| {
                 let from = mover.body.position;
                 let bounds =
                     contact::body_bounds(mover.body.shape(), DVec3::ZERO, mover.body.orientation)
                         .swept(from, mover.end, 0.0);
-                (mover.body.clone(), bounds, (mover.end - from).length())
+                let reach = (mover.end - from).length();
+                (mover.body.clone(), bounds, reach, mover.touch)
             })
             .collect();
-        while let Some((body, bounds, reach)) = queue.pop() {
+        while let Some((body, bounds, reach, push)) = queue.pop() {
             if gone.len() == self.groups.len() {
                 break;
             }
@@ -465,6 +493,8 @@ impl Sleeping {
                 .sleepers
                 .iter()
                 .filter(|(_, sleeper)| !gone.contains(&sleeper.group))
+                // Un contact léger ne réveille qu'après coup, s'il est trop fort.
+                .filter(|(_, sleeper)| !push.is_some_and(|push| resists(sleeper.weight, push)))
                 .filter(|&(&id, sleeper)| {
                     // Une partie endormie est touchée par les corps restés
                     // éveillés : seule sa charge la réveille (`check_loads`).
@@ -496,11 +526,43 @@ impl Sleeping {
                     };
                     // Le choc se transmet avec la même portée.
                     let bounds = body.bounds();
-                    queue.push((body, bounds, reach));
+                    queue.push((body, bounds, reach, None));
                 }
             }
         }
         order
+    }
+
+    /// Après la résolution : réveille ce qu'un corps au contact léger a poussé ou heurté
+    /// plus fort que ce qu'un corps au repos encaisse. Retourne les réveillés.
+    pub(crate) fn check_touches(
+        &mut self,
+        impulses: &[ContactImpulse],
+        touches: &Touches,
+        time_step: f64,
+        cache: &mut Cache,
+    ) -> Vec<BodyId> {
+        if touches.is_empty() || self.groups.is_empty() {
+            return Vec::new();
+        }
+        let mut received: BTreeMap<BodyId, [DVec3; 2]> = BTreeMap::new();
+        for impulse in impulses {
+            if touches.contains_key(&impulse.other.0) && self.sleepers.contains_key(&impulse.body) {
+                let sums = received.entry(impulse.body).or_default();
+                sums[usize::from(impulse.impact)] += impulse.impulse;
+            }
+        }
+        let mut woken = Vec::new();
+        for (id, sums) in received {
+            let Some(sleeper) = self.sleepers.get(&id) else {
+                continue;
+            };
+            if !unmoved(sums, (sleeper.weight, sleeper.mass), time_step) {
+                let group = sleeper.group;
+                woken.extend(self.wake_group(group, cache).into_iter().map(|b| b.id));
+            }
+        }
+        woken
     }
 
     /// Après la résolution, sommeil partiel : réveille les parties endormies
@@ -573,7 +635,7 @@ impl Sleeping {
         awake: &[Awake],
         fixed: &[Placed],
         impulses: &[ContactImpulse],
-        time_step: f64,
+        (touches, time_step): (&Touches, f64),
         cache: &mut Cache,
         gaps: &mut Gaps,
     ) -> Vec<BodyId> {
@@ -600,6 +662,42 @@ impl Sleeping {
         if !ready.contains(&true) {
             return Vec::new();
         }
+
+        // Un contact léger ne compte pas : ni appui, ni choc, ni lien entre les corps,
+        // tant que celui qui le reçoit l'encaisse.
+        let mut pressed: BTreeMap<BodyId, [DVec3; 2]> = BTreeMap::new();
+        for impulse in impulses.iter().filter(|_| !touches.is_empty()) {
+            if touches.contains_key(&impulse.other.0) {
+                let sums = pressed.entry(impulse.body).or_default();
+                sums[usize::from(impulse.impact)] += impulse.impulse;
+            }
+        }
+        let steady: BTreeMap<BodyId, f64> = awake
+            .iter()
+            .filter(|_| !touches.is_empty())
+            .map(|item| (item.body.id, item.force.length(), item.mass))
+            .filter(|&(id, weight, mass)| {
+                let sums = pressed.get(&id).copied().unwrap_or_default();
+                unmoved(sums, (weight, mass), time_step)
+            })
+            .map(|(id, weight, _)| (id, weight))
+            .collect();
+        let light = |a: BodyId, b: BodyId| {
+            let ignores = |body: &BodyId, toucher: &BodyId| {
+                touches.get(toucher).is_some_and(|&push| {
+                    steady
+                        .get(body)
+                        .is_some_and(|&weight| resists(weight, push))
+                })
+            };
+            !touches.is_empty() && (ignores(&a, &b) || ignores(&b, &a))
+        };
+        let felt: Vec<ContactImpulse> = impulses
+            .iter()
+            .filter(|impulse| !light(impulse.body, impulse.other.0))
+            .copied()
+            .collect();
+        let impulses = &felt[..];
 
         // Un corps s'appuie sur quelque chose et n'a subi aucun choc.
         let mut supported = BTreeSet::new();
@@ -670,6 +768,7 @@ impl Sleeping {
                 let around = inflate(bounds[current], MARGIN);
                 for &other in near[current].iter().take_while(|&&other| other < n) {
                     if !seen[other]
+                        && !light(id, awake[other].body.id)
                         && around.overlaps(&bounds[other])
                         && awake[current].body.touches(&awake[other].body, gaps)
                     {
@@ -862,6 +961,8 @@ impl Sleeping {
                         position: body.position,
                         orientation: body.orientation,
                         bounds: bounds[i],
+                        weight: awake[i].force.length(),
+                        mass: awake[i].mass,
                         group: number,
                     },
                 ));
@@ -888,7 +989,7 @@ impl Sleeping {
                 .map(|i| awake[i].body.id)
                 .collect()
         } else {
-            BTreeSet::new()
+            touches.keys().copied().collect()
         };
         let mut kept: Vec<Vec<ContactImpulse>> = vec![Vec::new(); done.len()];
         let mut loads: Vec<Option<Load>> = done
@@ -984,6 +1085,7 @@ mod tests {
             velocity,
             angular: DVec3::ZERO,
             force: DVec3::NEG_Z * 100.0,
+            mass: 10.0,
             may_sleep: true,
         };
         let column = Cuboid::new(DVec3::new(0.5, 0.5, 20.0)).unwrap();
@@ -1010,7 +1112,15 @@ mod tests {
         let (mut cache, mut gaps) = (Cache::default(), Gaps::default());
         let fixed = [floor];
         (1..=300).find_map(|step| {
-            let found = sleeping.settle(&awake, &fixed, &[contact], H, &mut cache, &mut gaps);
+            let none = Touches::new();
+            let found = sleeping.settle(
+                &awake,
+                &fixed,
+                &[contact],
+                (&none, H),
+                &mut cache,
+                &mut gaps,
+            );
             let slept = found.contains(&contact.body);
             assert!(!slept || sleeping.impulses().iter().all(|kept| !kept.impact));
             slept.then(|| f64::from(step) * H)

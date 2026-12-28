@@ -113,14 +113,53 @@ impl Default for Precision {
     }
 }
 
+/// Vitesse du temps au jeu. Le pas de calcul ne change pas : il y en a moins par
+/// seconde réelle, donc plus de temps pour chacun.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Speed {
+    #[default]
+    Real,
+    Half,
+    Quarter,
+}
+
+impl Speed {
+    const ALL: [Self; 3] = [Self::Quarter, Self::Half, Self::Real];
+
+    pub fn percent(self) -> u8 {
+        match self {
+            Self::Real => 100,
+            Self::Half => 50,
+            Self::Quarter => 25,
+        }
+    }
+
+    /// Temps simulé par seconde réelle.
+    pub fn factor(self) -> f64 {
+        f64::from(self.percent()) / 100.0
+    }
+
+    /// Vitesse voisine, sans dépasser les extrémités.
+    pub fn step(self, notches: i32) -> Self {
+        let rank = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as i32;
+        Self::ALL[(rank + notches).clamp(0, Self::ALL.len() as i32 - 1) as usize]
+    }
+}
+
 /// Tout ce que le menu des paramètres règle.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     pub play: Play,
     pub precision: Precision,
+    /// Vitesse du temps, au jeu seulement.
+    pub speed: Speed,
+    /// Ralenti et caméra sur les explosions et les écroulements, au jeu seulement.
+    pub spectacle: bool,
     pub help: bool,
     /// Pièces colorées selon leurs efforts.
     pub stress: bool,
+    /// Une pièce à poser se colle à ses voisines et s'aligne sur leurs bords.
+    pub magnet: bool,
     /// Mode éco, choisi par le joueur ; il ne s'applique qu'au jeu.
     pub eco: bool,
     /// Lumière en direct (`live.rs`) à la place de l'affichage ordinaire.
@@ -143,8 +182,11 @@ impl Default for Settings {
         Self {
             play: Play::Game,
             precision: Precision::default(),
+            speed: Speed::default(),
+            spectacle: false,
             help: true,
             stress: false,
+            magnet: true,
             eco: false,
             live: false,
             sound: 3,
@@ -170,6 +212,15 @@ mod tests {
         assert_eq!(Precision::default().step(-9).level(), 1);
         assert!(!Play::Lab.precision().effort().sleeping);
         assert!(Play::Game.precision().effort().sleeping);
+    }
+
+    #[test]
+    fn time_runs_at_full_speed_unless_slowed() {
+        assert_eq!(Settings::default().speed.factor(), 1.0);
+        assert_eq!(Speed::Real.step(1), Speed::Real);
+        assert_eq!(Speed::Real.step(-1).percent(), 50);
+        assert_eq!(Speed::Real.step(-2).percent(), 25);
+        assert_eq!(Speed::Quarter.step(-1), Speed::Quarter);
     }
 
     #[test]

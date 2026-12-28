@@ -7,6 +7,7 @@ use glam::{Mat4, Vec3};
 /// Champ vertical, en radians.
 pub const FIELD_OF_VIEW: f32 = std::f32::consts::FRAC_PI_3;
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub eye: DVec3,
     /// Lacet autour de `z`, en radians ; 0 regarde vers `+x`.
@@ -22,6 +23,27 @@ impl Camera {
             eye: DVec3::new(0.0, -4.5, 1.8),
             yaw: std::f64::consts::FRAC_PI_2,
             pitch: -0.2,
+        }
+    }
+
+    /// Placée en `eye`, regardant `target`.
+    pub fn facing(eye: DVec3, target: DVec3) -> Self {
+        let ahead = target - eye;
+        Self {
+            eye,
+            yaw: ahead.y.atan2(ahead.x),
+            pitch: ahead.z.atan2(ahead.x.hypot(ahead.y)),
+        }
+    }
+
+    /// À la part `way` du chemin vers `other`, en tournant du côté le plus court.
+    pub fn toward(&self, other: &Self, way: f64) -> Self {
+        use std::f64::consts::{PI, TAU};
+        let turn = (other.yaw - self.yaw + PI).rem_euclid(TAU) - PI;
+        Self {
+            eye: self.eye.lerp(other.eye, way),
+            yaw: self.yaw + way * turn,
+            pitch: self.pitch + way * (other.pitch - self.pitch),
         }
     }
 

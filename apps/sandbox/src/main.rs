@@ -25,6 +25,7 @@ mod shadow;
 mod sizes;
 mod sketch;
 mod sound;
+mod spectacle;
 mod storage;
 mod sun;
 mod tracer;
@@ -38,19 +39,21 @@ use camera::Camera;
 use scene::{Kind, Scene, TIME_STEP};
 
 const USAGE: &str = "\
-Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition]
-                [options]
+Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition
+                | feu | petrole | explosion] [options]
 
 La fenêtre s'ouvre sur le choix du mode : jeu ou laboratoire.
 
 Commandes dans la fenêtre :
-  O ou Échap      paramètres (précision, affichage, menu principal)
+  O ou Échap      paramètres (précision, vitesse du temps, mode spectaculaire,
+                  affichage, menu principal)
   P puis R        laboratoire : lancer le calcul, puis revoir ce qui est calculé
   clic            capturer la souris, puis regarder autour
   ZQSD            se déplacer (WASD sur un clavier anglais)
   Espace / Maj    monter / descendre
   clic droit      poser, puis choisir la fixation à la molette et valider
-                  (Tab : passer d'un contact à l'autre pour les régler à part)
+                  (Tab : passer d'un contact à l'autre pour les régler à part) ;
+                  maintenu, les flèches déplacent la pièce de 1 cm (Ctrl : 1 mm)
   clic gauche     retirer la pièce visée
   clic molette    reprendre les réglages de la pièce visée
   molette         régler ; Tab maintenu : choisir le réglage
@@ -61,6 +64,12 @@ Commandes dans la fenêtre :
   B               percer : le clic droit creuse un trou de la forme choisie,
                   de la profondeur de sa hauteur
   X G F           efforts en couleur, grille, lancer une boule
+  K               chalumeau : chauffer la pièce visée, allumer le bois ou le
+                  combustible
+  J maintenu      jet d'eau, dans toutes les scènes : arroser, remplir, éteindre
+  N               faire exploser un nuage d'essence au point visé
+  E               attraction : la pièce à poser se colle aux voisines et
+                  s'aligne sur leurs bords (active au départ)
   Ctrl gauche     courir, pour percuter
   I               photo : lumière calculée rayon par rayon, scène figée
                   (Entrée : enregistrer en PNG, I ou Échap : fermer)
@@ -68,7 +77,8 @@ Commandes dans la fenêtre :
   L               lumière en direct : ombres et reflets calculés, ou affichage
                   ordinaire
   1 à 9           scènes mur, tour, formes, chantier, mou, eau, lave, air, etats
-  0 et suivante   scènes fonte et ebullition
+  0 et suivantes  scènes fonte, ebullition, feu, petrole et explosion
+                  (toutes sont aussi dans le menu, ligne SCENE)
   flèches         scène etats : température (gauche, droite), pression (haut, bas) ;
                   fonte et ebullition : chaleur du fond (haut, bas)
   Retour / P / H  recommencer / pause / aide
@@ -140,6 +150,18 @@ fn main() -> ExitCode {
             }
             "ebullition" => {
                 kind = Kind::Boiling;
+                true
+            }
+            "feu" => {
+                kind = Kind::Fire;
+                true
+            }
+            "petrole" => {
+                kind = Kind::Oil;
+                true
+            }
+            "explosion" => {
+                kind = Kind::Blast;
                 true
             }
             "--screenshot" => {

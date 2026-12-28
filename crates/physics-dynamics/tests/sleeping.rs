@@ -396,3 +396,66 @@ fn without_a_restless_body_partial_sleep_changes_nothing() {
     assert_eq!(partial.sleeping_bodies(), 3);
     assert_eq!(fingerprint(&whole, &ids), fingerprint(&partial, &ids));
 }
+
+/// Cube de `mass` kg posé, poussé de côté par un cube de 10 kg à la force de `push` N.
+/// Retourne s'il dort à la fin, et de combien il a bougé.
+fn leaned_on(mass: f64, push: f64, light: bool) -> (bool, f64) {
+    let start = DVec3::new(0.0, 0.0, SIDE / 2.0);
+    let beside = start - DVec3::X * (SIDE + 0.001);
+    let (mut simulation, ids) = world(true, &[beside, DVec3::new(9.0, 0.0, SIDE / 2.0)]);
+    let heavy = Particle::new(Position(start), Velocity(DVec3::ZERO), Mass(mass)).unwrap();
+    let heavy = simulation.add_body(heavy, Vec::new()).unwrap();
+    simulation.set_collider(heavy, cube()).unwrap();
+    if light {
+        simulation.set_light_touch(ids[0], Some(100.0)).unwrap();
+    }
+    for _ in 0..360 {
+        simulation
+            .apply_impulse(ids[0], DVec3::X * push * H)
+            .unwrap();
+        simulation.advance().unwrap();
+    }
+    let moved = position(&simulation, heavy).x;
+    (simulation.is_asleep(heavy), moved)
+}
+
+#[test]
+fn a_light_touch_lets_only_a_far_heavier_body_sleep() {
+    // 2 t : 1 % du poids fait 196 N.
+    let (slept, moved) = leaned_on(2000.0, 90.0, true);
+    assert!(slept && moved.abs() < 1e-3, "{moved}");
+    // Même corps, contact ordinaire : il reste éveillé.
+    assert!(!leaned_on(2000.0, 90.0, false).0);
+    // 100 kg : éveillé, et poussé pour de bon au-delà du frottement.
+    assert!(!leaned_on(100.0, 90.0, true).0);
+    let (_, moved) = leaned_on(10.0, 150.0, true);
+    assert!(moved > 0.5, "{moved}");
+    // Plus fort que déclaré : le corps se réveille.
+    assert!(!leaned_on(2000.0, 400.0, true).0);
+}
+
+#[test]
+fn a_light_touch_still_wakes_what_it_strikes_hard() {
+    // 100 kg·m/s sur 5 t : 2 cm/s possibles. À 1 m/s, dix fois moins.
+    for (speed, wakes) in [(10.0, true), (1.0, false)] {
+        let start = DVec3::new(0.0, 0.0, SIDE / 2.0);
+        let (mut simulation, ids) = world(true, &[start - DVec3::X * 4.0]);
+        let heavy = Particle::new(Position(start), Velocity(DVec3::ZERO), Mass(5000.0)).unwrap();
+        let heavy = simulation.add_body(heavy, Vec::new()).unwrap();
+        simulation.set_collider(heavy, cube()).unwrap();
+        simulation.set_light_touch(ids[0], Some(100.0)).unwrap();
+        run(&mut simulation, 120);
+        assert!(simulation.is_asleep(heavy));
+        let thrown = start - DVec3::X * (SIDE + 0.02) + DVec3::Z * 0.05;
+        simulation.set_position(ids[0], Position(thrown)).unwrap();
+        simulation
+            .apply_impulse(ids[0], DVec3::X * 10.0 * speed)
+            .unwrap();
+        let mut woke = false;
+        for _ in 0..10 {
+            simulation.advance().unwrap();
+            woke |= !simulation.is_asleep(heavy);
+        }
+        assert_eq!(woke, wakes, "{speed} m/s");
+    }
+}

@@ -66,6 +66,11 @@ impl Glide {
         self.shown = (self.shown + elapsed * self.pace * lag).min(self.span);
     }
 
+    /// Le temps vient d'être ralenti à cette vitesse : l'image n'attend pas de le mesurer.
+    pub fn limit(&mut self, speed: f64) {
+        self.pace = self.pace.min(speed);
+    }
+
     /// Un état plus récent de `simulated` secondes va remplacer `old`.
     pub fn arrive(&mut self, old: &View, simulated: f64) {
         self.from = old

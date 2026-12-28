@@ -246,3 +246,47 @@ fn thin_slices_left_between_holes_do_not_crack_on_their_own() {
         }
     }
 }
+
+/// Un souffle met en mouvement un bloc libre, laisse debout un mur ancré s'il est faible, et
+/// l'arrache s'il est fort.
+#[test]
+fn a_pressure_moves_a_free_block_and_tears_a_bonded_one() {
+    for (fixing, force, goes) in [
+        (Fixing::Resting, 2e4, true),
+        (Fixing::Anchor, 1e3, false),
+        (Fixing::Anchor, 4e4, true),
+    ] {
+        let (mut simulation, mut structures) = world();
+        let id = put(
+            &mut simulation,
+            &mut structures,
+            part(
+                DVec3::new(-0.2, -0.2, 0.0),
+                DVec3::new(0.2, 0.2, 0.4),
+                "BETON",
+            ),
+            fixing,
+        );
+        assert_eq!(structures.anchored(id), fixing == Fixing::Anchor);
+        let center = structures.pose(&simulation, id).unwrap().0;
+        structures.press(id, center, DVec3::X * force);
+        let report = structures.step(&mut simulation).unwrap();
+        assert_eq!(
+            report.broken.len(),
+            usize::from(goes && fixing == Fixing::Anchor)
+        );
+        let speed = structures
+            .body(id)
+            .and_then(|body| simulation.body(body))
+            .map_or(0.0, |b| b.velocity().0.x);
+        println!("{fixing:?} {force} N : {speed} m/s");
+        if goes {
+            let mass = 0.4f64.powi(3) * Material::named("BETON").unwrap().density;
+            let whole = force * H / mass;
+            // Le frottement du sol en reprend une petite part.
+            assert!(speed > whole - 0.1 && speed <= whole * (1.0 + 1e-9));
+        } else {
+            assert_eq!(speed, 0.0);
+        }
+    }
+}

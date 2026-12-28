@@ -11,6 +11,7 @@ members = [
     "crates/physics-acoustics",
     "crates/physics-fluids",
     "crates/physics-thermal",
+    "crates/physics-chemistry",
     "apps/simulation-cli",
     "apps/sandbox",
     "benchmarks",
@@ -28,6 +29,7 @@ hecs = { version = "0.11.2", default-features = false, features = ["std"] }
 engine-core = { path = "crates/engine-core" }
 physics-dynamics = { path = "crates/physics-dynamics" }
 physics-thermal = { path = "crates/physics-thermal" }
+physics-chemistry = { path = "crates/physics-chemistry" }
 
 # Version optimisée : toute la chaîne est compilée d'un bloc. Environ 10 % plus
 # rapide sur la casse, mêmes résultats au bit près ; compilation plus longue.

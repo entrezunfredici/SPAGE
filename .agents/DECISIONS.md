@@ -38,6 +38,9 @@
 | [ADR 0035 — Gaz qui se dilate et corps dans l'air](design/adr/0035-expanding-gas-and-bodies-in-air.md) | Accepté, implémenté |
 | [ADR 0036 — États de la matière et liquide qui durcit](design/adr/0036-states-of-matter.md) | Accepté, implémenté |
 | [ADR 0037 — Pièces qui fondent et liquide qui bout](design/adr/0037-melting-bodies-and-boiling.md) | Accepté, implémenté |
+| [ADR 0038 — Feu, explosions et réactions chimiques](design/adr/0038-fire-explosions-and-chemistry.md) | Accepté, implémenté |
+| [ADR 0039 — Eau versée hors des bassins](design/adr/0039-shallow-water.md) | Accepté, implémenté |
+| [ADR 0040 — Deux liquides, bassins qu'on remplit et eau des toits](design/adr/0040-two-liquids-and-poured-tanks.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

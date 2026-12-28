@@ -313,13 +313,13 @@ impl Warmth {
     }
 
     /// `−u·∇f` dans la maille `i`, même si la vitesse a une divergence. `at_wall` donne `f`
-    /// contre une paroi de température connue.
+    /// contre une paroi de température connue ; `None` : la valeur de la maille voisine.
     pub(crate) fn carry(
         &self,
         grid: &Links,
         velocity: &Faces,
         f: &[f64],
-        at_wall: impl Fn(f64) -> f64,
+        at_wall: impl Fn(f64) -> Option<f64>,
         i: usize,
     ) -> f64 {
         (0..3)
@@ -384,7 +384,7 @@ impl Warmth {
         if let Some((viscosity, prandtl)) = eddies {
             kappa += 0.5 * (viscosity[j] + viscosity[k]) / prandtl;
         }
-        u * self.carried(grid, u, t, a, [j, k], |t| t) - kappa * (t[k] - t[j]) / grid.spacing[a]
+        u * self.carried(grid, u, t, a, [j, k], Some) - kappa * (t[k] - t[j]) / grid.spacing[a]
     }
 
     /// Valeur de `f` emportée à la vitesse `u` entre les mailles `j` et `k = j + 1`.
@@ -395,7 +395,7 @@ impl Warmth {
         f: &[f64],
         a: usize,
         [j, k]: [usize; 2],
-        at_wall: impl Fn(f64) -> f64,
+        at_wall: impl Fn(f64) -> Option<f64>,
     ) -> f64 {
         if !self.heat.bounded {
             return 0.5 * (f[j] + f[k]);
@@ -405,7 +405,9 @@ impl Warmth {
         let behind = match grid.neighbor(up, a, u < 0.0) {
             Some(l) => f[up] - f[l],
             None => match self.heat.walls[a][usize::from(u < 0.0)] {
-                ThermalWall::Temperature(wall) => 2.0 * (f[up] - at_wall(wall)),
+                ThermalWall::Temperature(wall) => {
+                    at_wall(wall).map_or(0.0, |wall| 2.0 * (f[up] - wall))
+                }
                 _ => 0.0,
             },
         };

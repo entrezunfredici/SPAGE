@@ -128,6 +128,8 @@ pub struct Status<'a> {
     pub choosing: bool,
     /// Pose dont les fixations sont en cours de choix.
     pub placing: Option<&'a Pending>,
+    /// Le clic de la pose est encore tenu.
+    pub holding: bool,
     /// Dimensions en cours de saisie.
     pub sizes: Option<&'a Sizes>,
     pub message: &'a str,
@@ -212,6 +214,9 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
     lines.extend_from_slice(scene.notes());
     if let Some(pending) = status.placing {
         lines.push(String::new());
+        if status.holding {
+            lines.push("FLECHES: DEPLACER DE 1 CM   (CTRL: 1 MM)".into());
+        }
         lines.extend(pending.lines());
     } else if let Some(sizes) = status.sizes {
         lines.push(String::new());
@@ -229,12 +234,15 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         lines.extend(
             [
                 "CLIC DROIT: POSER   CLIC GAUCHE: RETIRER   CLIC MOLETTE: PIPETTE",
+                "CLIC DROIT MAINTENU + FLECHES: AJUSTER LA PIECE A POSER",
                 "TAB MAINTENU + MOLETTE: CHOISIR LE REGLAGE   MOLETTE: REGLER",
                 "T: ECRIRE LES DIMENSIONS   C: DESSINER UNE FORME   B: PERCER",
-                "X: VOIR LES EFFORTS   G: GRILLE   F: LANCER UNE BOULE",
+                "X: VOIR LES EFFORTS   F: LANCER UNE BOULE",
+                "K: CHALUMEAU (CHAUFFER, ALLUMER)   N: EXPLOSION AU POINT VISE",
+                "J MAINTENU: JET D EAU   E: ATTRACTION ENTRE PIECES   G: GRILLE",
                 "L: LUMIERE EN DIRECT   I: PHOTO CALCULEE   O: SON, REGLAGES",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
-                "1 A 9, 0 ET TOUCHE SUIVANTE: SCENES",
+                "1 A 9, 0 ET SUIVANTES: SCENES   (EAU: 6, OU PAR LE MENU: O)",
                 "RETOUR ARRIERE: RECOMMENCER   P: PAUSE   H: MASQUER",
                 "O OU ECHAP: PARAMETRES   LABORATOIRE: P LANCER, R REVOIR",
             ]
@@ -323,12 +331,18 @@ mod tests {
     fn every_character_of_the_menus_has_a_glyph() {
         let mut settings = Settings::default();
         let files = Menu::files(vec!["scenario-01.spg".into(), "replay-09.spr".into()]);
-        for mut menu in [Menu::new(Page::Home), Menu::new(Page::Settings), files] {
+        let early = Menu::new(Page::Settings).with_playing(false);
+        for mut menu in [
+            Menu::new(Page::Home),
+            Menu::new(Page::Settings),
+            early,
+            files,
+        ] {
             for level in 1..=Precision::LEVELS {
                 settings.precision = Precision::new(level);
                 for play in [Play::Game, Play::Lab] {
                     settings.play = play;
-                    for _ in 0..10 {
+                    for _ in 0..20 {
                         menu.move_by(1);
                         for line in menu.lines(&settings) {
                             for c in line.chars() {
@@ -372,6 +386,7 @@ mod tests {
                 drilling: true,
                 choosing,
                 placing,
+                holding: true,
                 sizes: Some(&sizes),
                 message: "RUPTURE: COLLE (123 %)",
                 help: true,

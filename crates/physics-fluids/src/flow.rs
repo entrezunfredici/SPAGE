@@ -3,7 +3,7 @@
 use engine_core::{Compute, DVec3};
 
 use crate::{
-    Body, Boundary, FluidError, Grid, Heat, gas::Mixed, grid::Links, heat::Warmth,
+    Body, Boundary, FluidError, Grid, Heat, burn::Burning, gas::Mixed, grid::Links, heat::Warmth,
     poisson::Poisson, subgrid::Subgrid,
 };
 
@@ -77,6 +77,9 @@ pub struct Flow {
     pub(crate) mixed: Mixed,
     /// Débit qui peut manquer à une maille pendant un pas, en parts de maille.
     pub(crate) volume_error: f64,
+    pub(crate) burning: Option<Burning>,
+    /// Part du gaz remplacée par de l'air frais, en 1/s ; vide : boîte fermée.
+    pub(crate) renewal: Vec<f64>,
 }
 
 impl Flow {
@@ -128,6 +131,8 @@ impl Flow {
             bodies: Vec::new(),
             mixed: Mixed::default(),
             volume_error: 1e-11,
+            burning: None,
+            renewal: Vec::new(),
         };
         flow.project();
         if !flow.stage_is_finite() {

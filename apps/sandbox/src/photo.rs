@@ -21,6 +21,7 @@ use physics_structures::Family;
 use crate::build::Mesh;
 use crate::camera::{Camera, FIELD_OF_VIEW};
 use crate::mesh::{self, Vertex};
+use crate::scene::flood::FLOOD_MESH;
 use crate::scene::water::WATER_MESH;
 use crate::scene::{Drawn, View, Visual, compute};
 use crate::screenshot::{SIZE, write_png};
@@ -237,7 +238,7 @@ pub fn optics(
         let look = body.visual;
         let (at, turn, scale) = (body.position, body.orientation, look.scale);
         let surface = match look.mesh {
-            Mesh::Fragment(WATER_MESH) if look.opacity < 1.0 => pool(&look)?,
+            Mesh::Fragment(WATER_MESH | FLOOD_MESH) if look.opacity < 1.0 => pool(&look)?,
             _ => surface(&look)?,
         };
         let vertices: Arc<[Vertex]> = match look.mesh {

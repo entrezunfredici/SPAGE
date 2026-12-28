@@ -33,6 +33,7 @@ pub fn save(
         drilling: false,
         choosing: false,
         placing: None,
+        holding: false,
         sizes: None,
         message: "",
         help,

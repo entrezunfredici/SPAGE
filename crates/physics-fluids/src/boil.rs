@@ -71,7 +71,7 @@ impl FreeSurfaceFlow {
     }
 
     /// Axe de la pesanteur, et sens dans lequel les bulles montent.
-    fn upward(&self) -> (usize, f64) {
+    pub(crate) fn upward(&self) -> (usize, f64) {
         let g = self.gravity;
         let axis = (0..3).fold(0, |b, a| if g[a].abs() > g[b].abs() { a } else { b });
         (axis, -g[axis].signum())

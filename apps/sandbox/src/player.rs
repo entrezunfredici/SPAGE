@@ -70,6 +70,8 @@ impl Player {
         let body = simulation.add_body(particle, Vec::new())?;
         // Ni rebond ni frottement : on ne s'accroche pas aux parois.
         simulation.set_collider(body, Collider::new(Arc::new(Upright), 0.0)?)?;
+        // Debout contre un mur, il ne garde pas toute la construction éveillée.
+        simulation.set_light_touch(body, Some(FORCE))?;
         Ok(Self { body })
     }
 

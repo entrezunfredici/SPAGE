@@ -335,7 +335,11 @@ pub struct Brush {
     /// Rotations autour des axes fixes de la scène, en radians, appliquées dans
     /// l'ordre `x`, `y`, puis `z` (la verticale).
     pub angles: DVec3,
+    /// Grille.
     pub snap: bool,
+    /// Attraction vers les pièces voisines (`scene/magnet.rs`), selon les
+    /// paramètres du joueur.
+    pub magnet: bool,
 }
 
 impl Default for Brush {
@@ -348,6 +352,7 @@ impl Default for Brush {
             material: &MATERIALS[0],
             angles: DVec3::ZERO,
             snap: true,
+            magnet: false,
         }
     }
 }

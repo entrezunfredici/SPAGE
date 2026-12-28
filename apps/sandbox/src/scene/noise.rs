@@ -16,7 +16,7 @@ type Touching = BTreeMap<(PartId, BodyId, Option<PartId>), Vec<Blow>>;
 /// Appuis du dernier pas et pièce en face, par pièce qui les reçoit.
 type Resting = BTreeMap<PartId, Vec<(ContactImpulse, Option<PartId>)>>;
 /// Position, vitesse et rotation d'un corps avant le pas.
-type Motion = (DVec3, DVec3, DVec3);
+pub(super) type Motion = (DVec3, DVec3, DVec3);
 
 impl Scene {
     /// Bruits du dernier pas, une seule fois.

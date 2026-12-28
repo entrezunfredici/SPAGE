@@ -237,6 +237,7 @@ impl Simulation {
                         orientation: flight.solid.orientation,
                     },
                     end: flight.solid.end,
+                    touch: None,
                 })
                 .collect();
             for (id, position, orientation, collider) in sleep.obstacles(&movers) {

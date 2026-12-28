@@ -669,3 +669,50 @@ Tolérances fixées ou ajustées après les premiers calculs. La boule de Stokes
 Seule la colonne à 12 mailles a été recalculée après la correction de l'emballement (sans traînée) ; celles à 8 et 16 datent d'avant. Sur la grande chute, élargir la cuve à 1,6 m change le premier creux de `0,002` et le pic de `0,007`. Le schéma ne converge pas exactement vers les mesures : à la grande chute, le premier creux s'en éloigne un peu en raffinant. Les extrema sont trop hauts, dans le sens attendu sans viscosité ; à cette chute, le code sans viscosité comparé dans l'article (FNPF) donne aussi un pic trop haut, `0,71`. Explication plausible, non démontrée. L'incertitude des mesures est d'environ `0,003`.
 
 **Tolérances revues après exécution.** Volume : `5e-4` au lieu de `1e-4`. Équilibre : 2 mm au lieu de 1 mm. Celles de la sphère, de la traînée et de l'emballement ont été fixées après les premiers calculs.
+
+## Réactions chimiques, feu et explosions
+
+Fiches [réactions](../knowledge/physics/chemistry/reactions.md), [feu](../knowledge/physics/chemistry/fire.md) et [souffle](../knowledge/physics/fluid-dynamics/blast-waves.md) ; tests `crates/physics-chemistry/tests/reactions.rs`, `crates/physics-fluids/tests/{fire,blast}.rs`, `crates/physics-thermal/tests/skin.rs`. Tolérances de la flamme et du TNT fixées après mesure.
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| Flammes sans perte : méthane, isooctane, dodécane | Cantera 3.2 : 2224,6, 2270,6 et 2276,3 K | Écart `1e-5` |
+| Emballement d'une réaction d'Arrhenius | Cantera 3.2, délai | Écart `1e-5` |
+| Combustible et fumée dans une boîte ; oxygène à l'extinction | Bilans ; part de masse 0,15 | 1 % ; 0,151 |
+| Feu de méthane de 57,5 kW, brûleur de 30 cm, mailles de 10 cm (test long) | McCaffrey (1979), axe | Puissance 0,4 % ; de 0,25 à 1,45 m : échauffement de −39 à +14 %, vitesse de −16 à +17 % |
+| Tube de Sod | Solution exacte | Écart moyen 0,0064, puis 0,0020 sur la grille fine |
+| Choc réfléchi par un mur, par un solide | Solution exacte, 23,5 bar | 0,01 % ; 0,1 % |
+| Explosion forte | Sedov | Front 3,8 puis 2,8 % trop loin |
+| 1 kg de TNT à 0,9, 1,0 et 1,1 m, mailles de 3 cm | Díaz et Rigby (2022) | Pic 17, 12 et 7 % trop bas (tolérance 20 %) |
+| Solide épais chauffé par un flux constant, 20, 40 et 60 s | Solution exacte de la conduction | Surface 2,6, 1,4 et 1,0 % trop froide |
+
+## Nappe d'eau peu profonde
+
+[Fiche](../knowledge/physics/fluid-dynamics/shallow-water.md) ; tests `crates/physics-fluids/tests/shallow.rs` et `apps/sandbox/src/scene.rs`. Écart moyen rapporté à la hauteur d'eau de départ. Tolérances fixées après les premières mesures, sauf celles des bilans.
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| Barrage rompu sur sol sec, 100 puis 400 mailles | Ritter | 0,51 puis 0,13 % |
+| Barrage rompu sur de l'eau, 100 puis 400 mailles | Stoker | 0,51 puis 0,13 % |
+| Nappe qui tourne dans une cuvette, un tour, 40² puis 80² mailles | Thacker | 1,1 puis 0,33 % |
+| Lac au repos autour d'une île | Immobile | Moins de `1e-10` m/s |
+| Film visqueux sur une pente | `g sin α h² / 3ν` | `1e-5` |
+| Flaque de 10 L versée doucement | Épaisseur imposée 3 mm | 2,55 mm |
+| 40 inondations tirées au hasard, sol qui bouge, bords ouverts | Bilan de volume | `1e-9` ou mieux |
+| Bac à sable : pavé de pin qui flotte | Archimède, tirant 0,150 m | 0,156 m |
+| Bac à sable : mur de béton de 20 × 80 cm devant l'eau | Bascule calculée à 0,61 m d'eau | Immobile à 0,45 m, emporté à 0,75 m |
+| Bac à sable : jet de 60 L sur une dalle de 2 × 2 m avec muret | Bilan de volume | `1e-9` ; rien sous la dalle, 7 L dessus, le reste au sol |
+| Bac à sable : 40 cm d'eau dans un bassin bâti sur une dalle | Béton immobile, pin emporté | 0,00 m et 2,4 m |
+
+## Deux liquides et liquide versé
+
+[Fiche](../knowledge/physics/fluid-dynamics/two-liquids.md) ; tests `crates/physics-fluids/tests/layers.rs` et `apps/sandbox/src/scene.rs`. Tolérances fixées après les premières mesures.
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| Pétrole au repos sur de l'eau | Immobile ; `ρ g h` des deux couches | Moins de `1e-6` m/s ; pression au fond à `1e-3` |
+| Onde entre les deux liquides, 16, 32 puis 64 mailles | Théorie, avec l'inertie de l'eau partout | Période 7,2, 4,0 puis 2,6 % trop longue (tolérance 3 %) |
+| Pétrole mêlé à 30 % autour d'un cube qui flotte, 12 s | Séparation, volume conservé | Moins de 2 % au fond, plus de 90 % en surface |
+| 60 L versés près d'un corps, sous du pétrole | Bilan de volume | `1e-3` |
+| Bac à sable : jet de 60 L dans les cinq bassins | Volume gagné | 0,1 % en eau et pétrole ; tout part en vapeur sur la lave et le métal |
+| Bac à sable : plaque d'acier au-dessus d'un feu | Échauffement au-dessus réduit de plus de moitié | 369 K au lieu de 662 K |

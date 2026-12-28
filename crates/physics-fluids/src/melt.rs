@@ -312,33 +312,7 @@ impl Warmth {
     /// Prolonge l'énergie du liquide dans les mailles couvertes par un corps, qui la
     /// rendra en s'écartant.
     pub(crate) fn extend(&mut self, grid: &Grid, fraction: &[f64], hidden: &[Option<DVec3>]) {
-        let mut known: Vec<bool> = (0..grid.len())
-            .map(|i| hidden[i].is_none() && fraction[i] > NEGLIGIBLE)
-            .collect();
-        let mut left: Vec<usize> = (0..grid.len()).filter(|&i| hidden[i].is_some()).collect();
-        loop {
-            let found: Vec<(usize, f64)> = (left.iter())
-                .filter_map(|&i| {
-                    let sources = || {
-                        (0..3)
-                            .filter(|&a| !grid.is_invariant(a))
-                            .flat_map(|a| [false, true].map(|f| grid.neighbor(i, a, f)))
-                            .flatten()
-                            .filter(|&j| known[j])
-                    };
-                    let count = sources().count();
-                    let sum: f64 = sources().map(|j| self.energy[j]).sum();
-                    (count > 0).then(|| (i, sum / count as f64))
-                })
-                .collect();
-            if found.is_empty() {
-                return;
-            }
-            for (i, energy) in found {
-                (self.energy[i], known[i]) = (energy, true);
-            }
-            left.retain(|&i| !known[i]);
-        }
+        extend(&mut self.energy, grid, fraction, hidden);
     }
 
     /// Conduction, parois, air et corps pendant `time_step`, pour un liquide de masse
@@ -597,6 +571,37 @@ impl Warmth {
 
 /// Plus petite part libre d'une maille qui porte de la chaleur.
 const NARROWEST: f64 = 0.1;
+
+/// Prolonge `values`, connues là où il y a du liquide, dans les mailles couvertes par un corps.
+pub(crate) fn extend(values: &mut [f64], grid: &Grid, fraction: &[f64], hidden: &[Option<DVec3>]) {
+    let mut known: Vec<bool> = (0..grid.len())
+        .map(|i| hidden[i].is_none() && fraction[i] > NEGLIGIBLE)
+        .collect();
+    let mut left: Vec<usize> = (0..grid.len()).filter(|&i| hidden[i].is_some()).collect();
+    loop {
+        let found: Vec<(usize, f64)> = (left.iter())
+            .filter_map(|&i| {
+                let sources = || {
+                    (0..3)
+                        .filter(|&a| !grid.is_invariant(a))
+                        .flat_map(|a| [false, true].map(|f| grid.neighbor(i, a, f)))
+                        .flatten()
+                        .filter(|&j| known[j])
+                };
+                let count = sources().count();
+                let sum: f64 = sources().map(|j| values[j]).sum();
+                (count > 0).then(|| (i, sum / count as f64))
+            })
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        for (i, energy) in found {
+            (values[i], known[i]) = (energy, true);
+        }
+        left.retain(|&i| !known[i]);
+    }
+}
 
 /// Part libre de la maille `i` ; `open` est vide sans corps.
 pub(crate) fn share_of(open: &[f64], i: usize) -> f64 {

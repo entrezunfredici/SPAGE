@@ -31,11 +31,12 @@ use crate::physics::{Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
 use crate::replay::{Playback, Recording};
-use crate::scene::{Drawn, Kind, Pending, Scene, TIME_STEP, View, compute};
+use crate::scene::{Drawn, Kind, Pending, Refusal, Scene, TIME_STEP, View, compute};
 use crate::settings::{Play, Precision, Settings};
 use crate::sizes::Sizes;
 use crate::sketch::{Drawing, Tool};
 use crate::sound::{Ear, Speaker};
+use crate::spectacle::Spectacle;
 use crate::storage::{self, Saved, Scenario};
 
 /// Au-delà, la simulation ralentit au lieu de bloquer l'affichage.
@@ -61,11 +62,29 @@ enum Action {
         eye: DVec3,
         forward: DVec3,
     },
+    /// Glisser la pose en attente, vers la droite et vers le haut, en mètres.
+    Nudge {
+        forward: DVec3,
+        right: f64,
+        up: f64,
+    },
+    /// Clic droit relâché : une pose sans fixation à choisir se termine.
+    Release,
     Pick {
         eye: DVec3,
         forward: DVec3,
     },
     Throw {
+        eye: DVec3,
+        forward: DVec3,
+    },
+    /// Chauffer ou allumer ce qui est visé.
+    Torch {
+        eye: DVec3,
+        forward: DVec3,
+    },
+    /// Faire exploser un nuage d'essence au point visé.
+    Explode {
         eye: DVec3,
         forward: DVec3,
     },
@@ -262,11 +281,18 @@ struct App {
     /// Lisse le mouvement des pièces entre deux états calculés, en jeu.
     glide: Glide,
     actions: Vec<Action>,
+    /// Le regard du joueur ; [`App::viewpoint`] donne celui de l'écran.
     camera: Camera,
+    /// Ralenti et caméra du mode spectaculaire.
+    spectacle: Spectacle,
+    /// Vitesse du temps à la dernière image.
+    speed: f64,
     brush: Brush,
     mode: Mode,
     /// Pose en attente du choix de la fixation.
     placing: Option<Pending>,
+    /// Le clic qui a commencé la pose est encore tenu : les flèches la déplacent.
+    holding: bool,
     /// Dimensions en cours de saisie.
     sizes: Option<Sizes>,
     /// Le clic droit perce au lieu de poser.
@@ -329,6 +355,7 @@ impl App {
                     // Ses pièces peuvent porter les mêmes identifiants.
                     self.glide = Glide::default();
                     self.view = scene.view();
+                    self.spectacle = Spectacle::new();
                     scene.set_precision(self.settings.precision);
                     scene.set_eco(self.settings.eco_active());
                     self.camera = Camera::new();
@@ -366,12 +393,9 @@ impl App {
                     None => match scene.prepare(&brush, eye, forward) {
                         Ok(Ok(mut pending)) => {
                             pending.prefer(self.last_fixing);
-                            // Sans choix à faire, la pose est immédiate.
-                            if pending.has_choice() {
-                                self.placing = Some(pending);
-                                return;
-                            }
-                            pending
+                            // Attend au moins que le clic soit relâché.
+                            self.placing = Some(pending);
+                            return;
                         }
                         Ok(Err(refusal)) => {
                             self.message = refusal.message().into();
@@ -388,6 +412,24 @@ impl App {
                     eprintln!("pose refusée : {error}");
                 }
             }
+            Action::Nudge { forward, right, up } => {
+                if let Some(pending) = self.placing.take() {
+                    let (pending, moved) = scene.nudge(pending, forward, right, up);
+                    self.placing = Some(pending);
+                    self.message = if moved {
+                        String::new()
+                    } else {
+                        Refusal::Occupied.message().into()
+                    };
+                }
+            }
+            Action::Release => {
+                if let Some(pending) = self.placing.take_if(|pending| !pending.has_choice())
+                    && let Err(error) = scene.confirm(pending)
+                {
+                    eprintln!("pose refusée : {error}");
+                }
+            }
             Action::Drill {
                 brush,
                 eye,
@@ -399,7 +441,9 @@ impl App {
             },
             Action::Pick { eye, forward } => {
                 if let Some(brush) = scene.pick(eye, forward) {
-                    self.brush = brush;
+                    // La grille reste comme le joueur l'a mise.
+                    let snap = self.brush.snap;
+                    self.brush = Brush { snap, ..brush };
                 }
             }
             Action::Body(eye) => {
@@ -412,6 +456,12 @@ impl App {
                     eprintln!("action refusée : {error}");
                 }
             }
+            Action::Torch { eye, forward } => self.message = scene.torch(eye, forward).into(),
+            Action::Explode { eye, forward } => match scene.explode(eye, forward) {
+                Ok(true) => {}
+                Ok(false) => self.message = Refusal::NoTarget.message().into(),
+                Err(error) => eprintln!("explosion refusée : {error}"),
+            },
             Action::Precision(precision) => scene.set_precision(precision),
             Action::Eco(eco) => scene.set_eco(eco),
             Action::Adjust(warmer, tighter) => scene.adjust(warmer, tighter),
@@ -434,6 +484,7 @@ impl App {
                     self.glide = Glide::default();
                     self.view = scene.view();
                     self.camera = Camera::new();
+                    self.spectacle = Spectacle::new();
                     self.kind = scenario.kind;
                     self.placing = None;
                     self.recording = Recording::default();
@@ -503,7 +554,18 @@ impl App {
         self.capture(false);
         self.keys.clear();
         self.placing = None;
-        self.menu = Some(Menu::new(page));
+        self.menu = Some(self.page(page));
+    }
+
+    fn page(&self, page: Page) -> Menu {
+        Menu::new(page)
+            .with_scene(self.kind)
+            .with_playing(self.entered)
+    }
+
+    /// Ce que l'écran montre : le regard du joueur, ou le plan en cours.
+    fn viewpoint(&self) -> Camera {
+        self.spectacle.camera(&self.camera)
     }
 
     /// Entre dans un mode avec une scène neuve. Le laboratoire démarre en
@@ -522,6 +584,7 @@ impl App {
         self.menu = None;
         self.playback = None;
         self.opened = None;
+        self.spectacle = Spectacle::new();
         self.settings.play = play;
         self.settings.precision = play.precision();
         self.paused = play == Play::Lab;
@@ -534,11 +597,19 @@ impl App {
         match outcome {
             Outcome::Stay => {}
             Outcome::Start(play) => self.start(play),
+            Outcome::Scene(kind) => {
+                self.kind = kind;
+                // À l'accueil, la scène attend le choix du mode.
+                if self.entered {
+                    self.actions.push(Action::Load(kind));
+                }
+            }
             Outcome::Precision => {
                 self.actions
                     .push(Action::Precision(self.settings.precision));
             }
             Outcome::Eco => self.actions.push(Action::Eco(self.settings.eco_active())),
+            Outcome::Resume if !self.entered => self.open(Page::Home),
             Outcome::Resume => self.menu = None,
             Outcome::SaveScenario if self.settings.play == Play::Lab => {
                 self.actions.push(Action::SaveScenario);
@@ -569,8 +640,9 @@ impl App {
                 } else {
                     Page::Home
                 };
-                self.menu = Some(Menu::new(page));
+                self.menu = Some(self.page(page));
             }
+            Outcome::Settings => self.open(Page::Settings),
             Outcome::Open(file) => self.open_file(&file),
             Outcome::Home => {
                 self.entered = false;
@@ -617,7 +689,9 @@ impl App {
         }
         let mut changed = false;
         let mut simulated = 0.0;
+        let mut events = Vec::new();
         if let Some(report) = self.physics.collect()? {
+            let mut report = report;
             changed = true;
             self.slow = report.seconds > SLOW_STEP * f64::from(report.steps);
             self.step_time += report.seconds;
@@ -626,10 +700,15 @@ impl App {
             if let Some(broken) = report.broken {
                 self.message = broken;
             }
+            events = report.events;
             if self.settings.play == Play::Game
                 && let Some(speaker) = &self.speaker
             {
-                speaker.play(report.noises, report.around, Ear::new(&self.camera));
+                // Au ralenti, les chocs d'un même envoi s'espacent aussi.
+                for noise in &mut report.noises {
+                    noise.time /= self.speed;
+                }
+                speaker.play(report.noises, report.around, Ear::new(&self.viewpoint()));
             }
             if let Some(error) = report.error {
                 eprintln!("simulation arrêtée : {error}. Scène rechargée.");
@@ -658,11 +737,26 @@ impl App {
             {
                 self.camera.eye = player::caught(body, touching, self.camera.eye);
             }
+            // Ne pas prendre la main au joueur qui dessine, écrit ou pose.
+            let allowed = self.settings.spectacle
+                && self.settings.play == Play::Game
+                && self.drawing.is_none()
+                && self.sizes.is_none()
+                && self.placing.is_none();
+            let eye = self.camera.eye;
+            self.spectacle
+                .notice(events, simulated, allowed, eye, &self.view);
         }
+        let pouring = self.keys.contains(&KeyCode::KeyJ)
+            && self.captured
+            && self.drawing.is_none()
+            && self.sizes.is_none();
+        let hose = pouring.then(|| (self.camera.eye, self.camera.forward()));
         if self.playback.is_none()
             && let Some(scene) = self.physics.scene()
         {
             scene.steer(self.camera.eye);
+            scene.hose(hose);
         }
 
         // Le laboratoire calcule aussi vite qu'il peut, sans suivre l'horloge.
@@ -701,9 +795,30 @@ impl App {
             }
             return;
         }
+        let speed = if self.settings.play == Play::Game {
+            let (view, glide) = (&self.view, &self.glide);
+            self.spectacle.tick(elapsed, |part| {
+                let (id, position, turn) = view.poses().find(|(id, ..)| *id == part)?;
+                Some(glide.place(id, position, turn).0)
+            });
+            self.spectacle.speed(self.settings.speed.factor())
+        } else {
+            1.0
+        };
+        if speed < self.speed {
+            self.glide.limit(speed);
+        }
+        self.speed = speed;
         // Positions physiques des touches : ZQSD sur un clavier français.
         let running = self.keys.contains(&KeyCode::ControlLeft);
-        let speed = if running { 6.0 } else { 3.0 } * elapsed;
+        // Le corps vit dans le temps simulé, pas la caméra libre. Pendant un plan, le
+        // joueur ne voit pas où il va : il ne bouge pas.
+        let time = match (self.spectacle.is_rolling(), self.solid) {
+            (true, _) => 0.0,
+            (false, true) => elapsed * self.speed,
+            (false, false) => elapsed,
+        };
+        let speed = if running { 6.0 } else { 3.0 } * time;
         let from = self.camera.eye;
         self.camera.walk(
             (self.pressed(KeyCode::KeyW) - self.pressed(KeyCode::KeyS)) * speed,
@@ -724,7 +839,7 @@ impl App {
         }
 
         if !self.paused {
-            self.pending += elapsed;
+            self.pending += elapsed * self.speed;
         }
         self.glide.tick(elapsed, !self.paused);
         if let Err(Lost) = self.advance() {
@@ -770,6 +885,10 @@ impl App {
             self.photo_key(key);
             return;
         }
+        if self.spectacle.is_rolling() {
+            self.spectacle.stop();
+            return;
+        }
         if self.playback.is_some() {
             self.replay_key(key);
             return;
@@ -781,6 +900,25 @@ impl App {
         if self.drawing.is_some() {
             self.drawing_key(key);
             return;
+        }
+        if self.holding && self.is_placing() {
+            let (right, up) = match key {
+                KeyCode::ArrowRight => (1.0, 0.0),
+                KeyCode::ArrowLeft => (-1.0, 0.0),
+                KeyCode::ArrowUp => (0.0, 1.0),
+                KeyCode::ArrowDown => (0.0, -1.0),
+                _ => (0.0, 0.0),
+            };
+            if (right, up) != (0.0, 0.0) {
+                let fine = self.keys.contains(&KeyCode::ControlLeft);
+                let step = if fine { 1e-3 } else { 1e-2 };
+                self.actions.push(Action::Nudge {
+                    forward: self.camera.forward(),
+                    right: right * step,
+                    up: up * step,
+                });
+                return;
+            }
         }
         match key {
             KeyCode::Escape if self.placing.is_some() => self.placing = None,
@@ -814,12 +952,24 @@ impl App {
             KeyCode::Digit9 => self.actions.push(Action::Load(Kind::States)),
             KeyCode::Digit0 => self.actions.push(Action::Load(Kind::Melting)),
             KeyCode::Minus => self.actions.push(Action::Load(Kind::Boiling)),
+            KeyCode::Equal => self.actions.push(Action::Load(Kind::Fire)),
+            KeyCode::BracketLeft => self.actions.push(Action::Load(Kind::Oil)),
+            KeyCode::BracketRight => self.actions.push(Action::Load(Kind::Blast)),
             KeyCode::ArrowRight => self.actions.push(Action::Adjust(1, 0)),
             KeyCode::ArrowLeft => self.actions.push(Action::Adjust(-1, 0)),
             KeyCode::ArrowUp => self.actions.push(Action::Adjust(0, 1)),
             KeyCode::ArrowDown => self.actions.push(Action::Adjust(0, -1)),
             // Touches à la même place en AZERTY et en QWERTY.
-            KeyCode::KeyG => self.brush.snap = !self.brush.snap,
+            KeyCode::KeyG => {
+                self.brush.snap = !self.brush.snap;
+                let state = if self.brush.snap { "OUI" } else { "NON" };
+                self.message = format!("GRILLE: {state}");
+            }
+            KeyCode::KeyE => {
+                self.settings.magnet = !self.settings.magnet;
+                let state = if self.settings.magnet { "OUI" } else { "NON" };
+                self.message = format!("ATTRACTION: {state}");
+            }
             // La pose en cours garde sa forme et ses dimensions.
             KeyCode::KeyC if !self.is_placing() => {
                 self.message.clear();
@@ -855,6 +1005,14 @@ impl App {
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
                 self.actions.push(Action::Throw { eye, forward });
             }
+            KeyCode::KeyK => {
+                let (eye, forward) = (self.camera.eye, self.camera.forward());
+                self.actions.push(Action::Torch { eye, forward });
+            }
+            KeyCode::KeyN => {
+                let (eye, forward) = (self.camera.eye, self.camera.forward());
+                self.actions.push(Action::Explode { eye, forward });
+            }
             _ => {}
         }
     }
@@ -876,6 +1034,14 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Le pinceau, avec l'attraction voulue par le joueur.
+    fn placed_brush(&self) -> Brush {
+        Brush {
+            magnet: self.settings.magnet,
+            ..self.brush
         }
     }
 
@@ -1062,6 +1228,10 @@ impl App {
             }
             return;
         }
+        if self.spectacle.is_rolling() {
+            self.spectacle.stop();
+            return;
+        }
         if let Some(drawing) = &mut self.drawing {
             match button {
                 MouseButton::Left => drawing.press(),
@@ -1096,7 +1266,9 @@ impl App {
             }
             MouseButton::Right => {
                 self.message.clear();
-                let brush = self.brush;
+                // Le second clic valide ; seul le premier se tient.
+                self.holding = !self.drilling && !self.is_placing();
+                let brush = self.placed_brush();
                 self.actions.push(if self.drilling {
                     Action::Drill {
                         brush,
@@ -1164,6 +1336,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(false) => {
                 self.keys.clear();
+                self.holding = false;
                 self.capture(false);
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1177,8 +1350,10 @@ impl ApplicationHandler for App {
                                 | KeyCode::ArrowUp
                                 | KeyCode::ArrowDown
                         );
-                        // Une flèche tenue fait défiler la température ou la pression.
-                        if !event.repeat || (arrow && self.kind == Kind::States) {
+                        // Une flèche tenue fait défiler la température ou la pression,
+                        // ou glisser la pièce à poser.
+                        let sliding = self.holding && self.is_placing();
+                        if !event.repeat || (arrow && (sliding || self.kind == Kind::States)) {
                             self.key(event_loop, key);
                         }
                     } else {
@@ -1198,6 +1373,15 @@ impl ApplicationHandler for App {
             } => {
                 if let Some(drawing) = &mut self.drawing {
                     drawing.release();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if std::mem::take(&mut self.holding) {
+                    self.actions.push(Action::Release);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1230,13 +1414,14 @@ impl ApplicationHandler for App {
                 let ghost = match &self.placing {
                     _ if self.menu.is_some()
                         || self.playback.is_some()
+                        || self.spectacle.is_rolling()
                         || self.drawing.is_some() =>
                     {
                         None
                     }
                     Some(pending) => Some(pending.drawn()),
                     None if self.drilling => self.view.drill_preview(&self.brush, eye, forward),
-                    None => self.view.preview(&self.brush, eye, forward),
+                    None => self.view.preview(&self.placed_brush(), eye, forward),
                 };
                 let status = hud::Status {
                     brush: &self.brush,
@@ -1244,6 +1429,7 @@ impl ApplicationHandler for App {
                     drilling: self.drilling,
                     choosing: self.keys.contains(&KeyCode::Tab),
                     placing: self.placing.as_ref(),
+                    holding: self.holding,
                     sizes: self.sizes.as_ref(),
                     message: &self.message,
                     help: self.settings.help,
@@ -1253,6 +1439,9 @@ impl ApplicationHandler for App {
                 let lines = match (&self.menu, &self.playback) {
                     (Some(menu), _) => menu.lines(&self.settings),
                     (None, Some(playback)) => playback.lines(recording, !self.paused),
+                    (None, None) if self.spectacle.is_rolling() => {
+                        vec!["RALENTI   (UNE TOUCHE OU UN CLIC: REPRENDRE LA MAIN)".into()]
+                    }
                     (None, None) => match &self.drawing {
                         Some(drawing) => drawing.lines(),
                         None => hud::lines(&self.view, &status),
@@ -1274,6 +1463,7 @@ impl ApplicationHandler for App {
                         self.view.fragments(),
                     ),
                 };
+                let camera = self.viewpoint();
                 // Une fenêtre redimensionnée demande une photo à sa nouvelle taille.
                 if let (Some(photo), Some(graphics)) = (&self.photo, &self.graphics) {
                     self.shoot |= photo.size() != (graphics.config.width, graphics.config.height);
@@ -1284,14 +1474,7 @@ impl ApplicationHandler for App {
                     let size = (graphics.config.width, graphics.config.height);
                     // L'ancienne d'abord : elle occupe les mêmes fils.
                     self.photo = None;
-                    match Photo::new(
-                        &bodies,
-                        fragments,
-                        &self.camera,
-                        size,
-                        Engine::Card,
-                        compute(),
-                    ) {
+                    match Photo::new(&bodies, fragments, &camera, size, Engine::Card, compute()) {
                         Ok(photo) => self.photo = Some(photo),
                         Err(error) => eprintln!("photo impossible : {error}"),
                     }
@@ -1323,6 +1506,7 @@ impl ApplicationHandler for App {
                     let drawing = self.drawing.as_ref().filter(|_| self.menu.is_none());
                     let aiming = self.menu.is_none()
                         && self.playback.is_none()
+                        && !self.spectacle.is_rolling()
                         && drawing.is_none()
                         && self.photo.is_none();
                     let text = (&lines[..], aiming);
@@ -1330,7 +1514,7 @@ impl ApplicationHandler for App {
                     graphics.light = light;
                     let added = (ghost, highlight);
                     if let Err(error) =
-                        graphics.draw(&bodies, fragments, &self.camera, added, text, drawing)
+                        graphics.draw(&bodies, fragments, &camera, added, text, drawing)
                     {
                         eprintln!("lumière en direct impossible : {error}");
                         self.settings.live = false;
@@ -1355,6 +1539,7 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.captured
             && self.photo.is_none()
+            && !self.spectacle.is_rolling()
         {
             self.camera.look(dx, dy);
         }
@@ -1375,9 +1560,12 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         physics: Worker::new(scene)?,
         actions: Vec::new(),
         camera,
+        spectacle: Spectacle::new(),
+        speed: 1.0,
         brush: Brush::default(),
         mode: Mode::Form,
         placing: None,
+        holding: false,
         sizes: None,
         drilling: false,
         drawing: None,
@@ -1390,7 +1578,7 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         speaker: Speaker::open(Settings::default().sound)
             .map_err(|error| eprintln!("pas de son : {error}"))
             .ok(),
-        menu: Some(Menu::new(Page::Home)),
+        menu: Some(Menu::new(Page::Home).with_scene(kind)),
         cursor: (0.0, 0.0),
         recording: Recording::default(),
         playback: None,

@@ -22,6 +22,15 @@ La condition 3 écarte un corps posé au ras d'un appui, qui bascule d'abord tr�
 
 Le groupe entier se réveille, avant la résolution, quand un corps éveillé va l'atteindre pendant le pas ou le touche ; le réveil se propage aux groupes voisins. Il se réveille aussi : retrait d'un de ses corps ou d'un appui, changement de forme ou de rotation, impulsion appliquée, nouveau champ ou changement de repère.
 
+## Contact léger
+
+En option, corps par corps (`Simulation::set_light_touch`, avec la poussée `F` qu'il exerce au plus) : un personnage, qui reçoit une impulsion à chaque pas, ou une boule, qui n'a pas de polygone d'appui, ne s'endorment jamais et tenaient éveillé tout ce qu'ils touchent. Un corps de poids `P` tel que `F ≤ 1 % P` s'endort et dort sans tenir compte de ce contact, et arrête l'autre comme un décor fixe. Il se réveille quand :
+
+- la poussée reçue pendant le pas dépasse quand même `1 % P` ;
+- les chocs reçus pendant le pas pourraient lui donner plus de `1 cm/s` (la moitié du seuil d'immobilité).
+
+Un corps plus léger garde les règles ordinaires : il est poussé, et réveille son groupe. Limites : la poussée est absente des efforts lus chez le dormeur ; un corps plus de cent fois plus haut que large pourrait basculer sous `1 %` de son poids, et resterait debout ; un petit morceau sur lequel le personnage s'appuie tient encore éveillé tout ce qui le touche. Valeurs propres au projet.
+
 ## Sommeil partiel
 
 En option (`Simulation::use_partial_sleeping`) : quand un groupe ne peut pas dormir en entier, une **partie** peut s'endormir seule. Elle comprend les corps qui remplissent les conditions 1 à 3, et dont :
@@ -54,7 +63,7 @@ Sans la seconde règle, un mur coupé en morceaux se gelait puis se réveillait 
 - Champs **constants dans le temps**. Un corps portant ses propres modèles de force ne dort pas ; rien ne dort dans un repère non inertiel.
 - L'énergie cinétique résiduelle est annulée à l'endormissement (au plus `½ m v²` avec `v = 0.02 m/s`).
 - Une dérive très lente (pile qui glisse de moins de `1 mm` en `0.5 s`) est arrêtée.
-- Une sphère, ou un corps posé sur une ligne, n'a pas de polygone d'appui : il ne dort jamais.
+- Une sphère, ou un corps posé sur une ligne, n'a pas de polygone d'appui : il ne dort jamais. Voir « Contact léger » pour ce qui le porte.
 - Le critère 3 est **nécessaire, pas suffisant** pour un équilibre stable.
 - Dans un tas, un seul corps agité garde tout le groupe éveillé, sauf en sommeil partiel, et seulement pour ce qui est sous lui et sur quoi il repose.
 - Sommeil partiel : une charge qui varie lentement, de moins de `5 %` du poids de la partie, n'est pas suivie. La partie réagit avec un pas de retard à une variation de charge : elle se réveille à la fin du pas où celle-ci est vue.

@@ -80,6 +80,10 @@ pub enum Op {
     },
     /// Boule lancée.
     Ball { position: DVec3, velocity: DVec3 },
+    /// Pièce chauffée au chalumeau, par son rang.
+    Torch(usize),
+    /// Nuage qui explose.
+    Burst(DVec3),
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +181,10 @@ impl Scenario {
                         brush.size.z,
                     ]),
                 ),
+                Op::Torch(rank) => format!("chalumeau\t{rank}\n"),
+                Op::Burst(center) => {
+                    format!("explosion\t{}\n", numbers(&[center.x, center.y, center.z]))
+                }
                 Op::Ball { position, velocity } => format!(
                     "boule\t{}\n",
                     numbers(&[
@@ -231,6 +239,7 @@ impl Scenario {
                         size: DVec3::new(v[3], v[4], v[5]),
                         angles: DVec3::new(v[6], v[7], v[8]),
                         snap: false,
+                        magnet: false,
                     };
                     found.ops.push(Op::Place {
                         brush,
@@ -261,6 +270,14 @@ impl Scenario {
                 "retrait" => {
                     let rank = word(1)?.parse().map_err(|_| bad())?;
                     found.ops.push(Op::Remove(rank));
+                }
+                "chalumeau" => {
+                    let rank = word(1)?.parse().map_err(|_| bad())?;
+                    found.ops.push(Op::Torch(rank));
+                }
+                "explosion" => {
+                    let v = values(1, 3)?;
+                    found.ops.push(Op::Burst(DVec3::new(v[0], v[1], v[2])));
                 }
                 "boule" => {
                     let v = values(1, 6)?;

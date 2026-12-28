@@ -38,6 +38,7 @@ Depuis, le moteur a gagné plusieurs approximations, toutes en option : le somme
 | Contacts interactifs | `use_interactive_contacts`, `set_contact_effort` | Aucune énergie créée, recouvrement borné : test sur 8 graines (`benchmarks`), benchmarks |
 | Sommeil | `use_sleeping` | Positions à `2 mm` près et appuis à `2 %` près du calcul complet (`tests/sleeping.rs`) |
 | Sommeil partiel | `use_partial_sleeping` | Même chose avec un corps qui ne peut pas dormir (`tests/sleeping.rs`) |
+| Contact léger | `set_light_touch` | Sans effet sur un corps moins de cent fois plus lourd que la poussée ; réveil au-delà de 1 % du poids ou de 1 cm/s (`tests/sleeping.rs`) |
 | Séparation économe (mode éco du jeu, ajoutée le 23 décembre 2026) | `use_economical_separation` | Piles identiques au bit près ; tas de 125 cubes sur 8 graines : aucune énergie créée, recouvrement borné, hauteur moyenne à `1 cm` près (`benchmarks`) |
 | Débris à sens unique (mode éco du jeu, ajoutés le 25 décembre 2026) | `set_debris` | Autres corps identiques au bit près (`tests/debris.rs`) ; effondrement comparé dans la [fiche](../../knowledge/physics/mechanics/debris.md) |
 | Chocs élastiques groupés bornés (mode éco du jeu : 256 passages au lieu de 4 000, ajoutés le 25 décembre 2026) | `set_elastic_effort` | Éboulis de 100 pièces, 4 départs : aucune énergie créée, recouvrement borné, hauteur moyenne à `2 cm` près (`a_bounded_elastic_effort_keeps_heaps_alike`, bac à sable) |

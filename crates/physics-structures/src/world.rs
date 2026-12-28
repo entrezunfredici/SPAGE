@@ -359,6 +359,8 @@ pub struct Structures {
     friction: f64,
     detail: Detail,
     fragments: Option<u32>,
+    /// Pressions du prochain pas : pièce, point et force.
+    pressed: Vec<(PartId, DVec3, DVec3)>,
 }
 
 /// Distance sous laquelle deux surfaces sont en contact à la pose, en m.
@@ -428,6 +430,7 @@ impl Structures {
             friction,
             detail: Detail::STANDARD,
             fragments: None,
+            pressed: Vec::new(),
         }
     }
 
@@ -1184,11 +1187,60 @@ impl Structures {
         Ok(())
     }
 
+    /// Pousse une pièce au point `point` avec la force `force` (N), dans le monde, pendant le
+    /// prochain pas : la pression d'un souffle. Une pièce libre est mise en mouvement ; une
+    /// pièce ancrée charge ses liaisons, et part si elles cèdent.
+    pub fn press(&mut self, id: PartId, point: DVec3, force: DVec3) {
+        self.pressed.push((id, point, force));
+    }
+
+    /// Donne à leurs corps l'impulsion des pressions, pendant `time`.
+    fn push(
+        &self,
+        simulation: &mut Simulation,
+        pressed: &[(PartId, DVec3, DVec3)],
+        time: f64,
+    ) -> Result<(), SimulationError> {
+        let mut pushes: BTreeMap<BodyId, Vec<(DVec3, DVec3)>> = BTreeMap::new();
+        for &(id, point, force) in pressed {
+            if let Some(body) = self.body(id)
+                && !self.anchored(id)
+            {
+                pushes.entry(body).or_default().push((point, force * time));
+            }
+        }
+        for (body, pushes) in pushes {
+            let Some(particle) = simulation.body(body) else {
+                continue;
+            };
+            let center = particle.position().0;
+            let total: DVec3 = pushes.iter().map(|(_, push)| *push).sum();
+            let turn: DVec3 = (pushes.iter())
+                .map(|(point, push)| (*point - center).cross(*push))
+                .sum();
+            simulation.apply_impulse(body, total)?;
+            let solid = simulation.shape(body).and_then(|s| s.mass_properties());
+            if let (Some(rotation), Some(solid)) = (simulation.rotation(body), solid) {
+                let axes = DMat3::from_quat(rotation.orientation);
+                let inertia = axes * solid.inertia * axes.transpose() * particle.mass().0;
+                let spin = rotation.angular_velocity + inertia.inverse() * turn;
+                simulation.set_rotation(body, rotation.orientation, spin)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Avance la simulation d'un pas, calcule les efforts, rompt les liaisons
     /// et fend les pièces dépassées.
     pub fn step(&mut self, simulation: &mut Simulation) -> Result<Report, SimulationError> {
+        let time = simulation.time_step().0;
+        if !self.pressed.is_empty() {
+            self.push(simulation, &self.pressed, time)?;
+        }
         simulation.advance()?;
         self.evaluate(simulation);
+        let mut pressed = std::mem::take(&mut self.pressed);
+        pressed.retain(|(id, ..)| self.pieces.contains_key(id) && self.anchored(*id));
 
         let broken: Vec<Broken> = self
             .joints
@@ -1249,6 +1301,8 @@ impl Structures {
         }
         self.rebuild(simulation, states)?;
         self.share_strikes(simulation, strikes)?;
+        // Une pièce que la pression vient d'arracher part avec l'impulsion reçue.
+        self.push(simulation, &pressed, time)?;
         Ok(report)
     }
 
@@ -1484,6 +1538,25 @@ impl Structures {
                 && simulation.body(contact.other.0).is_none();
             patch.against = Some(contact.other);
             patch.add(point, back * contact.impulse / time);
+        }
+        for &(id, point, force) in &self.pressed {
+            let Some(state) = self
+                .pieces
+                .get(&id)
+                .and_then(|_| self.state(simulation, id))
+            else {
+                continue;
+            };
+            let back = state.orientation.inverse();
+            let push = back * force;
+            let axis = (0..3)
+                .max_by(|&a, &b| push[a].abs().total_cmp(&push[b].abs()))
+                .unwrap_or(2);
+            let side = (2 * axis + usize::from(push[axis] < 0.0)) as u8;
+            // Le gaz n'est pas un corps : un rang qu'aucun n'a.
+            (impacts.entry((id, (side, usize::MAX, 0))))
+                .or_insert(Patch::EMPTY)
+                .add(back * (point - state.position), push);
         }
         for (&id, piece) in &mut self.pieces {
             if piece.body.is_some_and(|body| simulation.is_asleep(body)) {

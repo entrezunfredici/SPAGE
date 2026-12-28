@@ -1,5 +1,5 @@
-//! Le bassin des scènes `eau`, `lave`, `fonte` et `ebullition` : liquide, corps qui y sont plongés, et surface à
-//! dessiner.
+//! Le bassin des scènes `eau`, `lave`, `fonte`, `ebullition` et `petrole` : liquide, corps qui
+//! y sont plongés, eau qu'on y verse, et surface à dessiner.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -37,6 +37,8 @@ pub enum Liquid {
     Aluminium,
     /// Eau presque bouillante, sur un fond chauffant.
     Boiling,
+    /// Pétrole brut qui flotte sur de l'eau, à 20 °C.
+    Oil,
 }
 
 /// Basalte du lac d'Alae : fusion de 980 à 1160 °C, J/(kg·K), J/kg, W/(m·K), et
@@ -78,6 +80,13 @@ const BUBBLES: usize = 90;
 const BUBBLE: f64 = 0.03;
 /// Chaleur massique des pièces, en J/(kg·K) : ordre de grandeur des matériaux courants.
 const SOLID: f64 = 1000.0;
+/// Hauteur de l'eau sous le pétrole et du tout, en m.
+const OIL_LAYER: [f64; 2] = [0.45, 0.72];
+/// Montée des gouttes de pétrole dans l'eau, en m/s : quelques millimètres de diamètre,
+/// ordre de grandeur.
+const OIL_RISE: f64 = 0.1;
+/// Chaleur que prend l'eau versée à 20 °C pour partir en vapeur, en J/kg.
+const STEAMING: f64 = 80.0 * 4186.0 + 2.257e6;
 
 /// Pièce chauffée avant d'être plongée.
 #[derive(Debug, Clone, Copy)]
@@ -156,7 +165,7 @@ impl Liquid {
     /// En kg/m³.
     fn density(self) -> f64 {
         match self {
-            Self::Water => 998.2,
+            Self::Water | Self::Oil => 998.2,
             Self::Lava => 2700.0,
             Self::Aluminium => ALUMINIUM,
             Self::Boiling => HOT_WATER,
@@ -193,6 +202,8 @@ pub struct Tank {
     /// Pièces chauffées. Hors de l'eau, elles gardent leur température.
     hot: BTreeMap<BodyId, Hot>,
     pub fine: bool,
+    /// Eau versée partie en vapeur, en kg.
+    steamed: f64,
 }
 
 impl Tank {
@@ -205,6 +216,7 @@ impl Tank {
             Liquid::Water | Liquid::Lava => (0.5 - x.z).max((0.6 - x.x).min(1.1 - x.z)),
             // La chaleur est à regarder, pas la vague.
             Liquid::Aluminium | Liquid::Boiling => 0.7 - x.z,
+            Liquid::Oil => OIL_LAYER[1] - x.z,
         });
         // Si peu de mailles que davantage de fils ralentissent.
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -219,6 +231,11 @@ impl Tank {
             .and_then(|flow| match liquid {
                 // La couche freinée est bien plus fine que les mailles : loi de traînée.
                 Liquid::Water => flow.with_drag(1.0e-3),
+                Liquid::Oil => (flow.with_drag(1.0e-3)?).with_light_liquid(
+                    super::fire::CRUDE_DENSITY,
+                    OIL_RISE,
+                    |x| ((x.z - OIL_LAYER[0]) / sides[2] + 0.5).clamp(0.0, 1.0),
+                ),
                 Liquid::Lava => flow.with_heat(lava_heat()?, |_| ERUPTION),
                 Liquid::Aluminium => (flow.with_drag(1.2e-3)?).with_heat(metal_heat()?, |_| POURED),
                 Liquid::Boiling => (flow.with_drag(HOT_WATER_VISCOSITY)?)
@@ -245,6 +262,7 @@ impl Tank {
             bubbles: Vec::new(),
             born: 0,
             hot: BTreeMap::new(),
+            steamed: 0.0,
             fine,
         };
         if liquid == Liquid::Boiling {
@@ -431,6 +449,63 @@ impl Tank {
         );
     }
 
+    /// Verse au point `x` du monde `volume` (m³) d'eau à 20 °C, de vitesse `v`. Sur la lave ou
+    /// le métal, elle part en vapeur et les refroidit. Rend le volume qui n'est pas entré.
+    pub fn pour(&mut self, x: DVec3, v: DVec3, volume: f64) -> Result<f64, FluidError> {
+        let x = x - self.floating.origin();
+        let flow = self.floating.flow_mut();
+        if matches!(self.liquid, Liquid::Water | Liquid::Boiling | Liquid::Oil) {
+            let entered = flow.add_liquid(x, volume, v, ROOM)?;
+            return Ok(volume - entered);
+        }
+        let density = Liquid::Water.density();
+        let needed = density * volume * STEAMING;
+        let mut taken = 0.0;
+        // Elle s'étale autour du point touché tant que la surface est trop froide.
+        let rings = (0..16).flat_map(|k| (0..8).map(move |n| (f64::from(k), f64::from(n))));
+        for (k, n) in rings {
+            if taken >= needed * (1.0 - 1e-9) {
+                break;
+            }
+            let (sin, cos) = (n * std::f64::consts::FRAC_PI_4).sin_cos();
+            let at = x + 0.1 * k * DVec3::new(cos, sin, 0.0);
+            taken += flow.draw_heat(at, needed - taken, boiling_point());
+        }
+        self.steamed += taken / STEAMING;
+        Ok((volume - taken / (density * STEAMING)).max(0.0))
+    }
+
+    /// Hauteur (m) du liquide à la verticale de `x`, dans le bassin ; 0 s'il n'y en a pas.
+    pub fn surface_at(&self, x: DVec3) -> f64 {
+        let (flow, local) = (self.floating.flow(), x - self.floating.origin());
+        let (grid, h) = (flow.grid(), flow.grid().spacing());
+        let n = grid.cells();
+        let at = |a: usize| ((local[a] / h[a]).max(0.0) as usize).min(n[a] - 1);
+        (0..n[2])
+            .rev()
+            .filter_map(|k| Some((k, flow.fraction()[grid.index([at(0), at(1), k])?])))
+            .find(|(_, wet)| *wet > 0.5)
+            .map_or(0.0, |(k, wet)| (k as f64 + wet) * h[2])
+    }
+
+    /// Température (K) du liquide au point `x` du monde ; `None` hors du liquide.
+    pub fn wet(&self, x: DVec3) -> Option<f64> {
+        let (flow, local) = (self.floating.flow(), x - self.floating.origin());
+        let grid = flow.grid();
+        if local.min_element() < 0.0 {
+            return None;
+        }
+        let cell = std::array::from_fn(|a| (local[a] / grid.spacing()[a]) as usize);
+        let i = grid.index(cell)?;
+        (flow.fraction()[i] > 0.5).then(|| flow.temperature().map_or(ROOM, |t| t[i]))
+    }
+
+    /// Hauteur du liquide au repos, et demi-côtés du bassin, en m.
+    pub fn level(&self) -> DVec3 {
+        let depth = self.floating.flow().volume() / (SIZE.x * SIZE.y);
+        DVec3::new(0.5 * SIZE.x, 0.5 * SIZE.y, depth)
+    }
+
     /// Plus basse et plus haute température de la surface (K) et part figée de la lave ;
     /// `None` pour un autre liquide.
     pub fn cooling(&self) -> Option<[f64; 3]> {
@@ -461,8 +536,13 @@ impl Tank {
         let power = format!("FOND: {} KW/M2   FLECHES HAUT ET BAS", self.power);
         let hurried =
             |haste: f64| format!("CHALEUR ACCELEREE {haste:.0} FOIS, MOUVEMENT EN TEMPS NORMAL");
-        match self.liquid {
+        let mut lines = match self.liquid {
             Liquid::Water => Vec::new(),
+            Liquid::Oil => vec![format!(
+                "PETROLE: {:.0} L SUR {:.0} L D'EAU",
+                1e3 * flow.light_volume(),
+                1e3 * (flow.volume() - flow.light_volume())
+            )],
             Liquid::Lava => {
                 let Some([low, high, solid]) = self.cooling() else {
                     return Vec::new();
@@ -503,7 +583,14 @@ impl Tank {
                 }
                 lines
             }
+        };
+        if self.steamed > 0.0 {
+            lines.push(format!(
+                "EAU VERSEE PARTIE EN VAPEUR: {:.1} KG",
+                self.steamed
+            ));
         }
+        lines
     }
 
     /// Les vitres et la surface du liquide, puis les maillages de celle-ci.
@@ -534,11 +621,26 @@ impl Tank {
         let mut meshes = Vec::new();
         // L'eau se traverse du regard : sa surface est déjà fermée, sans revers.
         let thick = skin.is_some().then_some(SKIN);
-        let bands = surface(flow.grid(), flow.fraction(), GLOW.len(), band, thick);
+        let part = |of: &dyn Fn(f64) -> f64| -> Vec<f64> {
+            let share = flow.light_share().unwrap_or_default();
+            (flow.fraction().iter().zip(share))
+                .map(|(wet, share)| wet * of(*share))
+                .collect()
+        };
+        let bands = if self.liquid == Liquid::Oil {
+            // L'eau, puis le pétrole.
+            [part(&|s| 1.0 - s), part(&|s| s)]
+                .iter()
+                .flat_map(|wet| surface(flow.grid(), wet, 1, |_| 0, None))
+                .collect()
+        } else {
+            surface(flow.grid(), flow.fraction(), GLOW.len(), band, thick)
+        };
         // Une bande vide ne se dessine pas.
         for (rank, triangles) in bands.into_iter().enumerate().filter(|(_, t)| !t.is_empty()) {
             let (color, opacity) = match self.liquid {
-                Liquid::Water => ([0.10, 0.38, 0.62], 0.6),
+                Liquid::Oil if rank > 0 => ([0.05, 0.035, 0.02], 1.0),
+                Liquid::Water | Liquid::Oil => ([0.10, 0.38, 0.62], 0.6),
                 Liquid::Boiling => ([0.12, 0.42, 0.62], 0.45),
                 // Opaque en vrai : on y verrait disparaître les blocs, pas fondre.
                 Liquid::Aluminium => ([0.86, 0.55, 0.36], 0.4),
@@ -553,6 +655,11 @@ impl Tank {
         let origin = self.floating.origin();
         drawn.extend(self.bubbles.iter().map(|x| still(origin + *x, bubble)));
         (drawn, meshes)
+    }
+
+    /// Volume de pétrole, en m³.
+    pub fn crude(&self) -> f64 {
+        self.floating.flow().light_volume()
     }
 
     /// Volume d'eau, en m³.

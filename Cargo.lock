@@ -1459,6 +1459,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "physics-chemistry"
+version = "0.1.0"
+
+[[package]]
 name = "physics-coupling"
 version = "0.1.0"
 dependencies = [
@@ -1805,6 +1809,7 @@ dependencies = [
  "engine-core",
  "glam",
  "physics-acoustics",
+ "physics-chemistry",
  "physics-coupling",
  "physics-deformable",
  "physics-dynamics",

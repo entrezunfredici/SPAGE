@@ -61,9 +61,11 @@ Suivi de rayons par tirage aléatoire (Monte-Carlo). Intersections exactes avec 
 
 **Sur la carte graphique** (`apps/sandbox/src/tracer.wgsl`) : même modèle, en `f32`, pour l'image seulement ; `physics-optics` reste la référence. Différences : écart entre surfaces confondues `2e-5 × (1 + plus grande coordonnée)` m, abandon après 64 rencontres, autre suite aléatoire, pas de capsule (repli sur le processeur). L'absorption, la première perte et les pertes faibles allègent le parcours au lieu de l'arrêter au hasard : même moyenne, moins de bruit.
 
-**Lumière en direct** (`apps/sandbox/src/live.rs`, `live.wgsl`) : un parcours par pixel, par couleur et par image, puis débruitage dans l'esprit de SVGF (Schied et al. 2017). C'est un affichage, **pas une mesure** :
+**Lumière en direct** (`apps/sandbox/src/live.rs`, `live.wgsl`) : un parcours par pixel et par image, puis débruitage dans l'esprit de SVGF (Schied et al. 2017). C'est un affichage, **pas une mesure** :
 
 - Mémoire : chaque pixel garde la moyenne des images où l'on voyait le même endroit du même corps, 4096 au plus si rien ne bouge, 64 si la caméra bouge, 16 si un corps bouge. Une ombre en mouvement traîne donc un peu.
+- Un seul parcours porte les trois couleurs. Au premier verre, une couleur tirée au hasard continue seule, comptée trois fois ; un verre vu directement garde un parcours par couleur. Une fois sous la moitié de la lumière de départ, le parcours s'arrête au hasard, compensé : la moyenne reste celle de la photo.
+- Un point qui a au moins 8 images en mémoire n'est refait qu'une image sur 4, par carrés de 8 × 8 pixels ; un changement de lumière y arrive donc avec un peu plus de retard.
 - Filtre à trous, 5 tours de 5 × 5 voisins semblables (corps, plan, normale), d'autant plus fort que l'erreur estimée est grande. Miroirs et verres sont suivis jusqu'à la surface qu'ils montrent.
 - Éclats plafonnés, de moins en moins à l'arrêt : les taches de lumière sous les verres manquent en mouvement et arrivent lentement ensuite.
 - Écarts avec l'article : mémoire non filtrée, plus longue à l'arrêt, estimation spatiale de la variance jusqu'à 8 images.

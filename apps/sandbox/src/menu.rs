@@ -2,7 +2,8 @@
 //! Aucun code de fenêtre, pour se tester seul. Un nouveau paramètre est une
 //! entrée de plus dans [`Choice`].
 
-use crate::settings::{Play, Precision, Settings};
+use crate::scene::Kind;
+use crate::settings::{Play, Precision, Settings, Speed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -15,9 +16,15 @@ pub enum Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Start(Play),
+    Scene,
+    /// Aller aux paramètres.
+    Settings,
     Precision,
+    Speed,
+    Spectacle,
     Help,
     Stress,
+    Magnet,
     Eco,
     Live,
     Sound,
@@ -40,6 +47,8 @@ pub enum Outcome {
     Stay,
     /// Entrer dans ce mode, scène neuve.
     Start(Play),
+    /// Passer à cette scène.
+    Scene(Kind),
     /// La précision a changé : l'appliquer à la scène.
     Precision,
     /// Le mode éco a changé : l'appliquer à la scène.
@@ -47,6 +56,8 @@ pub enum Outcome {
     SaveScenario,
     SaveReplay,
     Browse,
+    /// Ouvrir les paramètres.
+    Settings,
     /// Ouvrir cette sauvegarde.
     Open(String),
     Back,
@@ -64,6 +75,10 @@ const SHOWN: usize = 12;
 pub struct Menu {
     pub page: Page,
     selected: usize,
+    /// La scène choisie.
+    scene: Kind,
+    /// Une partie est en cours ; sinon les paramètres s'ouvrent de l'accueil.
+    playing: bool,
     files: Vec<String>,
     /// Réponse à la dernière demande, affichée sous la liste.
     pub note: String,
@@ -74,9 +89,21 @@ impl Menu {
         Self {
             page,
             selected: 0,
+            scene: Kind::Site,
+            playing: true,
             files: Vec::new(),
             note: String::new(),
         }
+    }
+
+    pub fn with_scene(mut self, scene: Kind) -> Self {
+        self.scene = scene;
+        self
+    }
+
+    pub fn with_playing(mut self, playing: bool) -> Self {
+        self.playing = playing;
+        self
     }
 
     /// La liste des sauvegardes, la plus récente d'abord.
@@ -93,16 +120,34 @@ impl Menu {
             Page::Home => vec![
                 Choice::Start(Play::Game),
                 Choice::Start(Play::Lab),
+                Choice::Scene,
                 Choice::Browse,
+                Choice::Settings,
                 Choice::Quit,
             ],
-            Page::Settings => vec![
-                Choice::Precision,
+            // Le mode choisi ensuite fixe la précision ; la scène est à l'accueil.
+            Page::Settings if !self.playing => vec![
+                Choice::Speed,
+                Choice::Spectacle,
                 Choice::Help,
                 Choice::Stress,
                 Choice::Eco,
                 Choice::Live,
                 Choice::Sound,
+                Choice::Magnet,
+                Choice::Back,
+            ],
+            Page::Settings => vec![
+                Choice::Precision,
+                Choice::Speed,
+                Choice::Spectacle,
+                Choice::Help,
+                Choice::Stress,
+                Choice::Eco,
+                Choice::Live,
+                Choice::Sound,
+                Choice::Magnet,
+                Choice::Scene,
                 Choice::SaveScenario,
                 Choice::SaveReplay,
                 Choice::Browse,
@@ -135,8 +180,14 @@ impl Menu {
     }
 
     /// Flèches gauche et droite : règle l'entrée sélectionnée.
-    pub fn adjust(&self, notches: i32, settings: &mut Settings) -> Outcome {
+    pub fn adjust(&mut self, notches: i32, settings: &mut Settings) -> Outcome {
         match self.choices()[self.selected] {
+            Choice::Scene => {
+                let count = Kind::ALL.len() as i32;
+                let rank = Kind::ALL.iter().position(|&k| k == self.scene).unwrap_or(0) as i32;
+                self.scene = Kind::ALL[(rank + notches).rem_euclid(count) as usize];
+                Outcome::Scene(self.scene)
+            }
             Choice::Precision => {
                 let next = settings.precision.step(notches);
                 if next == settings.precision {
@@ -145,12 +196,24 @@ impl Menu {
                 settings.precision = next;
                 Outcome::Precision
             }
+            Choice::Speed => {
+                settings.speed = settings.speed.step(notches);
+                Outcome::Stay
+            }
+            Choice::Spectacle => {
+                settings.spectacle = !settings.spectacle;
+                Outcome::Stay
+            }
             Choice::Help => {
                 settings.help = !settings.help;
                 Outcome::Stay
             }
             Choice::Stress => {
                 settings.stress = !settings.stress;
+                Outcome::Stay
+            }
+            Choice::Magnet => {
+                settings.magnet = !settings.magnet;
                 Outcome::Stay
             }
             Choice::Live => {
@@ -171,12 +234,13 @@ impl Menu {
     }
 
     /// Entrée ou clic sur l'entrée sélectionnée.
-    pub fn activate(&self, settings: &mut Settings) -> Outcome {
+    pub fn activate(&mut self, settings: &mut Settings) -> Outcome {
         match self.choices()[self.selected] {
             Choice::Start(play) => Outcome::Start(play),
             Choice::SaveScenario => Outcome::SaveScenario,
             Choice::SaveReplay => Outcome::SaveReplay,
             Choice::Browse => Outcome::Browse,
+            Choice::Settings => Outcome::Settings,
             Choice::File(rank) => Outcome::Open(self.files[rank].clone()),
             Choice::Back => Outcome::Back,
             // Au bout du curseur, on repart du début.
@@ -188,9 +252,18 @@ impl Menu {
                 settings.sound = 0;
                 Outcome::Stay
             }
-            Choice::Precision
+            // Du plus rapide au plus lent, puis de nouveau à 100 %.
+            Choice::Speed if settings.speed == Speed::Quarter => {
+                settings.speed = Speed::Real;
+                Outcome::Stay
+            }
+            Choice::Speed => self.adjust(-1, settings),
+            Choice::Scene
+            | Choice::Precision
+            | Choice::Spectacle
             | Choice::Help
             | Choice::Stress
+            | Choice::Magnet
             | Choice::Eco
             | Choice::Live
             | Choice::Sound => self.adjust(1, settings),
@@ -200,10 +273,16 @@ impl Menu {
         }
     }
 
+    /// Les réglages du jeu n'agissent pas : une partie de laboratoire est en cours.
+    fn lab(&self, settings: &Settings) -> bool {
+        self.playing && settings.play == Play::Lab
+    }
+
     /// Texte à l'écran, dans les seuls caractères de la police.
     pub fn lines(&self, settings: &Settings) -> Vec<String> {
         let title = match self.page {
             Page::Home => "SPAGE : CHOISIR UN MODE".to_string(),
+            Page::Settings if !self.playing => "PARAMETRES".to_string(),
             Page::Settings => format!("PARAMETRES - {}", settings.play.name()),
             Page::Files if self.files.is_empty() => "AUCUNE SAUVEGARDE".to_string(),
             Page::Files => "OUVRIR UNE SAUVEGARDE".to_string(),
@@ -213,6 +292,7 @@ impl Menu {
         for (index, choice) in self.choices().into_iter().enumerate() {
             let text = match choice {
                 Choice::Start(play) => play.name().to_string(),
+                Choice::Scene => format!("SCENE: < {} >", self.scene.name().to_uppercase()),
                 Choice::Precision => {
                     let level = settings.precision.level();
                     let bar: String = (1..=Precision::LEVELS)
@@ -224,11 +304,19 @@ impl Menu {
                         settings.precision.name()
                     )
                 }
+                Choice::Settings => "PARAMETRES".to_string(),
+                Choice::Speed if self.lab(settings) => {
+                    "VITESSE DU TEMPS: AU JEU SEULEMENT".to_string()
+                }
+                Choice::Speed => format!("VITESSE DU TEMPS: < {} % >", settings.speed.percent()),
+                Choice::Spectacle if self.lab(settings) => {
+                    "MODE SPECTACULAIRE: AU JEU SEULEMENT".to_string()
+                }
+                Choice::Spectacle => format!("MODE SPECTACULAIRE: {}", yes(settings.spectacle)),
                 Choice::Help => format!("AIDE AFFICHEE: {}", yes(settings.help)),
                 Choice::Stress => format!("EFFORTS EN COULEUR: {}", yes(settings.stress)),
-                Choice::Eco if settings.play == Play::Lab => {
-                    "MODE ECO: NON (AU JEU SEULEMENT)".to_string()
-                }
+                Choice::Magnet => format!("ATTRACTION DES PIECES: {}", yes(settings.magnet)),
+                Choice::Eco if self.lab(settings) => "MODE ECO: NON (AU JEU SEULEMENT)".to_string(),
                 Choice::Eco => format!("MODE ECO: {}", yes(settings.eco)),
                 Choice::Live => format!("LUMIERE EN DIRECT: {}", yes(settings.live)),
                 Choice::Sound if settings.sound == 0 => "SON: COUPE".to_string(),
@@ -254,9 +342,24 @@ impl Menu {
                 lines.push("PRECISION MAXIMALE, MEME PLUS LENT QUE LE TEMPS REEL".into());
                 lines.push("CONSTRUIRE EN PAUSE, PUIS P POUR LANCER LE CALCUL".into());
             }
+            Choice::Scene => {
+                lines.push("EAU, LAVE, AIR, FEU, PETROLE, EXPLOSION...".into());
+            }
             Choice::Precision => {
                 lines.push("BASSE: PLUS FLUIDE, LES PIECES PEUVENT TREMBLER".into());
                 lines.push("HAUTE: PLUS FIDELE, PLUS LENT".into());
+            }
+            Choice::Speed => {
+                lines.push("PLUS LENT: PLUS DE TEMPS POUR LES CALCULS".into());
+                lines.push("LE CORPS DU JOUEUR RALENTIT AUSSI, PAS LA CAMERA LIBRE".into());
+            }
+            Choice::Spectacle => {
+                lines.push("RALENTI ET CAMERA SUR LES EXPLOSIONS ET LES EFFONDREMENTS".into());
+                lines.push("UNE TOUCHE OU UN CLIC POUR REPRENDRE LA MAIN".into());
+            }
+            Choice::Magnet => {
+                lines.push("UNE PIECE POSEE SE COLLE A SES VOISINES".into());
+                lines.push("ET S ALIGNE SUR LEURS BORDS   (E EN JEU)".into());
             }
             Choice::Live => {
                 lines.push("VRAIES OMBRES ET REFLETS, UN PEU DE GRAIN".into());
@@ -328,7 +431,7 @@ mod tests {
     #[test]
     fn the_precision_cursor_moves_and_reports_changes() {
         let mut settings = Settings::default();
-        let menu = Menu::new(Page::Settings);
+        let mut menu = Menu::new(Page::Settings);
         assert_eq!(menu.adjust(1, &mut settings), Outcome::Precision);
         assert_eq!(settings.precision.level(), 4);
         assert_eq!(menu.adjust(1, &mut settings), Outcome::Precision);
@@ -339,10 +442,52 @@ mod tests {
     }
 
     #[test]
+    fn speed_and_spectacle_are_set_in_game_and_from_the_home_page() {
+        for playing in [true, false] {
+            let mut settings = Settings::default();
+            let mut menu = Menu::new(Page::Settings).with_playing(playing);
+            let line = |menu: &Menu, settings: &Settings, text: &str| {
+                let lines = menu.lines(settings);
+                lines.iter().position(|l| l.contains(text)).unwrap()
+            };
+            assert!(menu.point(line(&menu, &settings, "VITESSE DU TEMPS: < 100 % >")));
+            for percent in [50, 25, 100] {
+                menu.activate(&mut settings);
+                assert_eq!(settings.speed.percent(), percent);
+            }
+            menu.adjust(-1, &mut settings);
+            line(&menu, &settings, "< 50 % >");
+            assert!(menu.point(line(&menu, &settings, "MODE SPECTACULAIRE: NON")));
+            menu.activate(&mut settings);
+            assert!(settings.spectacle);
+        }
+        let mut home = Menu::new(Page::Home);
+        home.move_by(-2);
+        assert_eq!(home.activate(&mut Settings::default()), Outcome::Settings);
+        let mut menu = Menu::new(Page::Settings).with_playing(false);
+        menu.move_by(-1);
+        assert_eq!(menu.activate(&mut Settings::default()), Outcome::Back);
+    }
+
+    #[test]
+    fn every_scene_is_reached_from_the_menu() {
+        let mut settings = Settings::default();
+        for page in [Page::Home, Page::Settings] {
+            let mut menu = Menu::new(page).with_scene(Kind::Wall);
+            let lines = menu.lines(&settings);
+            let line = lines.iter().position(|l| l.contains("SCENE: < MUR >"));
+            assert!(menu.point(line.unwrap()));
+            for kind in Kind::ALL.into_iter().skip(1).chain([Kind::Wall]) {
+                assert_eq!(menu.adjust(1, &mut settings), Outcome::Scene(kind));
+            }
+        }
+    }
+
+    #[test]
     fn the_volume_stays_in_range_and_wraps_on_enter() {
         let mut settings = Settings::default();
         let mut menu = Menu::new(Page::Settings);
-        menu.move_by(5);
+        menu.move_by(7);
         for _ in 0..9 {
             menu.adjust(1, &mut settings);
         }
@@ -358,7 +503,7 @@ mod tests {
     fn the_eco_switch_toggles_and_says_it_is_for_the_game() {
         let mut settings = Settings::default();
         let mut menu = Menu::new(Page::Settings);
-        menu.move_by(3);
+        menu.move_by(5);
         assert_eq!(menu.activate(&mut settings), Outcome::Eco);
         assert!(settings.eco);
         assert!(menu.lines(&settings).iter().any(|l| l == "> MODE ECO: OUI"));

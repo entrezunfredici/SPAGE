@@ -1490,6 +1490,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "physics-electromagnetism"
+version = "0.1.0"
+
+[[package]]
 name = "physics-fluids"
 version = "0.1.0"
 dependencies = [
@@ -1813,6 +1817,7 @@ dependencies = [
  "physics-coupling",
  "physics-deformable",
  "physics-dynamics",
+ "physics-electromagnetism",
  "physics-fluids",
  "physics-optics",
  "physics-structures",

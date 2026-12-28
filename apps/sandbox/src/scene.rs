@@ -2,13 +2,22 @@
 //! code de rendu ici, pour que la scène se teste sans fenêtre.
 
 mod air;
+mod alkali;
+mod assemble;
+mod attack;
+mod beaker;
 mod burst;
+mod chamber;
+mod circuit;
+mod drive;
 mod fire;
 pub mod flood;
 #[cfg(test)]
 mod load;
+mod machine;
 mod magnet;
 mod noise;
+mod pile;
 mod states;
 pub mod water;
 
@@ -30,6 +39,7 @@ use physics_structures::{
 
 use crate::build::{Brush, Form, Mesh, Model, model};
 use crate::mesh::{self, Vertex};
+use crate::objects;
 use crate::player::{Player, RADIUS};
 use crate::ray::Hitbox;
 use crate::replay::{Chunk, Pose, STEPS_PER_IMAGE};
@@ -38,10 +48,17 @@ use crate::sound::Noise;
 use crate::spectacle::Event;
 use crate::storage::{Fixings, Op, Scenario};
 use air::Air;
-use burst::{Burst, Target};
+use alkali::Bath;
+use assemble::Make;
+pub use assemble::NOTCH;
+use attack::{Attack, Climate, Effect, Exposed};
+use beaker::Beaker;
+use burst::{Burst, Extent, Target};
 use fire::{Fires, Near, Pool};
 use flood::Flood;
+use machine::Machine;
 use magnet::Neighbour;
+use pile::Pile;
 use states::Samples;
 use water::{Hot, Liquid, Tank};
 
@@ -125,10 +142,30 @@ pub enum Kind {
     Oil,
     /// Nuage d'essence qui explose entre un mur et une tour.
     Blast,
+    /// Gaz qui suit un cycle entre deux thermostats.
+    Machine,
+    /// Deux métaux et leurs ions, reliés par une lampe ou un générateur.
+    Cell,
+    /// Lithium ou sodium sur l'eau.
+    Alkali,
+    /// Des métaux qui se corrodent, des années en quelques secondes.
+    Rust,
+    /// Des mélanges dans l'eau, et un métal qui brûle.
+    Mixture,
+    /// Puits étanche dont l'air chauffé soulève un piston.
+    Piston,
+    /// Le même puits, avec de l'eau au fond.
+    Steam,
+    /// Machine à vapeur dont toutes les liaisons sont des contacts.
+    Engine,
+    /// Engrenage, bielle-manivelle, came et levier, de contacts eux aussi.
+    Mechanisms,
+    /// Une batterie et des barres de métal qui se touchent.
+    Circuit,
 }
 
 impl Kind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 24] = [
         Self::Wall,
         Self::Tower,
         Self::Shapes,
@@ -143,10 +180,25 @@ impl Kind {
         Self::Fire,
         Self::Oil,
         Self::Blast,
+        Self::Machine,
+        Self::Cell,
+        Self::Alkali,
+        Self::Rust,
+        Self::Mixture,
+        Self::Piston,
+        Self::Steam,
+        Self::Engine,
+        Self::Mechanisms,
+        Self::Circuit,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Piston => "piston",
+            Self::Steam => "vapeur",
+            Self::Engine => "moteur",
+            Self::Mechanisms => "mecanismes",
+            Self::Circuit => "circuit",
             Self::Wall => "mur",
             Self::Tower => "tour",
             Self::Shapes => "formes",
@@ -161,6 +213,11 @@ impl Kind {
             Self::Fire => "feu",
             Self::Oil => "petrole",
             Self::Blast => "explosion",
+            Self::Machine => "machine",
+            Self::Cell => "pile",
+            Self::Alkali => "sodium",
+            Self::Rust => "rouille",
+            Self::Mixture => "melange",
         }
     }
 }
@@ -175,6 +232,8 @@ struct Object {
     mass: f64,
     /// Réglages du joueur ; `None` pour le décor et les boules.
     brush: Option<Brush>,
+    /// De quoi la refaire ; `None` aussi pour un éclat.
+    make: Option<Make>,
 }
 
 /// Ce que le regard touche.
@@ -225,6 +284,9 @@ pub struct Pending {
     common: Fixing,
     /// Contact réglé seul ; `None` : tous à la fois.
     focus: Option<usize>,
+    /// Trou où l'axe posé s'est centré : la pièce percée, qu'il touche sans s'y fixer, et
+    /// la direction où il glisse.
+    hole: Option<(Support, DVec3)>,
 }
 
 /// Contacts affichés au plus à la fois.
@@ -248,8 +310,12 @@ impl Pending {
 
     fn set_all(&mut self, fixing: Fixing) {
         self.common = fixing;
+        let free = self.hole.map(|(lead, _)| lead);
         for contact in &mut self.contacts {
-            contact.set(fixing);
+            // Un axe fixé à son trou ne tournerait plus.
+            if Some(contact.lead) != free {
+                contact.set(fixing);
+            }
         }
     }
 
@@ -282,6 +348,19 @@ impl Pending {
     /// Déplacement vu par le joueur (vers la droite, vers le haut ou le fond, en
     /// mètres), le long de la surface visée et des côtés de la pièce.
     fn slide(&self, forward: DVec3, right: f64, up: f64) -> DVec3 {
+        if let Some((_, axis)) = self.hole {
+            let along = |way: DVec3| {
+                let share = axis.dot(way);
+                if share.abs() > 0.3 {
+                    share.signum()
+                } else {
+                    0.0
+                }
+            };
+            let across = forward.cross(DVec3::Z).normalize_or_zero();
+            let shift = right * along(across) + up * along(forward + DVec3::Z);
+            return axis * shift;
+        }
         let wall = self.normal.z.abs() < 0.7;
         let wanted = if wall { DVec3::Z } else { forward.with_z(0.0) };
         let turn = self.brush.orientation();
@@ -316,6 +395,12 @@ impl Pending {
         let mut lines = vec![format!(
             "{title}   (MOLETTE, CLIC DROIT VALIDE, ECHAP ANNULE)"
         )];
+        if self.hole.is_some() {
+            lines.push("AXE CENTRE DANS LE TROU, LIBRE D Y TOURNER".into());
+            if self.brush.material.friction().is_none() {
+                lines.push("POUR MIEUX TOURNER: AXE EN PTFE OU EN BRONZE HUILE".into());
+            }
+        }
         lines.extend(
             choices
                 .iter()
@@ -392,6 +477,8 @@ pub enum Refusal {
     /// La pièce visée est une sphère.
     RoundTarget,
     TooManyPieces,
+    /// Un objet se pose debout.
+    Steep,
 }
 
 impl Refusal {
@@ -402,6 +489,7 @@ impl Refusal {
             Self::RoundTool => "UNE SPHERE NE PERCE PAS: CHANGER DE FORME",
             Self::RoundTarget => "ON NE PERCE PAS UNE SPHERE",
             Self::TooManyPieces => "TROP DE TROUS DANS CET OBJET",
+            Self::Steep => "VISER LE SOL OU LE DESSUS D UNE PIECE",
         }
     }
 }
@@ -429,6 +517,8 @@ pub struct Scene {
     ground: BodyId,
     /// Mode éco : voir [`Scene::set_eco`].
     eco: bool,
+    /// Les pièces chauffent tant de fois plus vite qu'en vrai.
+    haste: f64,
     /// Précision maximale : aucun contact rapide.
     exact: bool,
     /// Morceaux que la casse a donnés depuis le début de la scène.
@@ -446,11 +536,23 @@ pub struct Scene {
     /// La vitrine de la scène `air`.
     air: Option<Air>,
     samples: Option<Samples>,
+    machine: Option<Machine>,
+    pile: Option<Pile>,
+    bath: Option<Bath>,
+    beaker: Option<Beaker>,
+    /// Ce que l'eau et l'air font aux métaux.
+    attack: Attack,
     /// Ce qui brûle ou chauffe, dès qu'il y en a.
     fire: Option<Fires>,
     /// L'eau versée hors des bassins, dès qu'il y en a, et le jet du joueur.
     flood: Option<Flood>,
     hose: Option<(DVec3, DVec3)>,
+    /// L'air enfermé dans les constructions.
+    chambers: chamber::Chambers,
+    /// Le courant dans les métaux, dès qu'une batterie est posée.
+    circuit: circuit::Circuit,
+    /// Les trous percés, les moteurs et la machine à vapeur.
+    drives: drive::Drives,
     /// Les explosions en cours : la dernière souffle encore, les autres se dessinent.
     bursts: Vec<Burst>,
     /// Compte à rebours (s) du nuage de la scène `explosion`.
@@ -670,7 +772,49 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
             }
         }
         // Un seul bloc témoin : le terrain est à construire.
-        Kind::States => {}
+        Kind::Piston
+        | Kind::Steam
+        | Kind::Engine
+        | Kind::Mechanisms
+        | Kind::States
+        | Kind::Machine
+        | Kind::Cell
+        | Kind::Mixture => {}
+        // Des boîtes en carton (60 g) autour du bac, pour voir le souffle.
+        Kind::Alkali => {
+            let mut light = |x: f64, y: f64, z: f64| -> Result<(), SimulationError> {
+                let mut spawn = cube(DVec3::new(x, y, z), 0.2, [0.72, 0.56, 0.36])?;
+                spawn.mass = 0.06;
+                spawns.push(spawn);
+                Ok(())
+            };
+            for level in 0..3 {
+                let z = 0.1 + 0.2 * f64::from(level);
+                light(-0.3, -1.4, z)?;
+                light(0.3, -1.4, z)?;
+                light(0.85, -2.0, z)?;
+            }
+        }
+        // Des blocs de quatre métaux, et une tôle de 4 mm posée sur deux cubes de pin.
+        Kind::Rust => {
+            let piece = |at, size: DVec3, name: &str| {
+                let metal = material(name);
+                decor(at, Form::Block, size, metal.color).map(|s| Spawn {
+                    material: metal,
+                    mass: metal.density * size.element_product(),
+                    ..s
+                })
+            };
+            for (k, name) in ["ACIER", "FONTE", "ZINC", "ACIER INOX"].iter().enumerate() {
+                let at = DVec3::new(0.45 * (k as f64 - 1.5), -1.2, 0.15);
+                spawns.push(piece(at, DVec3::splat(0.3), name)?);
+            }
+            for x in [-0.25, 0.25] {
+                spawns.push(cube(DVec3::new(x, -2.0, 0.15), 0.3, SAND)?);
+            }
+            let sheet = DVec3::new(0.7, 0.3, 0.004);
+            spawns.push(piece(DVec3::new(0.0, -2.0, 0.302), sheet, "ACIER")?);
+        }
         Kind::Site => spawns.push(cube(DVec3::new(1.4, 0.0, 0.2), 0.4, SAND)?),
         // Un cube de 60 cm et 30 kg lâché de 15 cm sur le bloc mou (posé au centre, 0,3 m). Le contact ne
         // tient que par les sommets du bloc : le cube doit en couvrir au moins deux rangées,
@@ -775,6 +919,7 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
                 spawns.push(cube(at, 0.3, if level % 2 == 0 { BLUE } else { GREEN })?);
             }
         }
+        Kind::Circuit => spawns.extend(circuit::pieces()?),
         Kind::Boiling => {
             spawns.push(cube(DVec3::new(-0.5, 0.2, 0.85), 0.35, BRICK)?);
             let at = DVec3::new(0.6, -0.2, 0.9);
@@ -817,6 +962,16 @@ const QUENCHED: [Hot; 2] = [
 /// Centre du nuage de la scène `explosion`, et temps avant qu'il s'enflamme (s).
 const CLOUD: DVec3 = DVec3::new(0.0, 0.0, 0.7);
 const FUSE: f64 = 2.0;
+
+/// Rayon (m) du gaz d'une explosion de métal alcalin : une maille et demie, le plus petit que
+/// le calcul du souffle suive. Son centre est à cette hauteur au-dessus du métal.
+const POCKET: f64 = 1.5 * 0.125;
+/// Boîte d'air de ce souffle, aux mailles assez fines pour des pièces d'une dizaine de
+/// centimètres : 3 m de côté.
+const FINE: Extent = Extent {
+    cells: [24, 24, 13],
+    side: 0.125,
+};
 
 /// Boîte alignée sur les axes d'une forme placée.
 fn bounds(shape: &dyn Shape, position: DVec3, orientation: DQuat) -> (DVec3, DVec3) {
@@ -885,6 +1040,7 @@ impl Scene {
             target: DVec3::ZERO,
             ground,
             eco: false,
+            haste: fire::HASTE,
             exact: false,
             rubble: 0,
             tape: None,
@@ -902,9 +1058,17 @@ impl Scene {
             },
             air: (kind == Kind::Air).then(|| Air::new(false)),
             samples: (kind == Kind::States).then(Samples::new),
+            machine: (kind == Kind::Machine).then(Machine::new),
+            pile: (kind == Kind::Cell).then(Pile::new),
+            bath: (kind == Kind::Alkali).then(Bath::new),
+            beaker: (kind == Kind::Mixture).then(Beaker::new),
+            attack: Attack::new((kind == Kind::Rust).then(Climate::new)),
             fire: None,
             flood: None,
             hose: None,
+            chambers: chamber::Chambers::default(),
+            circuit: circuit::Circuit::default(),
+            drives: drive::Drives::default(),
             bursts: Vec::new(),
             fuse: (kind == Kind::Blast).then_some(FUSE),
         };
@@ -921,6 +1085,26 @@ impl Scene {
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
             scene.add(spawn, &[])?;
+        }
+        if let Some(water) = match kind {
+            Kind::Piston => Some(0.0),
+            Kind::Steam => Some(2e-3),
+            _ => None,
+        } {
+            scene.furnish(&objects::piston(water), DVec3::ZERO)?;
+        }
+        match kind {
+            Kind::Engine => drop(scene.furnish(&objects::engine(), DVec3::ZERO)?),
+            Kind::Mechanisms => {
+                for (gadget, x) in [
+                    (objects::gears().0, -1.9),
+                    (objects::lever().0, -0.5),
+                    (objects::cam().0, 0.7),
+                ] {
+                    scene.furnish(&gadget, DVec3::X * x)?;
+                }
+            }
+            _ => {}
         }
         if kind == Kind::Boiling
             && let Some(tank) = &mut scene.tank
@@ -945,6 +1129,10 @@ impl Scene {
             Kind::Fire => vec![(DVec3::Z * fire::TRAY.z, fire::TRAY)],
             Kind::Air => Air::walls().to_vec(),
             Kind::States => Samples::jars().to_vec(),
+            Kind::Machine => Machine::walls().to_vec(),
+            Kind::Cell => Pile::walls().to_vec(),
+            Kind::Alkali => Bath::walls().to_vec(),
+            Kind::Mixture => Beaker::walls().to_vec(),
             _ => Vec::new(),
         }
     }
@@ -1003,30 +1191,59 @@ impl Scene {
                         && let Some(tool) = brush.tool()
                     {
                         // Un refus a déjà eu lieu à la construction.
-                        let _ = scene.bore(id, &tool, position, turn)?;
+                        let _ = scene.hollow(id, brush, &tool, position, turn)?;
                     }
                 }
                 Op::Ball { position, velocity } => scene.ball(position, velocity)?,
-                Op::Torch(rank) => {
+                Op::Torch(rank, spot) => {
                     if let Some(id) = scene.objects.keys().copied().nth(rank) {
-                        scene.heat(id);
+                        scene.heat(id, spot);
                     }
                 }
                 Op::Burst(center) => scene.burst(center)?,
+                Op::Motor(rank) => {
+                    if let Some(id) = scene.objects.keys().copied().nth(rank) {
+                        scene.drive(id);
+                    }
+                }
+                Op::Fill(point, stock) => scene.chambers.fill(point, stock),
+                Op::Engine(floor, shaft) => {
+                    let part = |rank| scene.objects.keys().copied().nth(rank);
+                    if let (Some(floor), Some(shaft)) = (part(floor), part(shaft)) {
+                        scene.install(floor, shaft);
+                    }
+                }
             }
         }
         Ok(scene)
     }
 
-    /// Change la température et la pression des échantillons, en crans ; sans effet dans
-    /// les autres scènes.
+    /// Change les réglages de la scène, en crans : température et pression des échantillons,
+    /// machine et température de son thermostat chaud, pile et ce qui la relie, métal et
+    /// température de l'eau, chaleur du fond d'un bassin.
     pub fn adjust(&mut self, warmer: i32, tighter: i32) {
         if let Some(samples) = &mut self.samples {
             samples.adjust(warmer, tighter);
         }
+        if let Some(machine) = &mut self.machine {
+            machine.adjust(warmer, tighter);
+        }
+        if let Some(pile) = &mut self.pile {
+            pile.adjust(warmer, tighter);
+        }
+        if let Some(bath) = &mut self.bath {
+            bath.adjust(warmer, tighter);
+        }
+        if let Some(beaker) = &mut self.beaker {
+            beaker.adjust(warmer, tighter);
+        }
+        if let Some(climate) = &mut self.attack.climate {
+            climate.adjust(warmer, tighter);
+        }
         if let Some(tank) = &mut self.tank {
             tank.heat(tighter);
         }
+        self.stoke(tighter);
     }
 
     /// Change la précision du calcul, aussi en cours de simulation.
@@ -1060,6 +1277,14 @@ impl Scene {
             self.simulation.use_sleeping();
         } else {
             self.simulation.stop_sleeping();
+        }
+    }
+
+    /// Les pièces chauffent à leur vraie vitesse, ou [`fire::HASTE`] fois plus vite.
+    pub fn set_true_heat(&mut self, real: bool) {
+        self.haste = if real { 1.0 } else { fire::HASTE };
+        if let Some(fire) = &mut self.fire {
+            fire.set_haste(self.haste);
         }
     }
 
@@ -1104,6 +1329,7 @@ impl Scene {
         let ids = self
             .structures
             .add_whole(&mut self.simulation, placed, contacts)?;
+        let serial = ids.first().map_or(0, |id| id.index());
         for (id, part) in ids.into_iter().zip(parts) {
             // Un contour sur mesure a son propre maillage, en mètres.
             let (mesh, scale) = match mesh {
@@ -1128,6 +1354,13 @@ impl Scene {
                     volume: part.volume,
                     mass: spawn.mass * (part.volume / volume),
                     brush: spawn.brush,
+                    make: spawn.brush.map(|_| Make {
+                        serial,
+                        origin: -part.center,
+                        turn: DQuat::IDENTITY,
+                        holes: Arc::default(),
+                        volume,
+                    }),
                 },
             );
         }
@@ -1158,6 +1391,21 @@ impl Scene {
         let Some(aim) = self.aim(eye, direction) else {
             return Ok(Err(Refusal::NoTarget));
         };
+        let gaze = (eye, direction);
+        if let Some((brush, position, hole)) =
+            drive::seat(brush, gaze, (aim.point, aim.distance), &self.sockets())
+        {
+            let model = brush.model()?;
+            if !self.fits(&model, position, brush.orientation(), None) {
+                return Ok(Err(Refusal::Occupied));
+            }
+            let lead = Support::Part(self.structures.whole(hole.part)[0]);
+            return Ok(Ok(Pending {
+                normal: aim.normal,
+                hole: Some((lead, hole.axis)),
+                ..self.pending(brush, model, position)
+            }));
+        }
         let model = brush.model()?;
         let others = self.objects.iter().filter_map(|(&id, object)| {
             let (position, orientation) = self.placed(id)?;
@@ -1192,6 +1440,7 @@ impl Scene {
         }
         let mut moved = Pending {
             normal: pending.normal,
+            hole: pending.hole,
             ..self.pending(pending.brush, pending.model, position)
         };
         moved.prefer(pending.common);
@@ -1285,6 +1534,7 @@ impl Scene {
             choices,
             common: Fixing::Resting,
             focus: None,
+            hole: None,
         }
     }
 
@@ -1337,7 +1587,11 @@ impl Scene {
                 model: pending.model,
             },
             &contacts,
-        )
+        )?;
+        if let Some(id) = self.objects.keys().last() {
+            self.chambers.watch(*id);
+        }
+        Ok(())
     }
 
     /// Retire la pièce visée ; sa matière revient à l'inventaire.
@@ -1382,7 +1636,7 @@ impl Scene {
         let turn = brush.drilling(aim.normal);
         let position = brush.sunk(&tool, turn, aim.point, aim.normal);
         let rank = self.rank(Support::Part(id));
-        let done = self.bore(id, &tool, position, turn)?;
+        let done = self.hollow(id, brush, &tool, position, turn)?;
         if done.is_ok()
             && let Some(rank) = rank
         {
@@ -1494,48 +1748,91 @@ impl Scene {
                 return "ALLUME";
             }
         }
-        let Some(id) = aim.and_then(|aim| aim.part) else {
+        let Some(aim) = aim else {
             return "VISER UNE PIECE OU LE COMBUSTIBLE";
         };
+        (self
+            .fire
+            .get_or_insert_with(|| Fires::new(None).with_haste(self.haste)))
+        .burner(
+            aim.point,
+            // De côté : dans l'axe du regard, la flamme cacherait ce qu'elle chauffe.
+            (aim.normal - 0.5 * direction + 0.8 * direction.cross(DVec3::Z)).normalize(),
+        );
+        let Some(id) = aim.part else {
+            return "VISER UNE PIECE OU LE COMBUSTIBLE";
+        };
+        let spot = Some((aim.point, aim.normal));
         if let Some(rank) = self.rank(Support::Part(id)) {
-            self.note(Op::Torch(rank));
+            self.note(Op::Torch(rank, spot));
         }
-        if self.heat(id) {
+        self.chambers.watch(id);
+        if self.heat(id, spot) {
             "CHALUMEAU"
         } else {
             "TROP LOIN DU FEU EN COURS: UN SEUL A LA FOIS"
         }
     }
 
-    fn heat(&mut self, id: PartId) -> bool {
+    /// Chauffe une pièce au chalumeau : à l'endroit `spot` si elle est grande, sauf une paroi
+    /// d'un volume fermé, qui chauffe d'un bloc pour chauffer ce qu'il contient.
+    fn heat(&mut self, id: PartId, spot: Option<(DVec3, DVec3)>) -> bool {
         let Some(near) = self.near(id) else {
             return false;
         };
+        let spot = spot.filter(|_| !self.chambers.encloses(id));
         let object = &self.objects[&id];
         self.fire
-            .get_or_insert_with(|| Fires::new(None))
-            .torch(&near, || burst::panels(&*object.shape).area())
+            .get_or_insert_with(|| Fires::new(None).with_haste(self.haste))
+            .torch(&near, spot, || burst::panels(&*object.shape).area())
     }
 
-    /// Ouvre le jet d'eau, des yeux du joueur vers ce qu'il regarde, ou le ferme.
+    /// Ouvre le jet d'eau, des yeux du joueur vers ce qu'il regarde, ou le ferme. L'eau
+    /// tombe en chemin : elle part un peu plus haut, pour arriver au point visé.
     pub fn hose(&mut self, from: Option<(DVec3, DVec3)>) {
         // Sous les yeux, pour ne pas boucher la vue.
         self.hose = from.map(|(eye, toward)| {
             let from = eye + 0.5 * toward - 0.25 * DVec3::Z;
-            (from.with_z(from.z.max(0.05)), toward)
+            let from = from.with_z(from.z.max(0.05));
+            // Le liquide d'un bassin n'est pas une pièce, mais on le vise aussi.
+            let liquid = self.tank.as_ref().map(Tank::level).and_then(|level| {
+                let distance = (level.z - eye.z) / toward.z;
+                let at = eye + distance * toward;
+                (distance > 0.0 && at.x.abs() < level.x && at.y.abs() < level.y).then_some(distance)
+            });
+            let piece = self.aim(eye, toward).map(|aim| aim.distance);
+            let aimed = piece.into_iter().chain(liquid).reduce(f64::min);
+            let launched = aimed
+                .filter(|distance| *distance > 1.0)
+                .and_then(|distance| flood::launch(from, eye + distance * toward));
+            (from, launched.unwrap_or(toward))
         });
         if self.flood.is_none()
             && let Some((eye, toward)) = self.hose
         {
-            let center = self.aim(eye, toward).map_or(eye, |aim| aim.point);
+            self.wetten(self.aim(eye, toward).map_or(eye, |aim| aim.point));
+        }
+    }
+
+    /// Prépare le sol à recevoir de l'eau autour de `center`.
+    fn wetten(&mut self, center: DVec3) {
+        if self.flood.is_none() {
             let walls = Self::walls(self.kind);
             let blocks = walls.iter().map(|(at, half)| (*at - *half, *at + *half));
-            let basin = (self.tank.is_some() || self.air.is_some())
-                .then(|| blocks.clone().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))))
-                .flatten();
-            let compute = compute();
-            self.flood = Flood::new(center, blocks.collect(), basin, compute).ok();
+            self.flood = Flood::new(center, blocks.collect(), self.basin(), compute()).ok();
         }
+    }
+
+    /// Bassin ou vitrine de la scène, parois comprises : coins bas et haut.
+    fn basin(&self) -> Option<(DVec3, DVec3)> {
+        let walls = Self::walls(self.kind);
+        (self.tank.is_some() || self.air.is_some())
+            .then(|| {
+                (walls.iter())
+                    .map(|(at, half)| (*at - *half, *at + *half))
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            })
+            .flatten()
     }
 
     /// Avance l'eau versée, qui pousse les pièces.
@@ -1549,14 +1846,16 @@ impl Scene {
                 let body = self.structures.body(id)?;
                 let spin =
                     (self.simulation.rotation(body)).map_or(DVec3::ZERO, |r| r.angular_velocity);
-                let center = self.simulation.body(body)?;
-                // Le centre d'une pièce soudée n'est pas celui de son assemblage.
-                let arm = position - center.position().0;
+                // Un corps ancré n'a pas de vitesse. Le centre d'une pièce soudée n'est pas celui
+                // de son assemblage.
+                let velocity = (self.simulation.body(body)).map_or(DVec3::ZERO, |center| {
+                    center.velocity().0 + spin.cross(position - center.position().0)
+                });
                 Some(flood::Body {
                     id,
                     position,
                     orientation,
-                    velocity: center.velocity().0 + spin.cross(arm),
+                    velocity,
                     spin,
                     mass: object.mass,
                     hitbox: object.hitbox.clone(),
@@ -1626,7 +1925,17 @@ impl Scene {
     }
 
     fn burst(&mut self, center: DVec3) -> Result<(), SimulationError> {
-        match Burst::new(center, &self.targets(center)) {
+        self.release(center, burst::cloud(), Extent::LARGE)
+    }
+
+    /// Fait exploser un gaz de rayon (m) et d'énergie (J) donnés, suivi dans `extent`.
+    fn release(
+        &mut self,
+        center: DVec3,
+        gas: (f64, f64),
+        extent: Extent,
+    ) -> Result<(), SimulationError> {
+        match Burst::new(center, gas, extent, &self.targets(center, extent)) {
             Ok(burst) => {
                 if let Some(fire) = &mut self.fire {
                     fire.spark(center, burst.radius());
@@ -1644,11 +1953,12 @@ impl Scene {
     }
 
     /// Les pièces à portée d'un souffle.
-    fn targets(&self, center: DVec3) -> Vec<Target> {
+    fn targets(&self, center: DVec3, extent: Extent) -> Vec<Target> {
         (self.objects.iter())
             .filter_map(|(&id, object)| {
                 let (position, orientation) = self.placed(id)?;
-                Burst::reaches(center, position).then(|| Target {
+                let span = bounds(&*object.shape, position, orientation);
+                Burst::reaches(center, extent, span).then(|| Target {
                     id,
                     panels: burst::panels(&*object.shape),
                     position,
@@ -1667,9 +1977,12 @@ impl Scene {
                 self.burst(CLOUD)?;
             }
         }
+        if let Some((center, energy)) = self.bath.as_mut().and_then(Bath::take_blast) {
+            self.release(center + POCKET * DVec3::Z, (POCKET, energy), FINE)?;
+        }
         for mut burst in std::mem::take(&mut self.bursts) {
             if burst.is_blowing() {
-                match burst.blow(&self.targets(burst.center())) {
+                match burst.blow(&self.targets(burst.center(), burst.extent())) {
                     Ok(forces) => {
                         for (id, point, force) in forces {
                             self.structures.press(id, point, force);
@@ -1745,6 +2058,45 @@ impl Scene {
         Ok(())
     }
 
+    /// Fait réagir les métaux que l'eau ou l'air attaque.
+    fn corrode(&mut self) -> Result<(), SimulationError> {
+        // Seuls ces bassins contiennent de l'eau.
+        let water = (self.tank.as_ref())
+            .is_none_or(|t| matches!(t.liquid(), Liquid::Water | Liquid::Boiling));
+        let exposed: Vec<Exposed> = (self.objects.iter())
+            .filter(|(_, o)| (o.visual.material).is_some_and(|m| self.attack.concerns(m.name)))
+            .filter_map(|(&id, _)| {
+                let near = self.near(id)?;
+                Some(Exposed {
+                    id,
+                    material: near.material.name,
+                    density: near.material.density,
+                    mass: near.mass,
+                    surface: self.fire.as_ref().and_then(|fire| fire.surface(id)),
+                    wet: near.wet.filter(|_| water),
+                    top: (0.5 * (near.low + near.high)).with_z(near.high.z),
+                })
+            })
+            .collect();
+        let objects = &self.objects;
+        let busy = self.bursts.iter().any(Burst::is_blowing);
+        let area = |id| burst::panels(&*objects[&id].shape).area();
+        for effect in self.attack.step(&exposed, area, busy) {
+            match effect {
+                Effect::Shrink(id, left) => self.resize(id, left)?,
+                Effect::Remove(id) => {
+                    if self.objects.contains_key(&id) {
+                        self.remove_part(id)?;
+                    }
+                }
+                Effect::Blast(top, energy) => {
+                    self.release(top + POCKET * DVec3::Z, (POCKET, energy), FINE)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Volume actuellement construit dans cette famille, en m³.
     pub fn consumed(&self, family: Family) -> f64 {
         self.objects
@@ -1782,6 +2134,8 @@ impl Scene {
         self.couple_soft();
         self.blow()?;
         self.pour();
+        self.confine();
+        self.spin_up();
         let motions = self.motions();
         let before = self.simulation.step();
         let coarse = (self.eco && self.crowded()).then_some(FRAGMENTS);
@@ -1798,7 +2152,9 @@ impl Scene {
                 return Err(error);
             }
         };
+        self.electrify()?;
         self.burn()?;
+        self.corrode()?;
         self.listen(&motions);
         self.falls(&motions);
         for broke in report.broken {
@@ -1851,6 +2207,18 @@ impl Scene {
     fn advance(&mut self) -> Result<physics_structures::Report, SimulationError> {
         if let Some(samples) = &mut self.samples {
             samples.step(TIME_STEP);
+        }
+        if let Some(machine) = &mut self.machine {
+            machine.step(TIME_STEP);
+        }
+        if let Some(pile) = &mut self.pile {
+            pile.step(TIME_STEP);
+        }
+        if let Some(bath) = &mut self.bath {
+            bath.step(TIME_STEP);
+        }
+        if let Some(beaker) = &mut self.beaker {
+            beaker.step(TIME_STEP);
         }
         if self.tank.is_some() || self.air.is_some() {
             // Un assemblage soudé est un seul corps.
@@ -1944,6 +2312,7 @@ impl Scene {
             if let Some(flood) = &mut self.flood {
                 flood.forget(id);
             }
+            self.chambers.forget(id);
         }
         Ok(())
     }
@@ -2111,6 +2480,7 @@ impl Scene {
                             .unwrap_or(brush.material),
                         ..brush
                     }),
+                    make: None,
                 },
             );
         }
@@ -2203,6 +2573,9 @@ impl Scene {
                 if let Some(color) = heat.and_then(|hot| water::glow(hot.temperature)) {
                     (visual.color, visual.material) = (color, None);
                 }
+                if let Some(color) = self.attack.color(id, visual.color) {
+                    (visual.color, visual.material) = (color, None);
+                }
                 if let Some(color) =
                     (self.fire.as_ref()).and_then(|fire| fire.color(id, visual.color))
                 {
@@ -2251,10 +2624,33 @@ impl Scene {
             extras.extend(samples.drawn());
             notes = samples.lines();
         }
+        if let Some(machine) = &self.machine {
+            extras.extend(machine.drawn());
+            notes = machine.lines();
+        }
+        if let Some(pile) = &self.pile {
+            extras.extend(pile.drawn());
+            notes = pile.lines();
+        }
+        if let Some(bath) = &self.bath {
+            extras.extend(bath.drawn());
+            notes = bath.lines();
+        }
+        if let Some(beaker) = &self.beaker {
+            extras.extend(beaker.drawn());
+            notes = beaker.lines();
+        }
+        notes.extend(self.attack.lines());
+        extras.extend(self.attack.climate.as_ref().and_then(Climate::drawn));
         if let Some(fire) = &self.fire {
             extras.extend(fire.drawn());
             notes.extend(fire.lines());
         }
+        notes.extend(self.circuit.lines());
+        extras.extend(self.circuit.drawn());
+        notes.extend(self.drive_lines());
+        notes.extend(self.chambers.lines());
+        extras.extend(self.chambers.drawn());
         if let Some(flood) = &self.flood {
             let (drawn, surface) = flood.drawn();
             fragments.extend(surface.map(|mesh| (flood::FLOOD_MESH, mesh)));
@@ -2271,7 +2667,7 @@ impl Scene {
                 position: CLOUD,
                 orientation: DQuat::IDENTITY,
                 visual: Visual {
-                    mesh: Mesh::Sphere,
+                    mesh: Mesh::Puff,
                     scale: DVec3::splat(burst::cloud().0),
                     color: [0.85, 0.80, 0.45],
                     opacity: 0.25,
@@ -2293,6 +2689,11 @@ impl Scene {
                 .keys()
                 .filter(|&&id| self.structures.asleep(&self.simulation, id))
                 .count(),
+            fixed: self
+                .objects
+                .keys()
+                .filter(|&&id| self.structures.anchored(id))
+                .count(),
             player: self.player.as_ref().and_then(|player| {
                 Some((
                     player.eye(&self.simulation)?,
@@ -2309,6 +2710,7 @@ impl Scene {
                 Some(hottest - AMBIENT)
             }),
             notes,
+            sockets: self.sockets(),
         }
     }
 }
@@ -2363,12 +2765,16 @@ pub struct View {
     consumed: Vec<(Family, f64)>,
     count: usize,
     asleep: usize,
+    /// Pièces scellées, qui ne bougent pas.
+    fixed: usize,
     /// Yeux du corps du joueur, et s'il touche quelque chose.
     player: Option<(DVec3, bool)>,
     /// Échauffement maximal du bloc mou (K) au-dessus de l'ambiante.
     warming: Option<f64>,
     /// Lignes propres à la scène, pour l'affichage.
     notes: Vec<String>,
+    /// Trous ronds, où un axe se centre.
+    sockets: Vec<drive::Socket>,
 }
 
 impl View {
@@ -2398,6 +2804,17 @@ impl View {
         self.count
     }
 
+    /// Pièces scellées au sol, seules ou par d'autres : elles ne dorment pas, elles ne
+    /// bougent jamais.
+    pub fn fixed(&self) -> usize {
+        self.fixed
+    }
+
+    /// Ce qui est visé : point et normale de la surface.
+    pub fn target(&self, eye: DVec3, direction: DVec3) -> Option<(DVec3, DVec3)> {
+        self.aim(eye, direction).map(|aim| (aim.point, aim.normal))
+    }
+
     /// Pièces endormies.
     pub fn asleep(&self) -> usize {
         self.asleep
@@ -2411,6 +2828,9 @@ impl View {
     /// La forme du pinceau, là où elle serait posée.
     pub fn preview(&self, brush: &Brush, eye: DVec3, direction: DVec3) -> Option<Drawn> {
         let aim = self.aim(eye, direction)?;
+        let gaze = (eye, direction);
+        let seated = drive::seat(brush, gaze, (aim.point, aim.distance), &self.sockets);
+        let brush = seated.as_ref().map_or(brush, |(brush, ..)| brush);
         let model = brush.model().ok()?;
         let others = self.parts.iter().map(|part| Neighbour {
             shape: part.shape.as_ref(),
@@ -2419,7 +2839,10 @@ impl View {
             orientation: part.drawn.orientation,
         });
         Some(Drawn {
-            position: magnet::center(brush, &model, aim.point, aim.normal, others),
+            position: match seated {
+                Some((_, position, _)) => position,
+                None => magnet::center(brush, &model, aim.point, aim.normal, others),
+            },
             orientation: brush.orientation(),
             visual: Visual {
                 mesh: model.mesh,
@@ -2612,7 +3035,7 @@ mod tests {
             .collect();
         assert!(!wet.is_empty());
         let id = wet[0];
-        assert!(scene.heat(id));
+        assert!(scene.heat(id, None));
         for _ in 0..240 {
             scene.step().unwrap();
         }
@@ -3071,6 +3494,189 @@ mod tests {
         }
     }
 
+    /// Du sodium posé sur l'eau explose et pousse son voisin ; sur le sol sec, rien.
+    #[test]
+    fn sodium_explodes_in_water_but_not_in_air() {
+        let mut scene = pool(0.6);
+        let (eye, toward) = look(DVec3::new(0.0, 0.0, 1.5), DVec3::ZERO);
+        scene.hose(Some((eye, toward)));
+        scene.step().unwrap();
+        scene.hose(None);
+        flood_basin(&mut scene, 0.4);
+        let sodium = put(&mut scene, "SODIUM", [0.0, 0.0, 0.45], [0.08; 3]);
+        let lithium = put(&mut scene, "LITHIUM", [-0.6, 0.0, 0.45], [0.08; 3]);
+        let dry = put(&mut scene, "SODIUM", [3.0, 0.0, 0.05], [0.1; 3]);
+        let mass = |scene: &Scene, id| scene.objects.get(&id).map_or(0.0, |o| o.mass);
+        let first = [sodium, lithium, dry].map(|id| mass(&scene, id));
+        let (mut blasts, mut slowest, mut going) = (0, 0.0f64, false);
+        for _ in 0..(20.0 / TIME_STEP) as u32 {
+            let clock = std::time::Instant::now();
+            scene.step().unwrap();
+            slowest = slowest.max(clock.elapsed().as_secs_f64());
+            let now = scene.bursts.iter().any(Burst::is_blowing);
+            blasts += u32::from(now && !going);
+            going = now;
+        }
+        let left = [sodium, lithium, dry].map(|id| mass(&scene, id));
+        println!("{blasts} explosions, pas le plus long {slowest:.2} s, {first:?} puis {left:?}");
+        println!("{:?} {:?}", scene.broken, scene.view().notes());
+        assert!((1..=3).contains(&blasts));
+        assert!(left[0] < first[0] - 0.09);
+        assert!(left[1] > 0.5 * first[1] && left[2] > 0.99 * first[2]);
+    }
+
+    /// Impulsion reçue par une boîte de 20 cm à 60 cm de 64 kJ, selon le maillage, et temps
+    /// de calcul.
+    #[test]
+    #[ignore = "mesure, à lancer en release"]
+    fn probe_small_blast() {
+        for (cells, side) in [
+            ([24, 24, 13], 0.125),
+            ([32, 32, 18], 0.09375),
+            ([36, 36, 20], 0.0833),
+            ([48, 48, 26], 0.0625),
+        ] {
+            let extent = Extent { cells, side };
+            let clock = std::time::Instant::now();
+            let mut scene = Scene::new(Kind::Site).unwrap();
+            let id = put(&mut scene, "PIN", [0.6, 0.0, 0.1], [0.2; 3]);
+            let gas = (0.1875, 64e3);
+            scene
+                .release(DVec3::new(0.0, 0.0, 0.3875), gas, extent)
+                .unwrap();
+            let mut burst = scene.bursts.pop().unwrap();
+            let mut push = DVec3::ZERO;
+            while burst.is_blowing() {
+                let targets = scene.targets(burst.center(), extent);
+                for (part, _, force) in burst.blow(&targets).unwrap() {
+                    if part == id {
+                        push += force * TIME_STEP;
+                    }
+                }
+            }
+            println!(
+                "mailles {side} m : {push:.3} N·s, {:.0} Pa, {:.2} s",
+                burst.strongest(),
+                clock.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    #[test]
+    fn a_hundred_grams_of_sodium_push_the_cubes() {
+        let mut scene = Scene::new(Kind::Alkali).unwrap();
+        run(&mut scene, 60);
+        let places = |scene: &Scene| -> Vec<DVec3> {
+            (scene.objects.keys())
+                .map(|&id| scene.placed(id).unwrap().0)
+                .collect()
+        };
+        let start = places(&scene);
+        scene.adjust(1, 4);
+        run(&mut scene, (9.0 / TIME_STEP) as u32);
+        let moved: Vec<f64> = (places(&scene).iter().zip(&start))
+            .map(|(a, b)| a.distance(*b))
+            .collect();
+        println!("déplacements {moved:.3?}, {:?}", scene.broken);
+        assert!(moved.iter().copied().fold(0.0, f64::max) > 0.02);
+        assert!(
+            scene
+                .view()
+                .notes()
+                .iter()
+                .any(|l| l.starts_with("EXPLOSION"))
+        );
+    }
+
+    /// À la mer, la tôle de 4 mm disparaît ; les blocs restent, l'inox intact.
+    #[test]
+    fn a_thin_sheet_rusts_away() {
+        let mut scene = Scene::new(Kind::Rust).unwrap();
+        let mass = |scene: &Scene, name: &str| -> Vec<f64> {
+            (scene.objects.values())
+                .filter(|o| o.visual.material.is_some_and(|m| m.name == name))
+                .map(|o| o.mass)
+                .collect()
+        };
+        let first = mass(&scene, "ACIER");
+        scene.adjust(1, 5);
+        run(&mut scene, (6.0 / TIME_STEP) as u32);
+        println!("{:?}", scene.view().notes());
+        let left = mass(&scene, "ACIER");
+        assert!(first.len() == 2 && left.len() == 1);
+        assert!(left[0] > 0.9 * first[0]);
+        assert_eq!(mass(&scene, "ACIER INOX").len(), 1);
+        // Plongés dans la mer, l'acier et le zinc continuent de s'user.
+        assert!(scene.attack.climate.as_ref().unwrap().drawn().is_none());
+        scene.adjust(2, 0);
+        assert!(scene.attack.climate.as_ref().unwrap().drawn().is_some());
+        let zinc = mass(&scene, "ZINC");
+        run(&mut scene, (20.0 / TIME_STEP) as u32);
+        assert!(mass(&scene, "ACIER")[0] < left[0]);
+        assert!(mass(&scene, "ZINC")[0] < zinc[0]);
+    }
+
+    /// En bloc, le magnésium prend feu et se consume ; l'acier, aussi chauffé, ne brûle pas.
+    #[test]
+    fn magnesium_burns_but_steel_does_not() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let magnesium = put(&mut scene, "MAGNESIUM", [0.0, 0.0, 0.03], [0.06; 3]);
+        let steel = put(&mut scene, "ACIER", [0.5, 0.0, 0.03], [0.06; 3]);
+        let first = scene.objects[&steel].mass;
+        let mut hottest = [0.0f64; 2];
+        let mut lit = false;
+        for step in 0..(60.0 / TIME_STEP) as u32 {
+            // Le chalumeau reste allumé dix secondes.
+            if step < (10.0 / TIME_STEP) as u32 && step.is_multiple_of(200) {
+                scene.heat(magnesium, None);
+                scene.heat(steel, None);
+            }
+            scene.step().unwrap();
+            for (hot, id) in hottest.iter_mut().zip([magnesium, steel]) {
+                let now = scene.fire.as_ref().and_then(|fire| fire.surface(id));
+                *hot = hot.max(now.unwrap_or(0.0));
+            }
+            lit |= scene
+                .view()
+                .notes()
+                .iter()
+                .any(|l| l.starts_with("MAGNESIUM BRULE"));
+        }
+        let left = scene.objects.get(&magnesium).map_or(0.0, |o| o.mass);
+        println!("au plus {hottest:.0?} K, reste {left:.3} kg de magnésium");
+        assert!(lit && left < 0.5 * 0.375);
+        assert_eq!(scene.objects[&steel].mass, first);
+        // Le magnésium bout à 1 363 K : la flamme et le chalumeau ensemble le dépassent à peine.
+        assert!(hottest[0] < 1400.0 && hottest[1] > 700.0);
+    }
+
+    /// Un peu d'eau attise le magnésium en feu ; une lance d'incendie l'éteint.
+    #[test]
+    fn a_hose_puts_out_burning_magnesium() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let bar = put(&mut scene, "MAGNESIUM", [0.0, 0.0, 0.05], [0.1; 3]);
+        let burning =
+            |scene: &Scene| (scene.view().notes().iter()).any(|l| l.starts_with("MAGNESIUM BRULE"));
+        for step in 0..(40.0 / TIME_STEP) as u32 {
+            if step.is_multiple_of(200) && !burning(&scene) {
+                scene.heat(bar, None);
+            }
+            scene.step().unwrap();
+            if burning(&scene) {
+                break;
+            }
+        }
+        assert!(burning(&scene));
+        // La lance suit la pièce, que l'eau pousse.
+        for _ in 0..(6.0 / TIME_STEP) as u32 {
+            let at = scene.placed(bar).unwrap().0;
+            scene.hose(Some(look(at + DVec3::new(-0.8, 0.0, 1.8), at)));
+            scene.step().unwrap();
+        }
+        println!("{:?}", scene.view().notes());
+        assert!(!burning(&scene));
+    }
+
     #[test]
     fn fire_and_explosions_are_saved_with_the_scenario() {
         let mut scene = Scene::new(Kind::Site).unwrap();
@@ -3078,7 +3684,7 @@ mod tests {
         scene.torch(eye, toward);
         assert!(scene.explode(eye, toward).unwrap());
         let ops = scene.scenario(Precision::default()).ops;
-        assert!(matches!(ops[..], [Op::Torch(0), Op::Burst(_)]));
+        assert!(matches!(ops[..], [Op::Torch(0, _), Op::Burst(_)]));
         let again = Scene::from_scenario(&scene.scenario(Precision::default())).unwrap();
         assert!(again.fire.is_some() && again.bursts.len() == 1);
     }
@@ -3341,7 +3947,7 @@ mod tests {
     }
 
     /// Regard plongeant sur le point `target`.
-    fn look_at(target: DVec3) -> (DVec3, DVec3) {
+    pub(super) fn look_at(target: DVec3) -> (DVec3, DVec3) {
         let eye = target + DVec3::new(0.0, -2.0, 2.0);
         (eye, (target - eye).normalize())
     }
@@ -3809,6 +4415,131 @@ mod tests {
             .unwrap();
         run(&mut scene, 240);
         assert!(built(&scene));
+    }
+
+    /// Pose un pavé face au joueur, fixé ainsi ; rend sa pièce.
+    fn wall(scene: &mut Scene, name: &str, size: [f64; 3], fixing: Fixing) -> PartId {
+        let brush = Brush {
+            material: Material::named(name).unwrap(),
+            size: DVec3::from_array(size),
+            snap: false,
+            ..Brush::default()
+        };
+        let at = DVec3::new(0.0, 20.0, 0.5 * size[2]);
+        let mut pending = scene.pending(brush, brush.model().unwrap(), at);
+        pending.prefer(fixing);
+        scene.confirm(pending).unwrap();
+        *scene.objects.keys().last().unwrap()
+    }
+
+    /// Un mur plus mince qu'une maille d'air arrête l'onde ; une grande pièce est touchée
+    /// loin de son centre.
+    #[test]
+    fn an_explosion_breaks_a_thin_wall_and_spares_a_thick_slab() {
+        for (name, size, breaks) in [
+            ("BRIQUE", [3.0, 0.2, 2.5], true),
+            ("VERRE", [3.0, 0.02, 2.5], true),
+            ("BRIQUE", [12.0, 0.2, 2.5], true),
+            ("MARBRE", [5.0, 5.0, 0.5], false),
+        ] {
+            let mut scene = Scene::new(Kind::Site).unwrap();
+            wall(&mut scene, name, size, Fixing::Anchor);
+            run(&mut scene, 10);
+            let before = scene.len();
+            let side = if size[0] > 10.0 { 5.0 } else { 0.0 };
+            let target = DVec3::new(side, 20.0 - 0.5 * size[1], 0.5 * size[2]);
+            let (eye, toward) = look(target - DVec3::Y * 5.0, target);
+            assert!(scene.explode(eye, toward).unwrap());
+            run(&mut scene, 60);
+            println!("{name} {size:?} : {before} puis {}", scene.len());
+            assert_eq!(scene.len() > before, breaks, "{name} {size:?}");
+        }
+    }
+
+    #[test]
+    fn the_torch_heats_only_where_it_aims_on_a_large_piece() {
+        for name in ["MARBRE", "PIN"] {
+            let mut scene = Scene::new(Kind::Site).unwrap();
+            let id = wall(&mut scene, name, [5.0, 0.3, 4.0], Fixing::Anchor);
+            let target = DVec3::new(1.5, 19.85, 1.0);
+            let (eye, toward) = look(target - DVec3::Y * 4.0, target);
+            for k in 0..480 {
+                if k % 30 == 0 {
+                    assert_eq!(scene.torch(eye, toward), "CHALUMEAU");
+                }
+                scene.step().unwrap();
+            }
+            let fire = scene.fire.as_ref().unwrap();
+            let (at, hot) = fire.spot(id).unwrap();
+            let whole = fire.surface(id).unwrap();
+            println!("{name} : {hot:.0} K à l'endroit visé, {whole:.0} K ailleurs");
+            assert!(at.distance(target) < 0.01);
+            assert!(hot > if name == "PIN" { 600.0 } else { 900.0 } && whole < 330.0);
+            assert!(scene.view().drawn(false).any(|d| {
+                d.visual.mesh == Mesh::Cylinder && d.position.distance(target) < 0.01
+            }));
+        }
+    }
+
+    #[test]
+    fn the_jet_lands_where_it_aims() {
+        for target in [
+            DVec3::new(-3.0, 20.0, 0.0),
+            DVec3::new(-1.0, 25.0, 0.0),
+            DVec3::new(-6.0, 15.5, 0.0),
+        ] {
+            let mut scene = Scene::new(Kind::Site).unwrap();
+            let (eye, toward) = look(DVec3::new(-3.0, 17.0, 1.8), target);
+            scene.hose(Some((eye, toward)));
+            let (mut x, launched) = scene.hose.unwrap();
+            let mut v = 10.0 * launched;
+            while x.z > 0.0 {
+                v += GRAVITY * 1e-4;
+                x += v * 1e-4;
+            }
+            println!("visé {target}, tombe en {x}");
+            assert!(x.distance(target) < 0.03);
+        }
+    }
+
+    /// L'eau arrive au point visé de la surface d'un bassin, et le calcul tient à tout angle.
+    #[test]
+    fn the_jet_lands_where_it_aims_in_a_tank() {
+        for [x, y] in [[0.3, 0.0], [0.8, 0.0], [0.5, 0.4], [0.4, -0.5]] {
+            let mut scene = Scene::new(Kind::Water).unwrap();
+            run(&mut scene, 30);
+            let start = scene.tank.as_ref().unwrap().volume();
+            let target = DVec3::new(x, y, scene.tank.as_ref().unwrap().level().z);
+            let jet = look(DVec3::new(-2.5, 0.0, 3.0), target);
+            scene.hose(Some(jet));
+            let (mut at, launched) = scene.hose.unwrap();
+            let mut v = 10.0 * launched;
+            while at.z > target.z {
+                v += GRAVITY * 1e-4;
+                at += v * 1e-4;
+            }
+            assert!(at.distance(target) < 0.03, "visé {target}, tombe en {at}");
+            for _ in 0..240 {
+                scene.hose(Some(jet));
+                scene.step().unwrap();
+            }
+            assert_eq!(scene.take_broken(), None, "visé {target}");
+            let given = scene.flood.as_ref().unwrap().given();
+            let gained = scene.tank.as_ref().unwrap().volume() - start;
+            println!("visé {target} : entré {given:.4} m³, gagné {gained:.4}");
+            assert!(given > 0.0 && (gained / given - 1.0).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn a_sealed_piece_counts_as_fixed_and_a_laid_one_falls_asleep() {
+        for (fixing, expected) in [(Fixing::Anchor, (1, 1)), (Fixing::Resting, (0, 2))] {
+            let mut scene = Scene::new(Kind::Site).unwrap();
+            wall(&mut scene, "MARBRE", [5.0, 5.0, 0.5], fixing);
+            run(&mut scene, 240);
+            let view = scene.view();
+            assert_eq!((view.fixed(), view.asleep()), expected);
+        }
     }
 
     #[test]

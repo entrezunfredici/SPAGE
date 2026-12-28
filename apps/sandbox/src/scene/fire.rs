@@ -1,4 +1,5 @@
-//! Le feu, dans toutes les scènes : une nappe de combustible ou des pièces de bois brûlent
+//! Le feu, dans toutes les scènes : une nappe de combustible, des pièces de bois, ou un bloc
+//! de lithium, de sodium ou de magnésium brûlent
 //! dans une boîte d'air ouverte. L'air et les flammes contournent les pièces, sans les
 //! pousser. Voir `.agents/knowledge/physics/chemistry/fire.md`.
 
@@ -7,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use engine_core::{DQuat, DVec3, Shape};
-use physics_chemistry::{Reaction, Species};
+use physics_chemistry::{MetalFire, Reaction, Species};
 use physics_fluids::{
     Body, Boundary, Combustion, Flow, Fluid, FluidError, Grid, Heat, ThermalWall,
 };
@@ -51,7 +52,7 @@ const WOOD_HEAT: f64 = 13e6;
 const OWN_FLAME: f64 = 25e3;
 /// Les pièces chauffent et se consument tant de fois plus vite qu'en vrai : un cube de
 /// 40 cm mettrait des heures à brûler. La flamme, elle, a sa vraie puissance.
-const HASTE: f64 = 30.0;
+pub const HASTE: f64 = 30.0;
 /// Pas de la chaleur dans une pièce, par pas du feu.
 const PARTS: u32 = 4;
 /// Échange avec l'air et avec un liquide, en W/(m²·K).
@@ -63,6 +64,17 @@ const STEAMING: f64 = 2.59e6;
 /// Chalumeau : durée d'un coup (s), et flux (W/m²).
 const TORCH: f64 = 2.0;
 const TORCHED: f64 = 100e3;
+/// Au-delà de cette surface (m²), le chalumeau ne chauffe que l'endroit visé, sur ce rayon (m).
+const LOCAL: f64 = 1.5;
+const SPOT: f64 = 0.12;
+/// Flux au bout de la flamme, en W/m² : ordre de grandeur.
+const TIP: f64 = 250e3;
+/// Vitesse où le feu s'étend sur le bois autour de l'endroit allumé, en m/s : ordre de grandeur.
+const SPREAD: f64 = 1e-3;
+/// Endroits chauffés gardés par pièce, au plus.
+const SPOTS: usize = 12;
+/// Durée où la flamme du chalumeau reste à l'écran après un coup, en s.
+const BURNER: f64 = 0.4;
 /// Une boîte d'air sans flamme est retirée après cette durée, en s.
 const PATIENCE: f64 = 6.0;
 /// Grains de flamme et de fumée au plus, et leur vie (s).
@@ -159,34 +171,76 @@ pub struct Near {
     pub wet: Option<(f64, f64)>,
 }
 
+/// Endroit chauffé d'une grande pièce, dans son repère.
+#[derive(Clone)]
+struct Spot {
+    at: DVec3,
+    normal: DVec3,
+    radius: f64,
+    skin: Skin,
+    /// Coup de chalumeau en cours, en s.
+    torch: f64,
+    lit: bool,
+    burnt: bool,
+}
+
 struct Piece {
     skin: Skin,
+    /// État de départ de la matière, pour un endroit chauffé.
+    cold: Skin,
+    spots: Vec<Spot>,
+    pose: (DVec3, DQuat),
     name: &'static str,
     wood: bool,
+    metal: bool,
+    /// Le métal, s'il peut brûler en bloc.
+    fuel: Option<MetalFire>,
+    /// Centre et demi-taille, pour dessiner la flamme.
+    place: (DVec3, DVec3),
     /// Aire et masse au départ (m², kg), et masse brûlée (kg).
     area: f64,
     mass: f64,
     burned: f64,
     lit: bool,
+    /// Dihydrogène que l'eau tire du métal en feu, en mol/(m²·s).
+    flare: f64,
     /// Coup de chalumeau en cours, en s.
     torch: f64,
     /// Eau qu'elle a fait bouillir depuis la dernière fois, en kg.
     boiled: f64,
+    /// Chaleur que l'air enfermé lui a prise depuis la dernière fois, en J.
+    drawn: f64,
+    /// Échange avec un liquide au plus, en W/(m²·K).
+    grip: f64,
+    /// `π k ρ c` de sa matière.
+    ready: f64,
+}
+
+/// Échange avec un liquide : la surface d'un isolant prend vite sa température, et la
+/// dépasserait pendant un pas au-delà.
+fn grip(ready: f64, haste: f64) -> f64 {
+    let step = haste * STRIDE as f64 * TIME_STEP;
+    TO_LIQUID.min(0.25 * (ready / step).sqrt())
 }
 
 impl Piece {
     /// Conductivité (W/(m·K)) et chaleur massique (J/(kg·K)) : ordres de grandeur.
-    fn new(near: &Near, area: f64) -> Option<Self> {
+    fn new(near: &Near, area: f64, haste: f64) -> Option<Self> {
         let [conductivity, capacity] = match (near.material.family, near.material.name) {
             (Family::Wood, _) => [0.15, 1500.0],
             (_, "ALUMINIUM" | "ALU 6061" | "ALU 2014") => [200.0, 900.0],
             (_, "CUIVRE") => [390.0, 390.0],
+            (_, "MAGNESIUM") => [156.0, 1020.0],
+            (_, "LITHIUM") => [85.0, 3580.0],
+            (_, "SODIUM") => [142.0, 1230.0],
             (Family::Alloy | Family::Metal, _) => [45.0, 500.0],
+            (Family::Plastic, _) => [0.25, 1000.0],
             _ => [1.5, 850.0],
         };
         // La masse compte, pas le volume : une boule peut être creuse.
         let depth = near.mass / (near.material.density * area);
         let skin = Skin::new(conductivity, near.material.density, capacity, depth, ROOM).ok()?;
+        let ready = std::f64::consts::PI * conductivity * near.material.density * capacity;
         let wood = near.material.family == Family::Wood;
         let skin = if wood {
             skin.with_pyrolysis(PYROLYSIS, PYROLYSIS_HEAT).ok()?
@@ -194,20 +248,65 @@ impl Piece {
             skin
         };
         Some(Self {
+            cold: skin.clone(),
             skin,
+            spots: Vec::new(),
+            pose: (near.position, near.orientation),
             name: near.material.name,
             wood,
+            metal: matches!(near.material.family, Family::Alloy | Family::Metal),
+            fuel: match near.material.name {
+                "LITHIUM" => Some(MetalFire::Lithium),
+                "SODIUM" => Some(MetalFire::Sodium),
+                "MAGNESIUM" => Some(MetalFire::Magnesium),
+                _ => None,
+            },
+            place: (near.low, near.high),
             area,
             mass: near.mass,
             burned: 0.0,
             lit: false,
+            flare: 0.0,
             torch: 0.0,
             boiled: 0.0,
+            drawn: 0.0,
+            ready,
+            grip: grip(ready, haste),
         })
     }
 
     fn left(&self) -> f64 {
         (1.0 - self.burned / self.mass).max(0.0)
+    }
+
+    /// Chauffe la pièce au point `at` du monde, de normale `normal`.
+    fn aim(&mut self, near: &Near, (at, normal): (DVec3, DVec3)) {
+        let back = near.orientation.inverse();
+        let (at, normal) = (back * (at - near.position), back * normal);
+        let close = (self.spots.iter_mut()).find(|s| s.at.distance(at) < 0.5 * s.radius);
+        if let Some(spot) = close {
+            spot.torch = TORCH;
+            return;
+        }
+        if self.spots.len() >= SPOTS {
+            // Le plus ancien qui ne brûle pas laisse sa place.
+            let old = self.spots.iter().position(|s| !s.lit).unwrap_or(0);
+            self.spots.remove(old);
+        }
+        self.spots.push(Spot {
+            at,
+            normal,
+            radius: SPOT,
+            skin: self.cold.clone(),
+            torch: TORCH,
+            lit: false,
+            burnt: false,
+        });
+    }
+
+    /// Température la plus haute de la surface, en K.
+    fn hottest(&self) -> f64 {
+        (self.spots.iter().map(|s| s.skin.surface())).fold(self.skin.surface(), f64::max)
     }
 }
 
@@ -239,8 +338,12 @@ pub struct Fires {
     grains: VecDeque<Grain>,
     /// Dernière pièce chauffée au chalumeau.
     aimed: Option<PartId>,
+    /// Flamme du chalumeau : bout, direction d'où elle vient, et temps où elle se voit (s).
+    burner: Option<(DVec3, DVec3, f64)>,
     steps: u64,
     born: u32,
+    /// Les pièces chauffent tant de fois plus vite qu'en vrai.
+    haste: f64,
 }
 
 impl Fires {
@@ -260,8 +363,23 @@ impl Fires {
             pieces: BTreeMap::new(),
             grains: VecDeque::new(),
             aimed: None,
+            burner: None,
             steps: 0,
             born: 0,
+            haste: HASTE,
+        }
+    }
+
+    pub fn with_haste(mut self, haste: f64) -> Self {
+        self.set_haste(haste);
+        self
+    }
+
+    /// Les pièces chauffent et se consument `haste` fois plus vite qu'en vrai.
+    pub fn set_haste(&mut self, haste: f64) {
+        self.haste = haste;
+        for piece in self.pieces.values_mut() {
+            piece.grip = grip(piece.ready, haste);
         }
     }
 
@@ -311,21 +429,39 @@ impl Fires {
         })
     }
 
-    /// Un coup de chalumeau sur une pièce. Faux si elle est trop loin du feu en cours.
-    pub fn torch(&mut self, near: &Near, area: impl Fn() -> f64) -> bool {
+    /// Montre la flamme du chalumeau, de bout `x`, venue de la direction `from`.
+    pub fn burner(&mut self, x: DVec3, from: DVec3) {
+        self.burner = Some((x, from, BURNER));
+    }
+
+    /// Un coup de chalumeau sur une pièce, à l'endroit `spot` (point et normale) si elle est
+    /// grande. Faux si elle est trop loin du feu en cours.
+    pub fn torch(
+        &mut self,
+        near: &Near,
+        spot: Option<(DVec3, DVec3)>,
+        area: impl Fn() -> f64,
+    ) -> bool {
         if let Entry::Vacant(place) = self.pieces.entry(near.id) {
-            let Some(piece) = Piece::new(near, area()) else {
+            let Some(piece) = Piece::new(near, area(), self.haste) else {
                 return false;
             };
             place.insert(piece);
         }
+        // Une pièce déjà en feu, ou en métal qui brûle, chauffe d'un bloc.
+        let whole = |p: &Piece| p.area < LOCAL || p.lit || p.fuel.is_some();
+        let spot = spot.filter(|_| !self.pieces.get(&near.id).is_none_or(whole));
         let wood = near.material.family == Family::Wood;
-        if wood && !self.surround(0.5 * (near.low + near.high), SMALL) {
+        let center = spot.map_or(0.5 * (near.low + near.high), |(x, _)| x);
+        if wood && !self.surround(center, SMALL) {
             return false;
         }
         self.aimed = Some(near.id);
         if let Some(piece) = self.pieces.get_mut(&near.id) {
-            piece.torch = TORCH;
+            match spot {
+                Some(spot) => piece.aim(near, spot),
+                None => piece.torch = TORCH,
+            }
         }
         true
     }
@@ -355,7 +491,7 @@ impl Fires {
     }
 
     /// Avance d'un pas de la scène. `nearby` donne les pièces, `area` l'aire de l'une
-    /// d'elles. Rend les pièces de bois qui ont brûlé, et la part de masse qui leur reste.
+    /// d'elles. Rend les pièces qui ont brûlé, et la part de masse qui leur reste.
     pub fn step(
         &mut self,
         nearby: impl FnOnce() -> Vec<Near>,
@@ -366,6 +502,10 @@ impl Fires {
             return Ok(Vec::new());
         }
         let dt = STRIDE as f64 * TIME_STEP;
+
+        self.burner = (self.burner)
+            .map(|(x, from, left)| (x, from, left - dt))
+            .filter(|(.., left)| *left > 0.0);
         if let Some(pool) = &mut self.pool {
             if let Some(fuse) = &mut pool.fuse {
                 *fuse -= dt;
@@ -395,6 +535,7 @@ impl Fires {
         area: impl Fn(PartId) -> f64,
         dt: f64,
     ) -> Result<Vec<(PartId, f64)>, FluidError> {
+        let haste = self.haste;
         if let Some(gas) = &mut self.gas {
             gas.surround(near)?;
         }
@@ -425,7 +566,8 @@ impl Fires {
                 .map_or_else(Vec::new, |gas| gas.touching(near));
             if !self.pieces.contains_key(&near.id) {
                 // Une pièce loin de tout feu n'a pas besoin d'être suivie.
-                let Some(piece) = (!cells.is_empty()).then(|| Piece::new(near, area(near.id)))
+                let Some(piece) =
+                    (!cells.is_empty()).then(|| Piece::new(near, area(near.id), self.haste))
                 else {
                     continue;
                 };
@@ -434,9 +576,78 @@ impl Fires {
             let Some(piece) = self.pieces.get_mut(&near.id) else {
                 continue;
             };
+            piece.place = (0.5 * (near.low + near.high), 0.5 * (near.high - near.low));
+            if piece.fuel.is_some() {
+                // L'eau ou l'air humide a pu en ronger aussi.
+                piece.burned = piece.burned.max(piece.mass - near.mass);
+            }
             let center = 0.5 * (near.low + near.high);
             let size = 0.5 * (near.high - near.low).max_element();
-            let own = flames.iter().any(|(i, ..)| cells.contains(i));
+            piece.pose = (near.position, near.orientation);
+            // Le feu d'un endroit allumé reste à cet endroit, jusqu'à prendre partout.
+            let local = piece.spots.iter().any(|spot| spot.lit);
+            let own = !local && flames.iter().any(|(i, ..)| cells.contains(i));
+            let before = piece.burned;
+            let left = piece.left();
+            for spot in &mut piece.spots {
+                let (liquid, share) = near.wet.unwrap_or((ROOM, 0.0));
+                let mut absorbed = 0.0;
+                if spot.torch > 0.0 {
+                    spot.torch -= dt;
+                    absorbed += TIP;
+                    spot.lit |= piece.wood;
+                }
+                if spot.lit {
+                    absorbed += OWN_FLAME;
+                }
+                let (to_liquid, to_air) = (share * piece.grip, (1.0 - share) * TO_AIR);
+                let exchange = to_liquid + to_air;
+                let around = Surroundings {
+                    gas: (to_liquid * liquid + to_air * ROOM) / exchange,
+                    exchange,
+                    absorbed: (1.0 - share) * absorbed,
+                    room: ROOM,
+                    emissivity: EMISSIVITY,
+                };
+                let mut lost = 0.0;
+                for _ in 0..PARTS {
+                    lost += (spot.skin.advance(&around, haste * dt / f64::from(PARTS)))
+                        .map_err(|_| FluidError::InvalidInput("température d'une pièce"))?;
+                }
+                spot.burnt |= lost > 0.0;
+                // Le temps que la surface donne son gaz, le chalumeau l'entretient.
+                spot.lit &= lost > 0.0 || spot.torch > 0.0;
+                if lost == 0.0 {
+                    continue;
+                }
+                spot.radius += SPREAD * haste * dt;
+                let lost = lost * std::f64::consts::PI * spot.radius * spot.radius * left;
+                piece.burned += lost;
+                if let Some(air) = &self.gas {
+                    let x = near.position + near.orientation * spot.at;
+                    let reach = spot.radius.max(0.9 * air.side);
+                    let close = |i: &usize| {
+                        let cell = air.origin + air.flow.grid().cell_center(*i);
+                        cell.distance(x) < reach
+                    };
+                    let cells = air.free(cells.iter().copied().filter(close).collect());
+                    let volume = cells.len() as f64 * air.side.powi(3);
+                    for &i in &cells {
+                        supply[i] += lost / (haste * dt) * WOOD_HEAT / self.heat / volume;
+                        sparks[i] |= spot.lit;
+                    }
+                }
+            }
+            if piece.burned > before {
+                burned.push((near.id, piece.left()));
+            }
+            // Le feu a pris sur la moitié de la pièce : elle brûle entière.
+            let wide = |s: &Spot| 2.0 * std::f64::consts::PI * s.radius * s.radius > piece.area;
+            if let Some(rank) = piece.spots.iter().position(|s| s.lit && wide(s)) {
+                piece.skin = piece.spots[rank].skin.clone();
+                piece.lit = true;
+                piece.spots.clear();
+            }
             let mut absorbed = 0.0;
             let seen = (groups.iter().zip(&shown)).filter(|(_, shown)| **shown);
             for (i, x, power) in seen.flat_map(|((_, flames), _)| flames) {
@@ -453,6 +664,9 @@ impl Fires {
             if piece.torch > 0.0 {
                 piece.torch -= dt;
                 absorbed += TORCHED;
+                // Sur la part mouillée, le chalumeau sèche d'abord l'eau.
+                let share = near.wet.map_or(0.0, |(_, share)| share);
+                piece.boiled += share * TORCHED * piece.area * haste * dt / STEAMING;
                 piece.lit |= piece.wood;
             }
             let mut gas = ROOM;
@@ -462,10 +676,23 @@ impl Fires {
             }
             // La part mouillée donne sa chaleur au liquide, l'autre à l'air.
             let (liquid, share) = near.wet.unwrap_or((ROOM, 0.0));
+            let fuel = (piece.fuel)
+                .filter(|metal| share < 1.0 && piece.skin.surface() >= metal.ignition());
+            // L'eau qui bout sur le métal en feu l'oxyde aussi ; son froid est compté plus bas.
+            let sprayed = fuel.map(|metal| {
+                let hotter = (piece.skin.surface() - liquid).max(0.0);
+                metal.sprayed(TO_LIQUID * hotter / STEAMING)
+            });
+            if let (Some(metal), Some(sprayed)) = (fuel, sprayed) {
+                absorbed += metal.kept() + share / (1.0 - share) * sprayed.kept;
+            }
+            piece.flare = sprayed.map_or(0.0, |s| (share * s.hydrogen).min(1.0));
             let (to_liquid, to_air) = (share * TO_LIQUID, (1.0 - share) * TO_AIR);
             let exchange = to_liquid + to_air;
             let gas = (to_liquid * liquid + to_air * gas) / exchange;
-            let absorbed = (1.0 - share) * absorbed;
+            // La chaleur d'une pièce est accélérée, pas celle de l'air enfermé.
+            let drawn = std::mem::take(&mut piece.drawn) / (piece.area * haste * dt);
+            let absorbed = (1.0 - share) * absorbed - drawn;
             let around = Surroundings {
                 gas,
                 exchange,
@@ -475,11 +702,21 @@ impl Fires {
             };
             let mut lost = 0.0;
             for _ in 0..PARTS {
-                lost += (piece.skin.advance(&around, HASTE * dt / f64::from(PARTS)))
+                lost += (piece.skin.advance(&around, haste * dt / f64::from(PARTS)))
                     .map_err(|_| FluidError::InvalidInput("température d'une pièce"))?;
                 let hotter = (piece.skin.surface() - liquid).max(0.0);
                 piece.boiled +=
-                    to_liquid * hotter * piece.area * HASTE * dt / f64::from(PARTS) / STEAMING;
+                    to_liquid * hotter * piece.area * haste * dt / f64::from(PARTS) / STEAMING;
+            }
+            if piece.fuel.is_some() {
+                piece.lit = fuel.is_some();
+                if let Some(metal) = fuel {
+                    let area = piece.area * piece.left().powf(2.0 / 3.0);
+                    let more = sprayed.map_or(0.0, |s| share * s.burned);
+                    piece.burned += (metal.rate() + more) * area * haste * dt;
+                    burned.push((near.id, piece.left()));
+                }
+                continue;
             }
             // Le gaz du bois prend feu au contact d'une flamme.
             piece.lit = lost > 0.0 && (piece.lit || own);
@@ -492,7 +729,7 @@ impl Fires {
                 let cells = air.free(cells);
                 let volume = cells.len() as f64 * air.side.powi(3);
                 for &i in &cells {
-                    supply[i] += lost / (HASTE * dt) * WOOD_HEAT / self.heat / volume;
+                    supply[i] += lost / (haste * dt) * WOOD_HEAT / self.heat / volume;
                     sparks[i] |= piece.lit;
                 }
             }
@@ -589,7 +826,17 @@ impl Fires {
     /// Couleur d'une pièce que le feu a changée : noircie, ou rougeoyante.
     pub fn color(&self, id: PartId, plain: [f32; 3]) -> Option<[f32; 3]> {
         let piece = self.pieces.get(&id)?;
-        if piece.burned > 0.0 {
+        if let Some(metal) = piece.fuel {
+            return if piece.lit {
+                Some(flame(metal))
+            } else if piece.burned > 0.02 * piece.mass {
+                // Une croûte d'oxyde.
+                Some([0.90, 0.90, 0.88])
+            } else {
+                glow(piece.skin.surface())
+            };
+        }
+        if piece.burned > 0.0 && piece.spots.is_empty() {
             // Tout à fait noir quand 2 % de la masse a brûlé.
             let char = (50.0 * piece.burned / piece.mass).min(1.0) as f32;
             return Some(std::array::from_fn(|k| {
@@ -606,10 +853,39 @@ impl Fires {
         Some(gas.flow.temperature()?[gas.cell(x)?])
     }
 
+    /// Suit une pièce, qu'un liquide enfermé touche.
+    pub fn follow(&mut self, near: &Near, area: impl Fn() -> f64) {
+        if let Entry::Vacant(place) = self.pieces.entry(near.id)
+            && let Some(piece) = Piece::new(near, area(), self.haste)
+        {
+            place.insert(piece);
+        }
+    }
+
+    /// Échange d'une pièce suivie avec un liquide, en W/(m²·K).
+    pub fn grip(&self, id: PartId) -> Option<f64> {
+        self.pieces.get(&id).map(|piece| piece.grip)
+    }
+
     /// Température de la surface d'une pièce suivie, en K.
-    #[cfg(test)]
     pub fn surface(&self, id: PartId) -> Option<f64> {
         self.pieces.get(&id).map(|piece| piece.skin.surface())
+    }
+
+    /// Dernier endroit chauffé d'une pièce : sa place, et sa température en K.
+    #[cfg(test)]
+    pub fn spot(&self, id: PartId) -> Option<(DVec3, f64)> {
+        let piece = self.pieces.get(&id)?;
+        let spot = piece.spots.last()?;
+        let (position, turn) = piece.pose;
+        Some((position + turn * spot.at, spot.skin.surface()))
+    }
+
+    /// Prend de la chaleur (J) à une pièce suivie, ou lui en donne : l'air qu'elle enferme.
+    pub fn draw(&mut self, id: PartId, heat: f64) {
+        if let Some(piece) = self.pieces.get_mut(&id) {
+            piece.drawn += heat;
+        }
     }
 
     /// Masse qui reste d'une pièce suivie, en kg.
@@ -647,21 +923,46 @@ impl Fires {
         if self.gas.is_some() {
             lines.push(format!("FEU: {:.0} KW", 1e-3 * self.power()));
         }
-        let alight = self.pieces.values().filter(|p| p.lit).count();
+        let alight = |p: &&Piece| p.lit || p.spots.iter().any(|s| s.lit);
+        let alight = self.pieces.values().filter(alight).count();
         if alight > 0 {
             lines.push(format!("PIECES EN FEU: {alight}"));
         }
+        for piece in self.pieces.values().filter(|p| p.lit) {
+            if let Some(metal) = piece.fuel {
+                let area = piece.area * piece.left().powf(2.0 / 3.0);
+                lines.push(format!(
+                    "{} BRULE: {:.1} KW, SURFACE A {:.0} C, PEU D EAU L ATTISE, BEAUCOUP L ETEINT",
+                    piece.name,
+                    1e-3 * metal.power() * area,
+                    piece.skin.surface() - 273.15
+                ));
+            }
+        }
         if !self.pieces.is_empty() {
-            lines.push(format!(
-                "CHALEUR DES PIECES ACCELEREE {HASTE:.0} FOIS, FLAMMES EN TEMPS NORMAL"
-            ));
+            lines.push(if self.haste > 1.0 {
+                format!(
+                    "CHALEUR DES PIECES ACCELEREE {:.0} FOIS (MENU O), FLAMMES EN TEMPS NORMAL",
+                    self.haste
+                )
+            } else {
+                "CHALEUR DES PIECES EN TEMPS REEL (MENU O): C EST LONG".into()
+            });
         }
         if let Some(piece) = self.aimed.and_then(|id| self.pieces.get(&id)) {
             lines.push(format!(
                 "CHALUMEAU: {}   SURFACE A {:.0} C",
                 piece.name,
-                piece.skin.surface() - 273.15
+                piece.hottest() - 273.15
             ));
+            if let Some(metal) = piece.fuel.filter(|_| !piece.lit) {
+                lines.push(format!(
+                    "IL PREND FEU VERS {:.0} C: CONTINUER A CHAUFFER",
+                    metal.ignition() - 273.15
+                ));
+            } else if piece.metal && piece.fuel.is_none() {
+                lines.push("EN BLOC, CE METAL NE PREND PAS FEU: IL PERD TROP DE CHALEUR".into());
+            }
         }
         lines
     }
@@ -684,6 +985,52 @@ impl Fires {
             let at = DVec3::Z * TRAY.z;
             drawn.push(body(at, Mesh::Cube, TRAY, [0.20, 0.21, 0.23], 1.0));
         }
+        for piece in self.pieces.values().filter(|p| p.lit) {
+            if let Some(metal) = piece.fuel {
+                let (center, half) = piece.place;
+                // L'hydrogène qui brûle au-dessus grandit la flamme : dessin.
+                let halo = (1.0 + piece.flare) * (1.3 * half + 0.05);
+                drawn.push(body(center, Mesh::Puff, halo, flame(metal), 0.35));
+                let smoke = DVec3::splat(half.max_element() + 0.05);
+                let above = center + DVec3::Z * (half.z + 2.0 * smoke.x);
+                drawn.push(body(above, Mesh::Puff, smoke, [0.92; 3], 0.25));
+            }
+        }
+        for (piece, spot) in
+            (self.pieces.values()).flat_map(|p| p.spots.iter().map(move |s| (p, s)))
+        {
+            let (position, turn) = piece.pose;
+            let hot = glow(spot.skin.surface());
+            let mark = if piece.wood {
+                [0.05, 0.045, 0.04]
+            } else {
+                [0.16, 0.14, 0.13]
+            };
+            if !spot.burnt && hot.is_none() && spot.skin.surface() < 500.0 {
+                continue;
+            }
+            // Un disque mince posé sur la surface, et le plus chaud au milieu.
+            for (part, color) in [(1.0, Some(mark)), (0.75, hot)] {
+                let Some(color) = color else { continue };
+                let thick = if part < 1.0 { 3e-3 } else { 2e-3 };
+                let scale = DVec3::new(part * spot.radius, part * spot.radius, thick);
+                let mut disc = body(position + turn * spot.at, Mesh::Cylinder, scale, color, 1.0);
+                disc.orientation = turn * DQuat::from_rotation_arc(DVec3::Z, spot.normal);
+                drawn.push(disc);
+            }
+        }
+        if let Some((x, from, _)) = self.burner {
+            for k in 0..7 {
+                let far = f64::from(k) / 6.0;
+                let color = if k < 2 {
+                    [1.0, 0.62, 0.18]
+                } else {
+                    [0.35, 0.62, 1.0]
+                };
+                let half = DVec3::splat(0.05 * (1.0 - 0.75 * far));
+                drawn.push(body(x + 0.45 * far * from, Mesh::Puff, half, color, 0.85));
+            }
+        }
         let Some(gas) = &self.gas else {
             return drawn;
         };
@@ -704,9 +1051,18 @@ impl Fires {
                 ([0.13, 0.12, 0.12], 0.35 * young, 0.55)
             };
             let half = DVec3::splat(size * gas.side * (1.0 + 0.3 * grain.age));
-            drawn.push(body(grain.x, Mesh::Sphere, half, color, opacity));
+            drawn.push(body(grain.x, Mesh::Puff, half, color, opacity));
         }
         drawn
+    }
+}
+
+/// Couleur de la flamme d'un métal : rouge vif, jaune ou blanche.
+fn flame(metal: MetalFire) -> [f32; 3] {
+    match metal {
+        MetalFire::Lithium => [1.0, 0.25, 0.30],
+        MetalFire::Sodium => [1.0, 0.75, 0.15],
+        _ => [1.0, 1.0, 0.97],
     }
 }
 

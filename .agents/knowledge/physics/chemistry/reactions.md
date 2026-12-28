@@ -16,6 +16,7 @@ Unités SI ; gaz parfaits ; pression de référence `P° = 1 atm`.
 
 - Équilibre limité à N₂, O₂, CO₂, CO, H₂O, H₂, OH, H, O et NO : ni suie, ni combustible restant. Un mélange très riche sort du modèle.
 - L'essence est de l'isooctane, le pétrole du dodécane.
+- Ions, métaux et piles : voir [l'oxydoréduction](redox.md).
 - Les espèces sont une liste fermée. Seules les combustions servent dans le bac à sable ; les vitesses d'Arrhenius ne pilotent pas encore le feu.
 
 ## Vérification

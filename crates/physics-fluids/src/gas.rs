@@ -280,7 +280,7 @@ impl Flow {
                 walls.chain(bodies).fold(0.0, f64::max) / grid.spacing[a]
             })
             .sum();
-        let advection = crossing.into_iter().fold(solids, f64::max);
+        let advection = crossing.iter().copied().fold(solids, f64::max);
         let nominal = self.fluid.density();
         // Viscosité cinématique et diffusivité thermique les plus grandes, et pulsation des
         // ondes internes.
@@ -310,10 +310,43 @@ impl Flow {
         let friction = sharpness * nu.max(kappa);
         let step = 3f64.sqrt() / f64::hypot(advection + waves, friction);
         if self.warmth.as_ref().is_some_and(Warmth::is_bounded) {
-            step.min(1.0 / (2.0 * advection + sharpness * kappa))
+            step.min(1.0 / self.emptying(&crossing, solids, &active))
         } else {
             step
         }
+    }
+
+    /// Plus grande part d'une maille que le transport borné et la diffusion renouvellent par
+    /// seconde. `crossing` : débit de chaque maille, au moins `solids`. Courant et diffusion
+    /// s'ajoutent là où ils sont, pas leurs maximums.
+    fn emptying(&self, crossing: &[f64], solids: f64, active: &[usize]) -> f64 {
+        let Some(warmth) = &self.warmth else {
+            return 0.0;
+        };
+        let (grid, n, nominal) = (&self.links, self.grid.len(), self.fluid.density());
+        // Conductivité massique `ρ D` et masse volumique.
+        let own = self.compute.map_from(HEAVY, n, |i| {
+            let t = warmth.temperature[i];
+            let density = warmth.density(t, nominal);
+            let stirred = (self.subgrid.as_ref()).map_or(0.0, |s| s.viscosity[i] / s.prandtl);
+            let calm = warmth.conductivity(t) / warmth.heat.capacity();
+            (calm + stirred * density, density)
+        });
+        let rates = self.compute.map_from(HEAVY, n, |i| {
+            let (here, density) = own[i];
+            let spread: f64 = (active.iter())
+                .map(|&a| {
+                    let around: f64 = [false, true]
+                        .into_iter()
+                        .filter_map(|high| grid.neighbor(i, a, high))
+                        .map(|j| 0.5 * (here + own[j].0))
+                        .sum();
+                    around / (grid.spacing[a] * grid.spacing[a])
+                })
+                .sum();
+            2.0 * crossing[i].max(solids) + spread / density
+        });
+        rates.into_iter().fold(f64::MIN_POSITIVE, f64::max)
     }
 
     /// Masse volumique autour d'une face basse qui n'est pas une paroi.
@@ -813,20 +846,21 @@ impl Flow {
         let prandtl = self.subgrid.as_ref().map_or(1.0, |s| s.prandtl);
         let capacity = warmth.heat.capacity();
         // Le gaz se mêle aussi vite que la chaleur se répand (nombre de Lewis 1).
-        let mix = |a: usize, i: usize, j: usize| {
-            let calm = 0.5 * (warmth.conductivity(t[i]) + warmth.conductivity(t[j])) / capacity;
+        let calm = (self.compute).map_from(HEAVY, t.len(), |i| warmth.conductivity(t[i]));
+        let mix = |a: usize, i: usize| {
+            let Some(j) = grid.neighbor(i, a, false) else {
+                return 0.0;
+            };
+            let calm = 0.5 * (calm[i] + calm[j]) / capacity;
             let stirred = if medium.eddies.is_empty() {
                 0.0
             } else {
                 0.5 * (medium.eddies[i] + medium.eddies[j]) / prandtl
             };
-            let upper = if grid.neighbor(i, a, true) == Some(j) {
-                j
-            } else {
-                i
-            };
-            (calm + stirred) * o.passes(a, upper)
+            (calm + stirred) * o.passes(a, i)
         };
+        let mixing: Faces =
+            std::array::from_fn(|a| (self.compute).map_from(HEAVY, t.len(), |i| mix(a, i)));
         // La divergence vraie, à l'erreur de la pression près : la masse se conserve.
         let loss = |i: usize| divergence(grid, carrier, i) - vent.get(i).copied().unwrap_or(0.0);
         burning.carry(
@@ -835,7 +869,7 @@ impl Flow {
             warmth,
             carrier,
             &medium.density,
-            mix,
+            &mixing,
             loss,
             dt,
             weights,
@@ -860,7 +894,7 @@ impl Flow {
         });
         let mut stage = std::mem::take(&mut self.stage);
         for (a, u) in stage.iter_mut().enumerate() {
-            self.compute.for_each_mut(u, |i, u| {
+            self.compute.for_each_mut_from(HEAVY, u, |i, u| {
                 let rate = self.pull(medium, warmth, carrier, a, i);
                 *u += dt * (rate + rubbing[a][i] / self.face_density(&medium.density, a, i));
             });

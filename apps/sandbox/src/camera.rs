@@ -1,5 +1,6 @@
 //! Caméra libre, dans le repère de la simulation (`+z` vers le haut).
 
+use crate::scene::Kind;
 use engine_core::DVec3;
 use glam::camera::rh::{proj, view};
 use glam::{Mat4, Vec3};
@@ -23,6 +24,15 @@ impl Camera {
             eye: DVec3::new(0.0, -4.5, 1.8),
             yaw: std::f64::consts::FRAC_PI_2,
             pitch: -0.2,
+        }
+    }
+
+    /// De face, sauf si la scène se voit mieux de biais.
+    pub fn for_scene(kind: Kind) -> Self {
+        match kind {
+            Kind::Circuit => Self::facing(DVec3::new(0.0, -2.3, 1.3), DVec3::new(-0.6, -0.75, 0.0)),
+            Kind::Engine => Self::facing(DVec3::new(2.6, -2.2, 2.3), DVec3::Z * 1.4),
+            _ => Self::new(),
         }
     }
 

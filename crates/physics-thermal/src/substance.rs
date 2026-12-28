@@ -339,4 +339,44 @@ impl Substance {
             at(limits[1], left)
         })
     }
+
+    /// Entropie (J/(kg·K)) d'une substance d'énergie `energy` (J/kg) sous `p` (Pa), nulle
+    /// pour le solide au point triple. À pression constante, `T ds` est la chaleur reçue.
+    pub fn entropy_of(&self, energy: f64, p: f64) -> Result<f64, ThermalError> {
+        let t = self.equilibrium(energy, p)?.temperature;
+        let [solid, liquid] = self.limits(p)?;
+        let [ice, start, end, gas] = self.steps([solid, liquid], p);
+        // Chaque état et chaque changement d'état ajoute la part déjà parcourue.
+        let warmed = |c: f64, from: f64, to: f64| c * (t.clamp(from, to) / from).ln();
+        let changed = |from: f64, to: f64, t: f64| (energy.clamp(from, to) - from) / t;
+        let [cold, wet, dry] = self.capacity.to_array();
+        Ok(cold * (t.min(solid) / self.triple[0]).ln()
+            + changed(ice, start, solid)
+            + warmed(wet, solid, liquid)
+            + changed(end, gas, liquid)
+            + warmed(dry, liquid, f64::INFINITY))
+    }
+
+    /// Entropie (J/(kg·K)) à `t` (K) sous `p` (Pa), dans l'état stable.
+    pub fn entropy(&self, t: f64, p: f64) -> Result<f64, ThermalError> {
+        self.entropy_of(self.energy(t, p)?, p)
+    }
+
+    /// Énergie (J/kg) qui donne l'entropie `entropy` (J/(kg·K)) sous `p` (Pa) : où mène une
+    /// détente lente et sans chaleur. Refusée au-delà de 10 000 K.
+    pub fn energy_at_entropy(&self, entropy: f64, p: f64) -> Result<f64, ThermalError> {
+        let limits = self.limits(p)?;
+        let [ice, _, _, gas] = self.steps(limits, p);
+        let coldest = ice - 0.999 * self.capacity.x * limits[0];
+        let hottest = gas + self.capacity.z * (1e4 - limits[1]);
+        let ends = [self.entropy_of(coldest, p)?, self.entropy_of(hottest, p)?];
+        if !(ends[0]..=ends[1]).contains(&entropy) {
+            return Err(ThermalError::OutOfRange);
+        }
+        Ok(crossing(
+            |e| self.entropy_of(e, p).unwrap_or(f64::NAN),
+            entropy,
+            [coldest, hottest],
+        ))
+    }
 }

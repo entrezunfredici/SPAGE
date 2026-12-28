@@ -10,6 +10,7 @@ mod hud;
 mod live;
 mod menu;
 mod mesh;
+mod objects;
 mod outline;
 mod pace;
 mod photo;
@@ -40,7 +41,9 @@ use scene::{Kind, Scene, TIME_STEP};
 
 const USAGE: &str = "\
 Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition
-                | feu | petrole | explosion] [options]
+                | feu | petrole | explosion | machine | pile | sodium
+                | rouille | melange | piston | vapeur | moteur | mecanismes
+                | circuit] [options]
 
 La fenêtre s'ouvre sur le choix du mode : jeu ou laboratoire.
 
@@ -65,7 +68,12 @@ Commandes dans la fenêtre :
                   de la profondeur de sa hauteur
   X G F           efforts en couleur, grille, lancer une boule
   K               chalumeau : chauffer la pièce visée, allumer le bois ou le
-                  combustible
+                  combustible ; l'air enfermé dans une boîte étanche chauffe avec
+                  elle et pousse ses parois, et l'eau versée dedans y bout
+                  (scènes piston et vapeur : viser le fond)
+  U               moteur : fait tourner la pièce ronde ou percée visée ; encore : l'inverse,
+                  puis le retire. Un pivot se fait en perçant (B) une pièce, puis en
+                  visant le trou avec un cylindre : il s'y centre et reste libre
   J maintenu      jet d'eau, dans toutes les scènes : arroser, remplir, éteindre
   N               faire exploser un nuage d'essence au point visé
   E               attraction : la pièce à poser se colle aux voisines et
@@ -78,9 +86,18 @@ Commandes dans la fenêtre :
                   ordinaire
   1 à 9           scènes mur, tour, formes, chantier, mou, eau, lave, air, etats
   0 et suivantes  scènes fonte, ebullition, feu, petrole et explosion
-                  (toutes sont aussi dans le menu, ligne SCENE)
+                  (toutes sont aussi dans le menu, ligne SCENE, avec
+                  machine, pile, sodium, rouille, melange, piston,
+                  vapeur, moteur, mecanismes et circuit)
   flèches         scène etats : température (gauche, droite), pression (haut, bas) ;
-                  fonte et ebullition : chaleur du fond (haut, bas)
+                  fonte et ebullition : chaleur du fond (haut, bas) ;
+                  machine : cycle (gauche, droite), source chaude (haut, bas) ;
+                  pile : métaux (gauche, droite), lampe, générateur ou four (haut, bas) ;
+                  sodium : essai (gauche, droite), température de l'eau (haut, bas) ;
+                  rouille : air ou eau (gauche, droite), années par seconde (haut, bas) ;
+                  melange : mélange (gauche, droite), ce qu'on verse (haut, bas) ;
+                  moteur : brûleur (haut, bas)
+  Y               inventaire d'objets : poser un objet, enregistrer les siens
   Retour / P / H  recommencer / pause / aide
 
 Options :
@@ -88,6 +105,7 @@ Options :
   --photo <fichier.png>       photo sans ouvrir de fenêtre (960 x 540)
   --passes <n>                passes de la photo (défaut 64)
   --processeur                photo calculée sans la carte graphique
+  --objet <nom>               pose cet objet de l'inventaire avant la capture
   --seconds <s>               temps simulé avant la capture (défaut 0)
   --son <fichier.wav>         son des chocs pendant --seconds, sans fenêtre
   --direct                    commencer avec la lumière en direct
@@ -100,6 +118,7 @@ fn main() -> ExitCode {
     let mut track = None::<PathBuf>;
     let (mut picture, mut passes) = (None::<PathBuf>, 64_u32);
     let mut live = false;
+    let mut wanted = None::<String>;
     let mut engine = photo::Engine::Card;
     let (mut image, mut seconds, mut frames) = (None::<PathBuf>, 0.0_f64, None::<u64>);
     while let Some(arg) = args.next() {
@@ -164,6 +183,46 @@ fn main() -> ExitCode {
                 kind = Kind::Blast;
                 true
             }
+            "machine" => {
+                kind = Kind::Machine;
+                true
+            }
+            "pile" => {
+                kind = Kind::Cell;
+                true
+            }
+            "sodium" => {
+                kind = Kind::Alkali;
+                true
+            }
+            "rouille" => {
+                kind = Kind::Rust;
+                true
+            }
+            "melange" => {
+                kind = Kind::Mixture;
+                true
+            }
+            "piston" => {
+                kind = Kind::Piston;
+                true
+            }
+            "vapeur" => {
+                kind = Kind::Steam;
+                true
+            }
+            "moteur" => {
+                kind = Kind::Engine;
+                true
+            }
+            "mecanismes" => {
+                kind = Kind::Mechanisms;
+                true
+            }
+            "circuit" => {
+                kind = Kind::Circuit;
+                true
+            }
             "--screenshot" => {
                 image = args.next().map(PathBuf::from);
                 image.is_some()
@@ -175,6 +234,10 @@ fn main() -> ExitCode {
             "--son" => {
                 track = args.next().map(PathBuf::from);
                 track.is_some()
+            }
+            "--objet" => {
+                wanted = args.next().map(|name| objects::clean(&name));
+                wanted.is_some()
             }
             "--passes" => args
                 .next()
@@ -211,7 +274,17 @@ fn main() -> ExitCode {
         app::run(kind, frames, live)
     } else {
         Scene::new(kind).map_err(Into::into).and_then(|mut scene| {
-            let camera = Camera::new();
+            let camera = Camera::for_scene(kind);
+            if let Some(name) = wanted {
+                let mine = storage::objects(storage::OBJECTS.as_ref());
+                let gadget = (objects::catalog().into_iter().map(|entry| entry.gadget))
+                    .chain(mine.into_iter().map(|(_, gadget)| gadget.into()))
+                    .find(|gadget| gadget.name == name)
+                    .ok_or("objet inconnu")?;
+                scene
+                    .place_gadget(&gadget, (0.0, true), camera.eye, camera.forward())?
+                    .map_err(|refusal| refusal.message().to_lowercase())?;
+            }
             if let Some(path) = track {
                 sound::save(&mut scene, &camera, seconds, &path)?;
             } else {

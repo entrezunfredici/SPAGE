@@ -14,7 +14,7 @@
 
 MUSCL-Hancock, limiteur minmod, flux HLLC ; nombre de Courant 0,8 sur la somme des vitesses des trois axes. Seule la zone que l'onde a atteinte est calculée. Un solide est une maille pleine qui réfléchit ; les bords sont des murs ou ouverts.
 
-Dans le bac à sable : 250 g d'essence mêlés à juste assez d'air, brûlés d'un coup. La pression de départ est celle de l'équilibre chimique en vase clos ([réactions](../chemistry/reactions.md)). Mailles de 25 cm ; pression relevée toutes les 0,35 ms ; souffle suivi 25 ms.
+Dans le bac à sable : 250 g d'essence mêlés à juste assez d'air, brûlés d'un coup. La pression de départ est celle de l'équilibre chimique en vase clos ([réactions](../chemistry/reactions.md)). Mailles de 25 cm ; pression relevée toutes les 0,35 ms ; souffle suivi 25 ms. Une pièce plus mince qu'une maille ferme quand même une épaisseur de mailles : sans cela l'onde traversait un mur de 20 cm et le poussait autant des deux côtés, donc rien ne cassait (`burst.rs`, `obstruct`). Contrepartie : un vide de moins d'une maille entre deux pièces minces est bouché.
 
 ## Hypothèses et limites
 

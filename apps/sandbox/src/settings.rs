@@ -162,6 +162,8 @@ pub struct Settings {
     pub magnet: bool,
     /// Mode éco, choisi par le joueur ; il ne s'applique qu'au jeu.
     pub eco: bool,
+    /// Les pièces chauffent à leur vraie vitesse, et non bien plus vite.
+    pub true_heat: bool,
     /// Lumière en direct (`live.rs`) à la place de l'affichage ordinaire.
     pub live: bool,
     /// Volume du son, de 0 (coupé) à [`Self::LOUDEST`].
@@ -188,6 +190,7 @@ impl Default for Settings {
             stress: false,
             magnet: true,
             eco: false,
+            true_heat: false,
             live: false,
             sound: 3,
         }

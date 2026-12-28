@@ -20,7 +20,7 @@ struct Input {
     @location(4) m2: vec4<f32>,
     @location(5) m3: vec4<f32>,
     // `a` : 0 corps, 0,25 morceau d'un objet, 1 damier du sol, 2 texte sans éclairage, 3 aperçu en trame,
-    // négatif : corps transparent d'opacité `-a`.
+    // négatif : corps transparent d'opacité `-a`, ou sans éclairage, d'opacité `-a - 1`.
     @location(6) color: vec4<f32>,
 };
 
@@ -93,6 +93,9 @@ fn fragment(input: Output) -> @location(0) vec4<f32> {
     let facing = max(dot(normal, globals.sun.xyz), 0.0);
     // Les couleurs sont données en sRVB ; l'éclairage se calcule en linéaire.
     var color = pow(input.color.rgb, vec3<f32>(2.2));
+    if (input.color.a < -1.0) {
+        return vec4<f32>(color, -input.color.a - 1.0);
+    }
     if (input.color.a > 2.5) {
         // Un pixel sur deux : on voit à travers l'aperçu.
         let cell = u32(input.clip.x) + u32(input.clip.y);

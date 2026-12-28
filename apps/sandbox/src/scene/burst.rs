@@ -1,5 +1,5 @@
-//! L'explosion d'un nuage d'essence mêlé d'air, dans toutes les scènes : l'onde de choc est
-//! calculée autour des pièces et les pousse. Voir
+//! Une explosion, dans toutes les scènes : nuage d'essence mêlé d'air, ou métal alcalin dans
+//! l'eau. L'onde de choc est calculée autour des pièces et les pousse. Voir
 //! `.agents/knowledge/physics/fluid-dynamics/blast-waves.md`.
 
 use engine_core::{DQuat, DVec3, Shape};
@@ -11,9 +11,25 @@ use super::{Drawn, Mesh, TIME_STEP, Visual, compute};
 
 /// Essence du nuage, en kg.
 const FUEL: f64 = 0.25;
-/// Boîte d'air : mailles, et leur côté (m).
-const CELLS: [usize; 3] = [24, 24, 13];
-const SIDE: f64 = 0.25;
+/// Boîte d'air d'un souffle : mailles, et leur côté en m. Une pièce plus petite qu'une maille
+/// n'est presque pas poussée.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Extent {
+    pub cells: [usize; 3],
+    pub side: f64,
+}
+
+impl Extent {
+    /// Pour le nuage d'essence.
+    pub const LARGE: Self = Self {
+        cells: [24, 24, 13],
+        side: 0.25,
+    };
+
+    fn size(self) -> DVec3 {
+        DVec3::from_array(self.cells.map(|n| n as f64 * self.side))
+    }
+}
 /// Air à 20 °C : kg/m³, Pa, K, et rapport des chaleurs massiques.
 const DENSITY: f64 = 1.204;
 const PRESSURE: f64 = 101_325.0;
@@ -87,6 +103,7 @@ pub struct Burst {
     origin: DVec3,
     center: DVec3,
     radius: f64,
+    extent: Extent,
     steps: u32,
     age: f64,
     /// Plus forte surpression sur une pièce, en Pa.
@@ -94,19 +111,23 @@ pub struct Burst {
 }
 
 impl Burst {
-    /// Nuage centré en `center`, au-dessus du sol. Les pièces de `targets` l'arrêtent.
-    pub fn new(center: DVec3, targets: &[Target]) -> Result<Self, FluidError> {
-        let (radius, energy) = cloud();
-        let size = DVec3::from_array(CELLS.map(|n| n as f64 * SIDE));
-        let mut origin = center - 0.5 * size;
+    /// Gaz sous pression de rayon `radius` (m) et d'énergie `energy` (J), centré en `center`,
+    /// au-dessus du sol. Les pièces de `targets` l'arrêtent.
+    pub fn new(
+        center: DVec3,
+        (radius, energy): (f64, f64),
+        extent: Extent,
+        targets: &[Target],
+    ) -> Result<Self, FluidError> {
+        let mut origin = center - 0.5 * extent.size();
         // Près du sol, la boîte s'y pose et l'onde s'y réfléchit.
         let mut edges = [[Edge::Open; 2]; 3];
         if origin.z <= 0.0 {
             origin.z = 0.0;
             edges[2][0] = Edge::Wall;
         }
-        let mut blast =
-            Blast::new(CELLS, SIDE, edges, DENSITY, PRESSURE, INDEX)?.with_compute(compute());
+        let mut blast = Blast::new(extent.cells, extent.side, edges, DENSITY, PRESSURE, INDEX)?
+            .with_compute(compute());
         obstruct(&mut blast, origin, targets);
         blast.release(center - origin, radius, energy)?;
         Ok(Self {
@@ -114,6 +135,7 @@ impl Burst {
             origin,
             center,
             radius,
+            extent,
             steps: 0,
             age: 0.0,
             strongest: 0.0,
@@ -201,7 +223,7 @@ impl Burst {
                     position: x,
                     orientation: DQuat::IDENTITY,
                     visual: Visual {
-                        mesh: Mesh::Sphere,
+                        mesh: Mesh::Puff,
                         scale: DVec3::splat(half),
                         color: std::array::from_fn(|c| smoke[c] + hot * (blaze[c] - smoke[c])),
                         opacity: 0.55 * fading,
@@ -212,14 +234,18 @@ impl Burst {
             .collect()
     }
 
-    /// Vrai si la pièce est à portée du souffle.
-    pub fn reaches(center: DVec3, position: DVec3) -> bool {
-        let half = 0.5 * DVec3::from_array(CELLS.map(|n| n as f64 * SIDE));
-        (position - center).abs().cmple(half + 1.0).all()
+    /// Vrai si une pièce comprise entre les coins `low` et `high` est à portée du souffle.
+    pub fn reaches(center: DVec3, extent: Extent, (low, high): (DVec3, DVec3)) -> bool {
+        let far = 0.5 * extent.size() + 1.0;
+        low.cmple(center + far).all() && high.cmpge(center - far).all()
     }
 
     pub fn center(&self) -> DVec3 {
         self.center
+    }
+
+    pub fn extent(&self) -> Extent {
+        self.extent
     }
 
     /// Rayon du nuage, en m.
@@ -228,12 +254,25 @@ impl Burst {
     }
 }
 
+/// Ferme au gaz les mailles des pièces. Une pièce plus mince qu'une maille en ferme quand
+/// même une épaisseur : sinon l'onde passerait au travers et pousserait autant des deux côtés.
 fn obstruct(blast: &mut Blast, origin: DVec3, targets: &[Target]) {
+    let half = 0.5 * blast.side();
+    let margins: Vec<f64> = (targets.iter())
+        .map(|target| (half + target.panels.distance(DVec3::ZERO).0).max(0.0))
+        .collect();
     blast.set_solid(|x| {
-        targets.iter().any(|target| {
+        targets.iter().zip(&margins).any(|(target, &margin)| {
             let local = x + origin - target.position;
-            local.length() < target.panels.reach()
-                && target.panels.covers(target.orientation.inverse() * local)
+            if local.length() >= target.panels.reach() + margin {
+                return false;
+            }
+            let local = target.orientation.inverse() * local;
+            if margin == 0.0 {
+                target.panels.covers(local)
+            } else {
+                target.panels.distance(local).0 < margin
+            }
         })
     });
 }

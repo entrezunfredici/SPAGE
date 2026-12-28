@@ -40,3 +40,7 @@ Nappe : `ṁ'' = ṁ''∞ (1 − exp(−kβ D))`.
 - B. J. McCaffrey, [NBSIR 79-1910](https://nvlpubs.nist.gov/nistpubs/Legacy/IR/nbsir79-1910.pdf) (1979) : flammes mesurées.
 - V. Babrauskas (1983) : nappes. **Valeurs lues dans un extrait de recherche, article non ouvert.**
 - **De mémoire, à confirmer** : bois (620 K, 1,8 et 13 MJ/kg), flux de sa flamme, part de fumée, conductivités et chaleurs massiques des pièces, viscosité du brut.
+
+## Chalumeau sur une grande pièce
+
+Au-delà de 1,5 m² de surface, le chalumeau du bac à sable ne chauffe que l'endroit visé : un disque de 12 cm de rayon, 250 kW/m², avec sa propre couche de conduction (`Skin`) vers la profondeur ; rien ne passe sur les côtés. Sur le bois, le feu part de là et son rayon grandit de 1 mm/s (accéléré 30 fois, comme la chaleur des pièces) ; quand il couvre la moitié de la surface, la pièce brûle entière. Flux et vitesse sont des ordres de grandeur choisis, sans source. Les petites pièces, les métaux qui brûlent et les parois d'un volume fermé chauffent toujours d'un bloc.

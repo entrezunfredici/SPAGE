@@ -17,6 +17,14 @@ Cette documentation guide la réalisation et la validation du premier moteur phy
 | Le feu, les explosions et la chimie | [Réactions](knowledge/physics/chemistry/reactions.md), [feu](knowledge/physics/chemistry/fire.md), [souffle](knowledge/physics/fluid-dynamics/blast-waves.md) |
 | L'eau versée au sol et sur les toits | [Nappe peu profonde](knowledge/physics/fluid-dynamics/shallow-water.md) |
 | Pétrole sur l'eau, eau versée dans un bassin | [Deux liquides](knowledge/physics/fluid-dynamics/two-liquids.md) |
+| Travail, entropie, transformations d'un gaz, moteurs et réfrigérateurs | [Machines thermiques](knowledge/physics/thermodynamics/heat-engines.md) |
+| Air enfermé qui chauffe, pousse un piston et fuit | [Gaz enfermé](knowledge/physics/thermodynamics/enclosed-gas.md) |
+| Pivot, glissière, bielle, engrenage, came | [Liaisons par contacts](knowledge/physics/mechanics/contact-joints.md) |
+| Inventaire d'objets, soupape, volumes qui communiquent | [ADR 0046](design/adr/0046-object-inventory-and-linked-chambers.md) |
+| Oxydoréduction, piles, lithium et sodium dans l'eau | [Oxydoréduction](knowledge/physics/chemistry/redox.md) |
+| Acides, bases, précipités, gaz, métaux qui brûlent | [Mélanges](knowledge/physics/chemistry/mixtures.md) |
+| Rouille de l'acier et du zinc | [Corrosion](knowledge/physics/chemistry/corrosion.md) |
+| Courant dans les pièces, batterie, contacts, fusible | [Circuits](knowledge/physics/electromagnetism/circuits.md) |
 | Les ondes, la lumière et le son | [Ondes linéaires scalaires](knowledge/physics/waves/linear-waves.md), [optique géométrique](knowledge/physics/waves/geometrical-optics.md), [son des chocs](knowledge/physics/waves/impact-sound.md) |
 | Les tests et la précision | [Règles de test](rules/testing.md), [précision numérique](rules/numerical-accuracy.md), [cas de référence](validation/reference-cases.md) |
 | Le profilage et les mesures | [Règles de performance](rules/performance.md) |

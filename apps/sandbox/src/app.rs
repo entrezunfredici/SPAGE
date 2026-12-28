@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
+use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,20 +19,22 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use engine_core::DVec3;
 use physics_structures::Fixing;
 
-use crate::build::{Brush, Mode};
+use crate::build::{Brush, Mesh, Mode};
 use crate::camera::Camera;
 use crate::glide::Glide;
 use crate::hud;
 use crate::live::Live;
-use crate::menu::{Menu, Outcome, Page};
+use crate::menu::{Item, Menu, Outcome, Page};
 use crate::mesh::Vertex;
+use crate::objects::{self, Gadget};
 use crate::pace::Pace;
 use crate::photo::{Engine, Photo};
 use crate::physics::{Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
 use crate::replay::{Playback, Recording};
-use crate::scene::{Drawn, Kind, Pending, Refusal, Scene, TIME_STEP, View, compute};
+use crate::scene::flood::FLOOD_MESH;
+use crate::scene::{Drawn, Kind, NOTCH, Pending, Refusal, Scene, TIME_STEP, View, Visual, compute};
 use crate::settings::{Play, Precision, Settings};
 use crate::sizes::Sizes;
 use crate::sketch::{Drawing, Tool};
@@ -44,6 +47,12 @@ const MAX_STEPS_PER_FRAME: u32 = 3;
 /// Au-delà de ce temps de calcul d'un pas, en s, un seul pas est lancé à la
 /// fois : l'image suit chaque pas au lieu d'un sur trois.
 const SLOW_STEP: f64 = 0.05;
+const FLOOD: Mesh = Mesh::Fragment(FLOOD_MESH);
+/// Si l'image est lente mais pas la physique, plus de pas par image, tant qu'ils tiennent
+/// dans ce temps (s) : sinon le jeu tournerait au ralenti sous 40 images par seconde.
+const CATCH_UP: f64 = 0.03;
+/// Le chalumeau tenu donne un coup tous les tant de secondes.
+const TORCH_PAUSE: f64 = 0.25;
 /// Au laboratoire, pas demandés à chaque envoi ; le fil rend la scène plus tôt
 /// quand ils sont longs.
 const LAB_STEPS: u32 = 60;
@@ -78,6 +87,23 @@ enum Action {
         eye: DVec3,
         forward: DVec3,
     },
+    /// Pose, inverse ou retire un moteur sur la pièce visée.
+    Motor {
+        eye: DVec3,
+        forward: DVec3,
+    },
+    /// Poser un objet de l'inventaire, tourné de cet angle.
+    Assemble {
+        gadget: Arc<Gadget>,
+        turn: f64,
+        eye: DVec3,
+        forward: DVec3,
+    },
+    /// Faire un objet de la construction visée.
+    Capture {
+        eye: DVec3,
+        forward: DVec3,
+    },
     /// Chauffer ou allumer ce qui est visé.
     Torch {
         eye: DVec3,
@@ -99,6 +125,7 @@ enum Action {
     Precision(Precision),
     /// Mode éco d'Optimix, actif ou non.
     Eco(bool),
+    TrueHeat(bool),
     /// Crans de température et de pression des échantillons.
     Adjust(i32, i32),
     /// Commencer à enregistrer, s'il n'y a pas déjà un enregistrement.
@@ -193,7 +220,7 @@ impl Graphics {
         bodies: &[Drawn],
         fragments: &BTreeMap<u64, Arc<[Vertex]>>,
         camera: &Camera,
-        (ghost, highlight): (Option<Drawn>, Option<Drawn>),
+        (ghosts, marks): (&[Drawn], Vec<Drawn>),
         (lines, crosshair): (&[String], bool),
         drawing: Option<&Drawing>,
     ) -> Result<(), Box<dyn Error>> {
@@ -219,7 +246,11 @@ impl Graphics {
         quads.extend(drawing.into_iter().flat_map(|d| d.quads(width, height)));
         let light = self.light && !self.photo;
         let mut result = Ok(());
-        let mut shown: Vec<Drawn> = Vec::new();
+        // S'ajoutent à la lumière en direct : les flammes et la fumée, dont elle ferait du
+        // verre, et l'eau versée, si mince qu'elle y serait sombre ou invisible.
+        let added = |body: &Drawn| matches!(body.visual.mesh, Mesh::Puff | FLOOD);
+        let (mut shown, solid): (Vec<Drawn>, Vec<Drawn>) =
+            (bodies.iter()).partition(|body| light && added(body));
         if light {
             let live = self
                 .live
@@ -230,7 +261,7 @@ impl Graphics {
                 &self.device,
                 &self.queue,
                 &mut work,
-                bodies,
+                &solid,
                 fragments,
                 camera,
                 size,
@@ -244,12 +275,12 @@ impl Graphics {
         let ordinary = !light && !self.photo;
         let small = (ordinary && self.pace.part() < 1.0).then(|| self.pace.size(size));
         self.renderer.shrink(&self.device, small);
-        shown.extend(highlight);
+        shown.extend(marks);
         let content = Frame {
             view_projection: camera.view_projection(width / height),
             eye: camera.eye,
             bodies: &shown,
-            ghost,
+            ghosts,
             quads: &quads,
             photo: self.photo,
             live: self.live.as_ref(),
@@ -299,6 +330,12 @@ struct App {
     drilling: bool,
     /// Contour en cours de dessin : la souris est libre.
     drawing: Option<Drawing>,
+    /// Inventaire ouvert en dernier : chaque objet, et son fichier s'il est du joueur.
+    shelf: Vec<(Arc<Gadget>, Option<String>)>,
+    /// Objet en main, et son angle autour de la verticale.
+    carried: Option<(Arc<Gadget>, f64)>,
+    /// Objet du joueur en attente de son nom.
+    naming: Option<Gadget>,
     /// Dernière fixation choisie, proposée d'abord.
     last_fixing: Fixing,
     /// Dernier refus ou dernière rupture.
@@ -330,6 +367,10 @@ struct App {
     last: Instant,
     /// Temps réel pas encore simulé.
     pending: f64,
+    /// Pas qui tiennent dans [`CATCH_UP`], d'après les derniers.
+    quick: u32,
+    /// Temps depuis le dernier coup du chalumeau tenu, en s.
+    torched: f64,
     /// Les derniers pas ont dépassé [`SLOW_STEP`] chacun.
     slow: bool,
     frames: u64,
@@ -358,7 +399,8 @@ impl App {
                     self.spectacle = Spectacle::new();
                     scene.set_precision(self.settings.precision);
                     scene.set_eco(self.settings.eco_active());
-                    self.camera = Camera::new();
+                    scene.set_true_heat(self.settings.true_heat);
+                    self.camera = Camera::for_scene(kind);
                     if self.solid
                         && let Err(error) = scene.set_player(Some(self.camera.eye))
                     {
@@ -456,6 +498,27 @@ impl App {
                     eprintln!("action refusée : {error}");
                 }
             }
+            Action::Assemble {
+                gadget,
+                turn,
+                eye,
+                forward,
+            } => match scene.place_gadget(&gadget, (turn, self.brush.snap), eye, forward) {
+                Ok(Ok(())) => {}
+                Ok(Err(refusal)) => self.message = refusal.message().into(),
+                Err(error) => eprintln!("objet refusé : {error}"),
+            },
+            Action::Capture { eye, forward } => match scene.capture(eye, forward) {
+                Ok((gadget, broken)) => {
+                    self.message = format!("{} PIECES", gadget.len());
+                    if broken > 0 {
+                        self.message += &format!("   ({broken} CASSEES, LAISSEES)");
+                    }
+                    self.naming = Some(gadget);
+                }
+                Err(refusal) => self.message = refusal.into(),
+            },
+            Action::Motor { eye, forward } => self.message = scene.motor(eye, forward).into(),
             Action::Torch { eye, forward } => self.message = scene.torch(eye, forward).into(),
             Action::Explode { eye, forward } => match scene.explode(eye, forward) {
                 Ok(true) => {}
@@ -464,6 +527,7 @@ impl App {
             },
             Action::Precision(precision) => scene.set_precision(precision),
             Action::Eco(eco) => scene.set_eco(eco),
+            Action::TrueHeat(real) => scene.set_true_heat(real),
             Action::Adjust(warmer, tighter) => scene.adjust(warmer, tighter),
             Action::Record => scene.record(),
             Action::SaveScenario => {
@@ -483,7 +547,7 @@ impl App {
                     // Ses pièces peuvent porter les mêmes identifiants.
                     self.glide = Glide::default();
                     self.view = scene.view();
-                    self.camera = Camera::new();
+                    self.camera = Camera::for_scene(scenario.kind);
                     self.spectacle = Spectacle::new();
                     self.kind = scenario.kind;
                     self.placing = None;
@@ -534,6 +598,68 @@ impl App {
         }
     }
 
+    /// Ouvre l'inventaire d'objets : ceux fournis, puis ceux du joueur.
+    fn open_shelf(&mut self) {
+        self.capture(false);
+        self.keys.clear();
+        self.placing = None;
+        let mut items = Vec::new();
+        self.shelf.clear();
+        for entry in objects::catalog() {
+            items.push(Item {
+                family: entry.family,
+                name: entry.gadget.name.clone(),
+                about: entry.about.into(),
+                own: false,
+            });
+            self.shelf.push((entry.gadget, None));
+        }
+        for (file, gadget) in storage::objects(Path::new(storage::OBJECTS)) {
+            items.push(Item {
+                family: "A MOI",
+                name: gadget.name.clone(),
+                about: format!("{} PIECES", gadget.len()),
+                own: true,
+            });
+            self.shelf.push((gadget.into(), Some(file)));
+        }
+        self.menu = Some(Menu::objects(items));
+    }
+
+    /// Le nom d'un objet s'écrit au clavier ; tout le reste attend.
+    fn naming_key(&mut self, key: KeyCode, text: Option<&str>) {
+        let Some(gadget) = &mut self.naming else {
+            return;
+        };
+        match key {
+            KeyCode::Escape => {
+                self.naming = None;
+                self.message = "OBJET NON ENREGISTRE".into();
+            }
+            KeyCode::Backspace => {
+                gadget.name.pop();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter if gadget.name.trim().is_empty() => {
+                self.message = "UN NOM, D ABORD".into();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                gadget.name = gadget.name.trim().into();
+                match storage::save_object(Path::new(storage::OBJECTS), gadget) {
+                    Ok(file) => {
+                        self.message =
+                            format!("ENREGISTRE: {}   (Y: INVENTAIRE)", file.to_uppercase());
+                        self.naming = None;
+                    }
+                    Err(error) => {
+                        eprintln!("objet non enregistré : {error}");
+                        self.message = "ECHEC DE L ENREGISTREMENT".into();
+                    }
+                }
+            }
+            _ => gadget.name = objects::clean(&(gadget.name.clone() + text.unwrap_or(""))),
+        }
+    }
+
     fn capture(&mut self, captured: bool) {
         let Some(graphics) = &self.graphics else {
             return;
@@ -547,6 +673,10 @@ impl App {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
         }
         window.set_cursor_visible(!grabbed);
+        // On entre en jeu sans touche restée enfoncée.
+        if grabbed && !self.captured {
+            self.keys.clear();
+        }
         self.captured = grabbed;
     }
 
@@ -609,6 +739,7 @@ impl App {
                     .push(Action::Precision(self.settings.precision));
             }
             Outcome::Eco => self.actions.push(Action::Eco(self.settings.eco_active())),
+            Outcome::Heat => (self.actions).push(Action::TrueHeat(self.settings.true_heat)),
             Outcome::Resume if !self.entered => self.open(Page::Home),
             Outcome::Resume => self.menu = None,
             Outcome::SaveScenario if self.settings.play == Play::Lab => {
@@ -642,6 +773,29 @@ impl App {
                 };
                 self.menu = Some(self.page(page));
             }
+            Outcome::Capture => {
+                self.menu = None;
+                self.capture(true);
+                let (eye, forward) = (self.camera.eye, self.camera.forward());
+                self.actions.push(Action::Capture { eye, forward });
+            }
+            Outcome::Take(rank) => {
+                self.carried = Some((self.shelf[rank].0.clone(), 0.0));
+                self.drilling = false;
+                self.menu = None;
+                self.message.clear();
+                self.capture(true);
+            }
+            Outcome::Discard(rank) => {
+                let file = self.shelf[rank].1.clone();
+                let done =
+                    file.map(|file| storage::remove_object(storage::OBJECTS.as_ref(), &file));
+                self.open_shelf();
+                if let Some(Err(error)) = done {
+                    eprintln!("objet non effacé : {error}");
+                    self.say("ECHEC DE L EFFACEMENT".into());
+                }
+            }
             Outcome::Settings => self.open(Page::Settings),
             Outcome::Open(file) => self.open_file(&file),
             Outcome::Home => {
@@ -670,11 +824,43 @@ impl App {
             KeyCode::Enter | KeyCode::NumpadEnter => menu.activate(&mut self.settings),
             KeyCode::Escape | KeyCode::KeyO if menu.page == Page::Settings => Outcome::Resume,
             KeyCode::Escape if menu.page == Page::Files => Outcome::Back,
+            KeyCode::Escape | KeyCode::KeyY if menu.page == Page::Objects => Outcome::Resume,
+            KeyCode::Delete => menu.discard(),
             KeyCode::Escape => Outcome::Quit,
             _ => Outcome::Stay,
         };
         self.menu = Some(menu);
         self.obey(event_loop, outcome);
+    }
+
+    /// Vrai si le joueur se sert de l'outil de cette touche, tenue.
+    fn using(&self, key: KeyCode) -> bool {
+        self.keys.contains(&key)
+            && self.captured
+            && self.menu.is_none()
+            && self.playback.is_none()
+            && self.drawing.is_none()
+            && self.sizes.is_none()
+    }
+
+    /// Traits de la grille là où la pièce sera posée.
+    fn grid(&self, eye: DVec3, forward: DVec3) -> Vec<Drawn> {
+        let Some((point, normal)) = self.view.target(eye, forward) else {
+            return Vec::new();
+        };
+        (self.brush.grid(point, normal).into_iter())
+            .map(|(position, orientation, scale, metre)| Drawn {
+                position,
+                orientation,
+                visual: Visual {
+                    mesh: Mesh::Cube,
+                    scale,
+                    color: if metre { [1.0, 0.85, 0.2] } else { [0.9; 3] },
+                    opacity: 1.0,
+                    material: None,
+                },
+            })
+            .collect()
     }
 
     fn pressed(&self, key: KeyCode) -> f64 {
@@ -694,6 +880,10 @@ impl App {
             let mut report = report;
             changed = true;
             self.slow = report.seconds > SLOW_STEP * f64::from(report.steps);
+            if report.steps > 0 {
+                let step = (report.seconds / f64::from(report.steps)).max(1e-4);
+                self.quick = (CATCH_UP / step) as u32;
+            }
             self.step_time += report.seconds;
             self.steps += report.steps;
             simulated = f64::from(report.steps) * TIME_STEP;
@@ -747,10 +937,7 @@ impl App {
             self.spectacle
                 .notice(events, simulated, allowed, eye, &self.view);
         }
-        let pouring = self.keys.contains(&KeyCode::KeyJ)
-            && self.captured
-            && self.drawing.is_none()
-            && self.sizes.is_none();
+        let pouring = self.using(KeyCode::KeyJ);
         let hose = pouring.then(|| (self.camera.eye, self.camera.forward()));
         if self.playback.is_none()
             && let Some(scene) = self.physics.scene()
@@ -769,7 +956,11 @@ impl App {
             self.pending = 0.0;
             return self.physics.start(steps);
         }
-        let most = if self.slow { 1 } else { MAX_STEPS_PER_FRAME };
+        let most = if self.slow {
+            1
+        } else {
+            MAX_STEPS_PER_FRAME.max(self.quick)
+        };
         let mut steps = 0;
         while self.pending >= TIME_STEP && steps < most {
             self.pending -= TIME_STEP;
@@ -786,6 +977,10 @@ impl App {
         let elapsed = (now - self.last).as_secs_f64().min(0.1);
         self.last = now;
 
+        if self.menu.is_some() {
+            // Une touche du menu ne fait pas marcher en le quittant.
+            self.keys.clear();
+        }
         if self.menu.is_some() || self.photo.is_some() {
             // Les demandes en attente (scène neuve, précision) s'exécutent ; le
             // temps ne s'écoule pas.
@@ -841,6 +1036,14 @@ impl App {
         if !self.paused {
             self.pending += elapsed * self.speed;
         }
+        if self.using(KeyCode::KeyK) {
+            self.torched += elapsed;
+            if self.torched >= TORCH_PAUSE {
+                self.torched = 0.0;
+                let (eye, forward) = (self.camera.eye, self.camera.forward());
+                self.actions.push(Action::Torch { eye, forward });
+            }
+        }
         self.glide.tick(elapsed, !self.paused);
         if let Err(Lost) = self.advance() {
             self.failure = Some("le fil de calcul physique s'est arrêté".into());
@@ -859,12 +1062,13 @@ impl App {
                     format!("vitesse {:.0} %", 100.0 * pace.min(1.0))
                 };
                 graphics.window.set_title(&format!(
-                    "SPAGE — {} — précision {}/{} — {} — {} corps dont {} endormis — {:.0} images/s — physique {step:.1} ms/pas, {state}",
+                    "SPAGE — {} — précision {}/{} — {} — {} corps dont {} fixes et {} endormis — {:.0} images/s — physique {step:.1} ms/pas, {state}",
                     self.settings.play.name().to_lowercase(),
                     self.settings.precision.level(),
                     Precision::LEVELS,
                     self.kind.name(),
                     self.view.len(),
+                    self.view.fixed(),
                     self.view.asleep(),
                     f64::from(self.report_frames) / since,
                 ));
@@ -927,6 +1131,8 @@ impl App {
                     pending.next_contact();
                 }
             }
+            KeyCode::Escape if self.carried.is_some() => self.carried = None,
+            KeyCode::KeyY => self.open_shelf(),
             KeyCode::Escape if self.captured => self.capture(false),
             KeyCode::Escape | KeyCode::KeyO => self.open(Page::Settings),
             KeyCode::KeyP => self.pause_or_run(),
@@ -972,11 +1178,13 @@ impl App {
             }
             // La pose en cours garde sa forme et ses dimensions.
             KeyCode::KeyC if !self.is_placing() => {
+                self.carried = None;
                 self.message.clear();
                 self.drawing = Some(Drawing::new(&self.brush));
                 self.capture(false);
             }
             KeyCode::KeyB if !self.is_placing() => {
+                self.carried = None;
                 self.drilling = !self.drilling;
                 self.message.clear();
             }
@@ -984,6 +1192,7 @@ impl App {
                 self.message = "TAILLE FIXE : C POUR LA CHANGER DANS LE DESSIN".into();
             }
             KeyCode::KeyT if !self.is_placing() => {
+                self.carried = None;
                 self.message.clear();
                 self.sizes = Some(Sizes::new(&self.brush));
             }
@@ -1006,8 +1215,13 @@ impl App {
                 self.actions.push(Action::Throw { eye, forward });
             }
             KeyCode::KeyK => {
+                self.torched = 0.0;
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
                 self.actions.push(Action::Torch { eye, forward });
+            }
+            KeyCode::KeyU => {
+                let (eye, forward) = (self.camera.eye, self.camera.forward());
+                self.actions.push(Action::Motor { eye, forward });
             }
             KeyCode::KeyN => {
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
@@ -1206,6 +1420,8 @@ impl App {
         } else if let Some(drawing) = &mut self.drawing {
             // Vers le bas : face suivante.
             drawing.turn(-notches);
+        } else if let Some((_, turn)) = &mut self.carried {
+            *turn = (*turn + f64::from(notches) * NOTCH).rem_euclid(TAU);
         } else if self.keys.contains(&KeyCode::Tab) {
             self.mode = self.mode.step(-notches);
         } else {
@@ -1214,7 +1430,7 @@ impl App {
     }
 
     fn click(&mut self, event_loop: &ActiveEventLoop, button: MouseButton) {
-        if self.photo.is_some() {
+        if self.photo.is_some() || self.naming.is_some() {
             return;
         }
         if let Some(menu) = &mut self.menu {
@@ -1264,6 +1480,17 @@ impl App {
                     self.actions.push(Action::Remove { eye, forward });
                 }
             }
+            MouseButton::Right if self.carried.is_some() && !self.is_placing() => {
+                self.message.clear();
+                if let Some((gadget, turn)) = self.carried.clone() {
+                    self.actions.push(Action::Assemble {
+                        gadget,
+                        turn,
+                        eye,
+                        forward,
+                    });
+                }
+            }
             MouseButton::Right => {
                 self.message.clear();
                 // Le second clic valide ; seul le premier se tient.
@@ -1283,7 +1510,10 @@ impl App {
                     }
                 });
             }
-            MouseButton::Middle => self.actions.push(Action::Pick { eye, forward }),
+            MouseButton::Middle => {
+                self.carried = None;
+                self.actions.push(Action::Pick { eye, forward });
+            }
             _ => {}
         }
     }
@@ -1339,9 +1569,21 @@ impl ApplicationHandler for App {
                 self.holding = false;
                 self.capture(false);
             }
+            // Une touche déjà tenue quand la fenêtre s'ouvre était pour un autre programme : le
+            // personnage ne doit pas partir tout seul.
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: true,
+                ..
+            } if event.state == ElementState::Pressed => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
-                    if event.state == ElementState::Pressed {
+                    if self.naming.is_some() && self.menu.is_none() {
+                        self.keys.remove(&key);
+                        if event.state == ElementState::Pressed {
+                            self.naming_key(key, event.text.as_deref());
+                        }
+                    } else if event.state == ElementState::Pressed {
                         self.keys.insert(key);
                         let arrow = matches!(
                             key,
@@ -1353,7 +1595,10 @@ impl ApplicationHandler for App {
                         // Une flèche tenue fait défiler la température ou la pression,
                         // ou glisser la pièce à poser.
                         let sliding = self.holding && self.is_placing();
-                        if !event.repeat || (arrow && (sliding || self.kind == Kind::States)) {
+                        let upright = matches!(key, KeyCode::ArrowUp | KeyCode::ArrowDown);
+                        let scrolling =
+                            self.kind == Kind::States || (self.kind == Kind::Machine && upright);
+                        if !event.repeat || (arrow && (sliding || scrolling)) {
                             self.key(event_loop, key);
                         }
                     } else {
@@ -1411,6 +1656,7 @@ impl ApplicationHandler for App {
                     return;
                 }
                 let (eye, forward) = (self.camera.eye, self.camera.forward());
+                let mut ghosts = Vec::new();
                 let ghost = match &self.placing {
                     _ if self.menu.is_some()
                         || self.playback.is_some()
@@ -1419,10 +1665,19 @@ impl ApplicationHandler for App {
                     {
                         None
                     }
+                    // La pièce à poser cacherait ce que vise le jet ou le chalumeau.
+                    _ if self.using(KeyCode::KeyJ) || self.using(KeyCode::KeyK) => None,
+                    _ if self.naming.is_some() => None,
                     Some(pending) => Some(pending.drawn()),
+                    None if let Some((gadget, turn)) = &self.carried => {
+                        let how = (*turn, self.brush.snap);
+                        ghosts = self.view.preview_gadget(gadget, how, eye, forward);
+                        None
+                    }
                     None if self.drilling => self.view.drill_preview(&self.brush, eye, forward),
                     None => self.view.preview(&self.placed_brush(), eye, forward),
                 };
+                ghosts.extend(ghost);
                 let status = hud::Status {
                     brush: &self.brush,
                     mode: self.mode,
@@ -1430,6 +1685,9 @@ impl ApplicationHandler for App {
                     choosing: self.keys.contains(&KeyCode::Tab),
                     placing: self.placing.as_ref(),
                     holding: self.holding,
+                    carried: (self.carried.as_ref())
+                        .map(|(gadget, turn)| (&*gadget.name, gadget.len(), turn.to_degrees())),
+                    naming: self.naming.as_ref().map(|gadget| &*gadget.name),
                     sizes: self.sizes.as_ref(),
                     message: &self.message,
                     help: self.settings.help,
@@ -1501,7 +1759,10 @@ impl ApplicationHandler for App {
                     lines.push(format!("IMAGE REDUITE A {percent:.0} % POUR LA FLUIDITE"));
                 }
                 let highlight = self.placing.as_ref().filter(|_| ghost.is_some());
-                let highlight = highlight.and_then(Pending::highlight);
+                let mut marks = Vec::from_iter(highlight.and_then(Pending::highlight));
+                if ghost.is_some() && self.photo.is_none() {
+                    marks.extend(self.grid(eye, forward));
+                }
                 if let Some(graphics) = &mut self.graphics {
                     let drawing = self.drawing.as_ref().filter(|_| self.menu.is_none());
                     let aiming = self.menu.is_none()
@@ -1512,7 +1773,7 @@ impl ApplicationHandler for App {
                     let text = (&lines[..], aiming);
                     graphics.show(self.photo.as_mut());
                     graphics.light = light;
-                    let added = (ghost, highlight);
+                    let added = (&ghosts[..], marks);
                     if let Err(error) =
                         graphics.draw(&bodies, fragments, &camera, added, text, drawing)
                     {
@@ -1550,7 +1811,7 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut scene = Scene::new(kind)?;
-    let camera = Camera::new();
+    let camera = Camera::for_scene(kind);
     scene.set_player(Some(camera.eye))?;
     let mut app = App {
         graphics: None,
@@ -1569,6 +1830,9 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         sizes: None,
         drilling: false,
         drawing: None,
+        shelf: Vec::new(),
+        carried: None,
+        naming: None,
         last_fixing: Fixing::Resting,
         message: String::new(),
         settings: Settings {
@@ -1592,6 +1856,8 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         paused: false,
         last: Instant::now(),
         pending: 0.0,
+        quick: 0,
+        torched: 0.0,
         slow: false,
         frames: 0,
         frame_limit,

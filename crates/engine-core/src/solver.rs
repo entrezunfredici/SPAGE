@@ -85,6 +85,18 @@ impl Constraint {
         }
     }
 
+    /// Donne les pièces en contact, et leur frottement si elles ont le leur.
+    pub(crate) fn touch(&mut self, solids: &[Solid], parts: (usize, usize)) {
+        self.parts = parts;
+        let friction = |solid: usize, part: usize| {
+            let collider = &solids[solid].collider;
+            let own = collider.shape().parts().get(part);
+            own.and_then(|part| part.shape.friction())
+                .unwrap_or(collider.friction())
+        };
+        self.friction = (friction(self.a, parts.0) * friction(self.b, parts.1)).sqrt();
+    }
+
     /// Vitesse du point de `a` par rapport à celui de `b`.
     pub(crate) fn relative(&self, solids: &[Solid]) -> DVec3 {
         let (a, b) = (&solids[self.a], &solids[self.b]);

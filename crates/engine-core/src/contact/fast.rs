@@ -171,7 +171,7 @@ fn detect(solids: &[Solid], h: f64, cache: &Cache, gaps: &mut Gaps) -> Vec<Touch
                 (a.start, b.start),
                 found.normal,
             );
-            c.parts = (p.part, q.part);
+            c.touch(solids, (p.part, q.part));
             let approach = -c.relative(solids).dot(c.normal);
             // Vitesse au moment du choc : celle de fin de pas rendrait un rebond trop
             // haut de ce que la pesanteur ajoute après lui.

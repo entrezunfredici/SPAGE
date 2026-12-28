@@ -242,7 +242,7 @@ pub fn optics(
             _ => surface(&look)?,
         };
         let vertices: Arc<[Vertex]> = match look.mesh {
-            Mesh::Sphere => {
+            Mesh::Sphere | Mesh::Puff => {
                 scene.add(&Sphere::new(scale.x)?, at, turn, surface)?;
                 placed.push(index);
                 continue;
@@ -767,7 +767,7 @@ pub mod tests {
             view_projection: camera.view_projection(1.0),
             eye: camera.eye,
             bodies: &bodies,
-            ghost: None,
+            ghosts: &[],
             quads: &[],
             photo: true,
             live: None,
@@ -793,7 +793,7 @@ pub mod tests {
             view_projection: camera.view_projection(width / height),
             eye: camera.eye,
             bodies: &[],
-            ghost: None,
+            ghosts: &[],
             quads: &[],
             photo: false,
             live: None,
@@ -849,7 +849,9 @@ pub mod tests {
             let name = material.name;
             let found = surface(&look(name, Mesh::Cube, DVec3::ONE)).unwrap();
             let expected = match material.family {
-                Family::Wood | Family::Stone => matches!(found, Surface::Matte { .. }),
+                Family::Wood | Family::Stone | Family::Plastic => {
+                    matches!(found, Surface::Matte { .. })
+                }
                 Family::Alloy | Family::Metal => matches!(found, Surface::Metal { .. }),
                 Family::Glass | Family::Mineral => matches!(found, Surface::Transparent { .. }),
             };

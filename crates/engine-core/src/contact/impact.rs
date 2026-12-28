@@ -46,7 +46,7 @@ pub(super) fn collide(
         .iter()
         .map(|point| {
             let mut c = Constraint::new(solids, (a, b), point.position, centers, found.normal);
-            c.parts = parts;
+            c.touch(solids, parts);
             let approach = -c.relative(solids).dot(c.normal);
             // Atteint avant la fin du pas : il fait partie du choc, comme dans les
             // appuis. Sinon, il ferme son écart sans le dépasser ; `separate`

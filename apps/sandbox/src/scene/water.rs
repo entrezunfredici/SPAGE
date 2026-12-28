@@ -224,7 +224,7 @@ impl Tank {
             .unwrap_or_else(|_| engine_core::Compute::serial());
         // La lave, bien plus lente à résoudre, se contente de moins.
         let precision = match liquid {
-            Liquid::Lava => 1e-5,
+            Liquid::Lava => 1e-4,
             _ => 1e-6,
         };
         let flow = FreeSurfaceFlow::new(grid, liquid.density(), GRAVITY, water, |_| DVec3::ZERO)

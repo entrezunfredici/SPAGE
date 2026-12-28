@@ -21,17 +21,20 @@ pub enum Family {
     Glass,
     /// Minéral en monocristal, gemmes comprises.
     Mineral,
+    /// Matière plastique.
+    Plastic,
 }
 
 impl Family {
     /// Toutes les familles, dans l'ordre d'affichage.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Wood,
         Self::Stone,
         Self::Alloy,
         Self::Metal,
         Self::Glass,
         Self::Mineral,
+        Self::Plastic,
     ];
 
     /// Nom affiché, sans accents.
@@ -43,6 +46,7 @@ impl Family {
             Self::Metal => "METAUX",
             Self::Glass => "VERRES",
             Self::Mineral => "MINERAUX",
+            Self::Plastic => "PLASTIQUES",
         }
     }
 
@@ -101,6 +105,7 @@ impl Material {
                 Family::Glass => (0.75, true),
                 // Bas de l'intervalle 1 à 1,8 mesuré sur des silicates.
                 Family::Mineral => (1.0, true),
+                Family::Plastic => (3.0, true),
             },
         };
         (megapascals * 1e6, estimated)
@@ -163,6 +168,17 @@ impl Material {
         }
     }
 
+    /// Coefficient de frottement propre, s'il s'écarte de celui des autres matières. Deux
+    /// corps frottent avec la moyenne géométrique des leurs : le PTFE donne 0,05 contre une
+    /// matière à 0,5, le bronze fritté imprégné d'huile des paliers 0,07.
+    pub fn friction(&self) -> Option<f64> {
+        match self.name {
+            "PTFE" => Some(0.005),
+            "BRONZE HUILE" => Some(0.01),
+            _ => None,
+        }
+    }
+
     /// Matériau de ce nom.
     pub fn named(name: &str) -> Option<&'static Material> {
         MATERIALS.iter().find(|material| material.name == name)
@@ -220,6 +236,8 @@ pub const MATERIALS: &[Material] = &[
     m("FONTE", Family::Alloy, 7300.0, [200.0, 200.0, 260.0], false, [0.30, 0.30, 0.32]),
     m("LAITON", Family::Alloy, 8730.0, [500.0, 500.0, 300.0], false, [0.80, 0.66, 0.30]),
     m("BRONZE", Family::Alloy, 8800.0, [300.0, 300.0, 180.0], true, [0.66, 0.46, 0.24]),
+    // SAE 841, fritté et plein d'huile, pour les paliers.
+    m("BRONZE HUILE", Family::Alloy, 6600.0, [96.0, 76.0, 50.0], true, [0.52, 0.36, 0.20]),
     m("CUPRONICKEL", Family::Alloy, 8940.0, [350.0, 350.0, 210.0], false, [0.72, 0.66, 0.58]),
     m("ALU 6061", Family::Alloy, 2700.0, [300.0, 300.0, 195.0], false, [0.74, 0.76, 0.80]),
     m("ALU 2014", Family::Alloy, 2800.0, [483.0, 483.0, 313.9], false, [0.70, 0.74, 0.80]),
@@ -313,6 +331,9 @@ pub const MATERIALS: &[Material] = &[
     brittle("FLUORITE", Family::Mineral, 3180.0, 36.54, [0.46, 0.70, 0.62]),
     brittle("CALCITE", Family::Mineral, 2710.0, 4.83, [0.92, 0.88, 0.76]),
     brittle("SEL GEMME", Family::Mineral, 2170.0, 3.9, [0.94, 0.84, 0.82]),
+    m("PTFE", Family::Plastic, 2170.0, [25.0, 25.0, 15.0], true, [0.94, 0.94, 0.92]),
+    // Batterie au plomb de voiture, vue comme une matière : 17 kg pour 8,5 L, boîtier de plastique.
+    m("BATTERIE", Family::Plastic, 2000.0, [30.0, 30.0, 18.0], true, [0.13, 0.13, 0.15]),
 ];
 
 #[cfg(test)]

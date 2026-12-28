@@ -47,6 +47,13 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | F7 Feu, explosions et chimie (fait en local, [ADR 0038](../design/adr/0038-fire-explosions-and-chemistry.md)) | Réactions et équilibre ; nappes et bois qui brûlent ; ondes de choc | McCaffrey (1979), Díaz et Rigby (2022), Sedov, calculs de Cantera |
 | F8 Eau hors des bassins (fait en local, [ADR 0039](../design/adr/0039-shallow-water.md)) | Nappe peu profonde, jet, pièces portées, poussées et mouillées | Ritter, Stoker, Thacker, barrage-poids |
 | F9 Deux liquides, bassins remplis, toits et flammes déviées (fait en local, [ADR 0040](../design/adr/0040-two-liquids-and-poured-tanks.md)) | Pétrole sur l'eau ; eau versée dans les bassins ; nappes en hauteur ; pièces dans l'air du feu | Onde entre deux liquides, bilans de volume |
+| T1 Principes, transformations et machines (fait en local, [ADR 0041](../design/adr/0041-two-laws-and-heat-engines.md)) | Travail, entropie, cycles entre deux thermostats, scène `machine` | Tests analytiques et exercice de centrale à vapeur |
+| T2 Gaz et eau enfermés entre des pièces (fait en local, [ADR 0044](../design/adr/0044-gas-enclosed-by-parts.md)) | Pression, chaleur, ébullition et fuite dans toute boîte construite, scènes `piston` et `vapeur` | Poids d'un piston et d'un couvercle, vidange d'un réservoir, volumes exacts |
+| T3 Liaisons par contacts (fait en local, [ADR 0045](../design/adr/0045-joints-made-of-contacts.md)) | Pivot, glissière, bielle, engrenage, came et moteur en jeu, scènes `mecanismes` et `moteur` | Rapport d'engrenage, course d'une came, machine à vapeur qui tourne sans démarreur |
+| T4 Inventaire d'objets et soupapes (fait en local, [ADR 0046](../design/adr/0046-object-inventory-and-linked-chambers.md)) | 14 objets fournis dont une machine à clapets commandés, objets du joueur en fichiers, gaz et eau entre volumes voisins | Chaque objet tient et se refait de son fichier ; pression limitée par le poids d'une soupape |
+| C1 Oxydoréduction (fait en local, [ADR 0042](../design/adr/0042-redox-from-formation-energies.md)) | Ions et métaux, couples, piles et recharge, lithium et sodium dans l'eau, scènes `pile` et `sodium` | Table de potentiels, loi de Nernst intégrée, mesures publiées |
+| C2 Mélanges, corrosion, batteries (fait en local, [ADR 0043](../design/adr/0043-mixtures-corrosion-and-alkali-blasts.md)) | Équilibre dans l'eau, rouille, batteries et leur emballement, poudres de métal, souffle du sodium et du lithium, scènes `rouille` et `melange` | pKa et solubilités des manuels, normes ISO, essais publiés |
+| E1 Circuits (fait en local, [ADR 0047](../design/adr/0047-current-through-touching-parts.md)) | Courant par les contacts, échauffement, fusible, batterie, scène `circuit` | Lois de Kirchhoff et d'Ohm, tables de résistivité |
 
 ## Matière transformable
 
@@ -75,14 +82,14 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 
 | Chantier | Première étape envisageable |
 | --- | --- |
-| Thermodynamique | Au-delà de la chaleur dans les solides (M1) : gaz, rayonnement, convection |
-| Chimie et dégradation | Corrosion d'un matériau avec conservation de la masse |
+| Thermodynamique | Au-delà de T1 : gaz réels, mélanges, rayonnement entre corps ; moteur à combustion interne seulement après l'électricité (décision du responsable, 28 décembre 2026) |
+| Chimie et dégradation | Au-delà de C2 : chimie organique, nuages de poussière, corrosion entre deux métaux |
 | Construction et terrain | Pièces assemblées, puis formes libres et planètes modifiables |
 | Couplage multiphysique | Échange entre deux solveurs déjà validés |
 | Ondes ([ADR 0025](../design/adr/0025-scalar-waves.md)) | Propagation scalaire commune au son, à la lumière et aux vagues longues : solveur fait, couplage et affichage à décider |
 | Lumière ([ADR 0027](../design/adr/0027-geometrical-optics.md)) | Solveur de rayons et mode photo du bac à sable faits, sur carte graphique ; lumière en direct débruitée en option ; remplacer le rendu actuel : à décider après essai |
 | Son ([ADR 0028](../design/adr/0028-impact-sound.md)) | Chocs, cassures, glissements, appuis qui étouffent, échos et murs qui assourdissent calculés dans le bac à sable ; longue réverbération à décider |
-| Électromagnétisme | Charge dans des champs uniformes |
+| Électromagnétisme | Après E1 : champ magnétique des courants et des aimants, force sur un conducteur, moteur et générateur, allumage ; attendu par le moteur à combustion interne |
 | Relativité | Modèles relativistes spécialisés, après le jalon G1 |
 | Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |
 | Rendu avancé | Matériaux, éclairage, lancer de rayons |

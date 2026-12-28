@@ -163,6 +163,7 @@ fn mesh_code(mesh: Mesh) -> (u64, u64) {
         Mesh::Prism(sides) => (3, u64::from(sides)),
         Mesh::Pyramid(sides) => (4, u64::from(sides)),
         Mesh::Fragment(number) => (5, number),
+        Mesh::Puff => (6, 0),
         // Seul l'aperçu en a, et il n'est pas enregistré.
         Mesh::Custom(_) => (0, 0),
     }
@@ -182,6 +183,7 @@ fn mesh_of(code: (u64, u64)) -> io::Result<Mesh> {
         3 => Mesh::Prism(sides()?),
         4 => Mesh::Pyramid(sides()?),
         5 => Mesh::Fragment(code.1),
+        6 => Mesh::Puff,
         _ => return Err(unknown()),
     })
 }

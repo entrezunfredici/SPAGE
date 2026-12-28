@@ -208,6 +208,32 @@ impl Panels {
         }
     }
 
+    /// Centre et normale sortante de chaque morceau, dans le repère du corps.
+    pub fn spots(&self) -> impl Iterator<Item = (DVec3, DVec3)> {
+        self.panels.iter().map(|p| (p.center, p.normal))
+    }
+
+    /// Distance signée de `local`, dans le repère du corps, à la surface (négative dedans), et
+    /// normale sortante au point le plus proche. Pour une forme convexe quelconque, le plus
+    /// éloigné des plans : exact devant une face, trop court devant une arête.
+    pub fn distance(&self, local: DVec3) -> (f64, DVec3) {
+        let far = (f64::INFINITY, DVec3::Z);
+        match &self.solid {
+            Solid::Parts(parts) => (parts.iter())
+                .map(|(primitive, offset, turn)| {
+                    let (distance, normal) =
+                        primitive.signed_distance(turn.inverse() * (local - *offset));
+                    (distance, *turn * normal)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap_or(far),
+            Solid::Convex(planes) => (planes.iter())
+                .map(|(n, d)| (n.dot(local) - d, *n))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap_or(far),
+        }
+    }
+
     /// Point (m) et force (N) de `pressure` (Pa) sur chaque morceau, dans le monde, pour un
     /// corps placé à `position`. `pressure` reçoit le centre du morceau et sa normale sortante.
     pub fn loads(

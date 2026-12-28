@@ -182,7 +182,7 @@ fn absorption(material: &Material) -> f64 {
         Family::Stone => 0.02,
         Family::Glass => 0.03,
         // Pas de valeur trouvée : comme une pierre polie.
-        Family::Alloy | Family::Metal | Family::Mineral => 0.01,
+        Family::Alloy | Family::Metal | Family::Mineral | Family::Plastic => 0.01,
     }
 }
 
@@ -285,7 +285,7 @@ impl Studio {
         let vertices: Arc<[Vertex]> = match noise.mesh {
             Mesh::Fragment(_) => noise.fragment.clone()?,
             Mesh::Cube => mesh::cube().into(),
-            Mesh::Sphere => mesh::sphere().into(),
+            Mesh::Sphere | Mesh::Puff => mesh::sphere().into(),
             Mesh::Cylinder => mesh::cylinder().into(),
             Mesh::Prism(sides) => mesh::prism(sides).into(),
             Mesh::Pyramid(sides) => mesh::pyramid(sides).into(),

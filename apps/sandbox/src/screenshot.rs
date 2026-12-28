@@ -34,18 +34,21 @@ pub fn save(
         choosing: false,
         placing: None,
         holding: false,
+        carried: None,
+        naming: None,
         sizes: None,
         message: "",
         help,
         stress: false,
     };
     let lines = hud::lines(scene, &status);
+    let ghosts = Vec::from_iter(scene.preview(brush, camera.eye, camera.forward()));
     let quads = hud::layout(&lines, WIDTH as f32, HEIGHT as f32, true);
     let frame = Frame {
         view_projection: camera.view_projection(WIDTH as f32 / HEIGHT as f32),
         eye: camera.eye,
         bodies: &bodies,
-        ghost: scene.preview(brush, camera.eye, camera.forward()),
+        ghosts: &ghosts,
         quads: &quads,
         photo: false,
         live: None,

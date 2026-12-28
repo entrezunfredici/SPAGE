@@ -12,6 +12,7 @@ members = [
     "crates/physics-fluids",
     "crates/physics-thermal",
     "crates/physics-chemistry",
+    "crates/physics-electromagnetism",
     "apps/simulation-cli",
     "apps/sandbox",
     "benchmarks",

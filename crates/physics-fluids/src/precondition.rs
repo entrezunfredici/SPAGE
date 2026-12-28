@@ -2,7 +2,7 @@
 //! rigides pour les grands mouvements qu'ils atteignent mal. Sans effet sur la solution.
 //! Voir `.agents/knowledge/physics/fluid-dynamics/free-surface.md`.
 
-use engine_core::DVec3;
+use engine_core::{Compute, DVec3};
 
 /// Mouvements d'un bloc rigide : trois translations, trois rotations.
 const MODES: usize = 6;
@@ -40,59 +40,92 @@ impl Site {
     }
 }
 
+/// Lignes à partir desquelles les balayages se font par tranches indépendantes, et leur nombre :
+/// fixe, pour que le résultat ne dépende pas du nombre de fils.
+const MANY: usize = 3000;
+const SLICES: usize = 6;
+
 /// Balayages : lignes des faces libres, triées, sans leur diagonale.
 #[derive(Debug, Default)]
 pub(crate) struct Sweeps {
-    /// Pour chaque ligne : début, début des colonnes suivantes, fin dans `entries`.
-    bounds: Vec<[u32; 3]>,
+    /// Pour chaque ligne : début, début de sa tranche, début des colonnes suivantes, fin de sa
+    /// tranche, et fin dans `entries`.
+    bounds: Vec<[u32; 5]>,
+    /// Lignes par tranche.
+    slice: usize,
     entries: Vec<(u32, f64)>,
     diagonal: Vec<f64>,
     inverse: Vec<f64>,
 }
 
 impl Sweeps {
+    /// Pour `rows` lignes, à ajouter ensuite.
+    pub(crate) fn new(rows: usize) -> Self {
+        let slices = if rows < MANY { 1 } else { SLICES };
+        Self {
+            slice: rows.div_ceil(slices).max(1),
+            ..Self::default()
+        }
+    }
+
     /// Ajoute la ligne suivante. `diagonal` est strictement positive.
     pub(crate) fn push(&mut self, diagonal: f64, others: impl Iterator<Item = (u32, f64)> + Clone) {
         let row = self.bounds.len() as u32;
-        let start = self.entries.len() as u32;
-        self.entries
-            .extend(others.clone().filter(|(j, _)| *j < row));
-        let middle = self.entries.len() as u32;
-        self.entries.extend(others.filter(|(j, _)| *j > row));
-        self.bounds.push([start, middle, self.entries.len() as u32]);
+        let slice = self.slice as u32;
+        let first = row / slice * slice;
+        let mut bounds = [self.entries.len() as u32; 5];
+        let ranges = [
+            0..first,
+            first..row,
+            row + 1..first + slice,
+            first + slice..u32::MAX,
+        ];
+        for (end, range) in bounds[1..].iter_mut().zip(ranges) {
+            (self.entries).extend(others.clone().filter(|(j, _)| range.contains(j)));
+            *end = self.entries.len() as u32;
+        }
+        self.bounds.push(bounds);
         self.diagonal.push(diagonal);
         self.inverse.push(1.0 / diagonal);
     }
 
-    fn sum(&self, from: u32, to: u32, x: &[f64]) -> f64 {
+    /// `x` commence à la colonne `first`.
+    fn sum(&self, from: u32, to: u32, x: &[f64], first: usize) -> f64 {
         // Quatre sommes à la fois : chaque addition n'attend plus la précédente.
         let (fours, rest) = self.entries[from as usize..to as usize].as_chunks::<4>();
         let mut sums = [0.0; 4];
         for four in fours {
             for (sum, &(j, value)) in sums.iter_mut().zip(four) {
-                *sum += value * x[j as usize];
+                *sum += value * x[j as usize - first];
             }
         }
         for (sum, &(j, value)) in sums.iter_mut().zip(rest) {
-            *sum += value * x[j as usize];
+            *sum += value * x[j as usize - first];
         }
         (sums[0] + sums[1]) + (sums[2] + sums[3])
     }
 
     /// Produit de la ligne `i` par `x`.
     pub(crate) fn row(&self, i: usize, x: &[f64]) -> f64 {
-        let [start, _, end] = self.bounds[i];
-        self.diagonal[i] * x[i] + self.sum(start, end, x)
+        let [start, .., end] = self.bounds[i];
+        self.diagonal[i] * x[i] + self.sum(start, end, x, 0)
     }
 
-    /// Un balayage dans chaque sens, depuis zéro.
-    pub(crate) fn apply(&self, r: &[f64], x: &mut [f64]) {
-        for (i, [start, middle, _]) in self.bounds.iter().enumerate() {
-            x[i] = (r[i] - self.sum(*start, *middle, x)) * self.inverse[i];
-        }
-        for (i, [_, middle, end]) in self.bounds.iter().enumerate().rev() {
-            x[i] -= self.sum(*middle, *end, x) * self.inverse[i];
-        }
+    /// Un balayage dans chaque sens, depuis zéro, qui ignore les liens entre tranches.
+    pub(crate) fn apply(&self, compute: &Compute, r: &[f64], x: &mut [f64]) {
+        let mut slices: Vec<&mut [f64]> = x.chunks_mut(self.slice).collect();
+        compute.for_each_mut_from(2, &mut slices, |k, x| {
+            let first = k * self.slice;
+            for i in 0..x.len() {
+                let [_, near, middle, ..] = self.bounds[first + i];
+                let before = self.sum(near, middle, x, first);
+                x[i] = (r[first + i] - before) * self.inverse[first + i];
+            }
+            for i in (0..x.len()).rev() {
+                let [_, _, middle, near, _] = self.bounds[first + i];
+                x[i] -= self.sum(middle, near, x, first) * self.inverse[first + i];
+            }
+        });
     }
 }
 

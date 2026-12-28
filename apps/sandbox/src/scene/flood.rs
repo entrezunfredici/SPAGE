@@ -265,6 +265,41 @@ impl Flood {
         self.drops.push(drop);
     }
 
+    /// Retire l'eau des mailles que `holds` désigne d'après un point et les hauteurs du fond
+    /// et de la surface (m) : elle est maintenant enfermée. Rend son volume, en m³.
+    pub fn drain(&mut self, holds: impl Fn(DVec3, [f64; 2]) -> bool) -> f64 {
+        /// Épaisseur laissée, en m.
+        const DAMP: f64 = 1e-4;
+        let origin = self.origin;
+        let roofs = self.roofs.iter_mut().filter_map(|r| r.water.as_mut());
+        let mut taken = 0.0;
+        for water in std::iter::once(&mut self.water).chain(roofs) {
+            for i in 0..water.len() {
+                let (bed, depth) = (water.bed(i), water.depth(i));
+                let [x, y] = water.center(i);
+                if depth > DAMP && holds(origin + DVec3::new(x, y, bed), [bed, bed + depth]) {
+                    taken += water.take(i).0;
+                }
+            }
+        }
+        self.lost += taken;
+        taken
+    }
+
+    /// Rend `volume` (m³) d'eau enfermée, à partir des points `from`, à la vitesse `v` (m/s).
+    pub fn release(&mut self, from: &[DVec3], v: DVec3, volume: f64) {
+        let count = ((volume / GUSH).ceil() as usize).clamp(1, DROPS / 4);
+        self.poured += volume;
+        for x in from.iter().cycle().take(count) {
+            self.drops.push(Drop {
+                x: *x,
+                v,
+                volume: volume / count as f64,
+                inside: false,
+            });
+        }
+    }
+
     /// Eau prise par le bassin de la scène, en m³.
     #[cfg(test)]
     pub fn given(&self) -> f64 {
@@ -561,7 +596,7 @@ impl Flood {
                     self.water.pour(i, volume, [drop.v.x, drop.v.y])?;
                 } else if drop.x.z <= 0.0 || self.is_fixed(drop.x) {
                     // Arrivée par le côté : elle tombe au pied de l'obstacle.
-                    let foot = self.beside(drop.x, -drop.v).unwrap_or(i);
+                    let foot = self.foot(&drop).unwrap_or(i);
                     self.water.pour(foot, volume, [0.0; 2])?;
                 } else {
                     // Elle frôle une pièce, sans la toucher.
@@ -607,6 +642,21 @@ impl Flood {
         (1..=3)
             .filter_map(|k| self.cell(center + 0.6 * f64::from(k) * SIDE * flat))
             .find(|&i| self.water.bed(i) < center.z)
+    }
+
+    /// Maille au pied de l'obstacle contre lequel `drop` ruisselle, jamais son dessus.
+    fn foot(&self, drop: &Drop) -> Option<usize> {
+        // Le bas de sa chute peut être un peu sous le sol.
+        let x = drop.x.with_z(drop.x.z.max(1e-3));
+        // Rejetée par une pièce, elle s'en éloigne ; dans un obstacle fixe, elle y entre.
+        let away = if self.is_fixed(drop.x) {
+            -drop.v
+        } else {
+            drop.v
+        };
+        [away, -away, away.cross(DVec3::Z), DVec3::Z.cross(away)]
+            .into_iter()
+            .find_map(|way| self.beside(x, way))
     }
 
     /// Poussée de l'eau sur une pièce : pression au repos, et courant si elle flotte.
@@ -830,11 +880,21 @@ impl Flood {
                 material: None,
             },
         };
+        // Un jet se mêle d'air : il est blanc et opaque. Des grains entre deux gouttes le
+        // montrent continu.
+        let between = if self.drops.len() < DROPS / 3 { 3 } else { 1 };
+        let gap = BETWEEN as f64 * TIME_STEP / f64::from(between);
         let mut drawn: Vec<Drawn> = (self.drops.iter())
-            .map(|drop| {
+            .flat_map(|drop| {
                 let usual = RATE * BETWEEN as f64 * TIME_STEP;
                 let radius = DROP * (drop.volume / usual).cbrt();
-                look(drop.x, Mesh::Sphere, DVec3::splat(radius), 0.6)
+                let count = if drop.v.length() > 2.0 { between } else { 1 };
+                (0..count).map(move |k| {
+                    let x = drop.x + f64::from(k) * gap * drop.v;
+                    let mut grain = look(x, Mesh::Sphere, DVec3::splat(radius), 1.0);
+                    grain.visual.color = [0.66, 0.82, 0.93];
+                    grain
+                })
             })
             .collect();
         let mut mesh = surface(&self.water);
@@ -852,6 +912,23 @@ impl Flood {
         ));
         (drawn, Some(mesh.into()))
     }
+}
+
+/// Direction où lancer l'eau de `from` pour qu'elle retombe sur `target` ; au plus loin
+/// possible si `target` est hors de portée. Un tir sans frottement : la plus tendue des deux
+/// paraboles.
+pub fn launch(from: DVec3, target: DVec3) -> Option<DVec3> {
+    let away = target - from;
+    let flat = away.with_z(0.0);
+    let (x, z) = (flat.length(), away.z);
+    let g = GRAVITY.length();
+    let square = SPEED * SPEED;
+    if x < 1e-3 {
+        return away.try_normalize();
+    }
+    let reach = square * square - g * (g * x * x + 2.0 * z * square);
+    let slope = (square - reach.max(0.0).sqrt()) / (g * x);
+    (flat / x + slope * DVec3::Z).try_normalize()
 }
 
 impl Roof {

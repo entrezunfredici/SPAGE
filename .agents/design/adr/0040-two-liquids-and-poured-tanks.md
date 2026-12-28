@@ -29,4 +29,4 @@ Le pétrole ne pouvait pas flotter sur l'eau, l'eau versée dans un bassin dispa
 
 - Un liquide a de la chaleur ou un second liquide, pas les deux.
 - Les flammes ne poussent toujours pas les pièces.
-- Une grande plaque juste au-dessus d'un feu double le nombre de pas de l'air : le jeu passe sous le temps réel.
+- Une grande plaque juste au-dessus d'un feu double le nombre de pas de l'air : le jeu passe sous le temps réel (6 s simulées en 8,7 s après les accélérations du 28 décembre, 13,7 s avant).

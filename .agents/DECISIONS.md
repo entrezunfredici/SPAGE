@@ -41,6 +41,12 @@
 | [ADR 0038 — Feu, explosions et réactions chimiques](design/adr/0038-fire-explosions-and-chemistry.md) | Accepté, implémenté |
 | [ADR 0039 — Eau versée hors des bassins](design/adr/0039-shallow-water.md) | Accepté, implémenté |
 | [ADR 0040 — Deux liquides, bassins qu'on remplit et eau des toits](design/adr/0040-two-liquids-and-poured-tanks.md) | Accepté, implémenté |
+| [ADR 0041 — Deux principes et machines thermiques](design/adr/0041-two-laws-and-heat-engines.md) | Accepté, implémenté |
+| [ADR 0042 — Oxydoréduction déduite des énergies de formation](design/adr/0042-redox-from-formation-energies.md) | Accepté, implémenté |
+| [ADR 0043 — Mélanges, corrosion, batteries et explosions des métaux alcalins](design/adr/0043-mixtures-corrosion-and-alkali-blasts.md) | Accepté, implémenté |
+| [ADR 0044 — Gaz enfermé dans ce que le joueur construit](design/adr/0044-gas-enclosed-by-parts.md) | Accepté, implémenté |
+| [ADR 0045 — Liaisons mécaniques faites de contacts](design/adr/0045-joints-made-of-contacts.md) | Accepté, implémenté |
+| [ADR 0046 — Inventaire d'objets et volumes qui communiquent](design/adr/0046-object-inventory-and-linked-chambers.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

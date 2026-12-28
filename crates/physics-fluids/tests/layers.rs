@@ -133,6 +133,35 @@ fn mixed_oil_rises_and_none_is_lost_around_a_floating_box() {
     println!("cube à {:.3} m", flow.bodies()[0].position.z);
 }
 
+/// Une gerbe rapide multiplie le débit entre deux pas : l'eau ne la dépasse que de peu, en
+/// éclaboussant et en tombant.
+#[test]
+fn fast_water_poured_between_two_steps_gains_no_speed() {
+    let grid = Grid::new([12, 8, 10], [0.1; 3], [Boundary::STILL; 3]).unwrap();
+    let mut flow = FreeSurfaceFlow::new(grid, WATER, DOWN, grid.fractions(|x| 0.5 - x.z), |_| {
+        DVec3::ZERO
+    })
+    .unwrap();
+    let start = flow.volume();
+    for v in [2.0, 5.0, 10.0, 20.0] {
+        for lean in [0.0, 0.5, 2.0] {
+            flow.advance(1.0 / 120.0).unwrap();
+            let before = flow.volume();
+            let v = v * DVec3::new(lean, 0.3 * lean, -1.0).normalize();
+            let added = flow
+                .add_liquid(DVec3::new(0.45, 0.45, 0.52), 4e-4, v, 293.0)
+                .unwrap();
+            assert!((flow.volume() - before - added).abs() < 1e-12);
+            for k in 1..=12 {
+                flow.advance(1.0 / 120.0).unwrap();
+                let most = 1.25 * v.length() + G * f64::from(k) / 120.0;
+                assert!(largest(&flow) < most, "{v} : {}", largest(&flow));
+            }
+        }
+    }
+    assert!((flow.volume() - start - 12.0 * 4e-4).abs() < 1e-9);
+}
+
 #[test]
 fn poured_water_fills_the_tank_under_the_oil_and_stops_at_the_brim() {
     let grid = Grid::new([8, 6, 10], [0.1; 3], [Boundary::STILL; 3]).unwrap();

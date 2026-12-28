@@ -130,6 +130,10 @@ pub struct Status<'a> {
     pub placing: Option<&'a Pending>,
     /// Le clic de la pose est encore tenu.
     pub holding: bool,
+    /// Objet en main : son nom, ses pièces et son angle en degrés.
+    pub carried: Option<(&'a str, usize, f64)>,
+    /// Nom en cours de saisie pour un objet.
+    pub naming: Option<&'a str>,
     /// Dimensions en cours de saisie.
     pub sizes: Option<&'a Sizes>,
     pub message: &'a str,
@@ -179,6 +183,21 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         .map(|f| format!("{} {:.3}", f.name(), scene.consumed(f) + 0.0))
         .collect();
     let mut lines = Vec::new();
+    if let Some(name) = status.naming {
+        lines.push(format!("NOM DE L OBJET: {name}-"));
+        lines.push("ECRIRE LE NOM   ENTREE: ENREGISTRER   ECHAP: ANNULER".into());
+        lines.push(status.message.to_string());
+        return lines;
+    }
+    if let Some((name, count, degrees)) = status.carried {
+        lines.push(format!(
+            "OBJET: {name}   ({count} PIECES, TOURNE DE {degrees:.0})"
+        ));
+        lines.push("CLIC DROIT: POSER   MOLETTE: TOURNER   Y: EN CHANGER   ECHAP: RANGER".into());
+        lines.extend_from_slice(scene.notes());
+        lines.push(status.message.to_string());
+        return lines;
+    }
     if status.drilling {
         lines.push("MODE TROU: CLIC DROIT PERCE, HAUTEUR = PROFONDEUR   (B: QUITTER)".into());
     }
@@ -239,6 +258,8 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
                 "T: ECRIRE LES DIMENSIONS   C: DESSINER UNE FORME   B: PERCER",
                 "X: VOIR LES EFFORTS   F: LANCER UNE BOULE",
                 "K: CHALUMEAU (CHAUFFER, ALLUMER)   N: EXPLOSION AU POINT VISE",
+                "U: MOTEUR SUR UNE PIECE RONDE OU PERCEE   (AXE: PERCER, PUIS CYLINDRE)",
+                "Y: INVENTAIRE D OBJETS, ET ENREGISTRER LES SIENS",
                 "J MAINTENU: JET D EAU   E: ATTRACTION ENTRE PIECES   G: GRILLE",
                 "L: LUMIERE EN DIRECT   I: PHOTO CALCULEE   O: SON, REGLAGES",
                 "ZQSD ESPACE MAJ: BOUGER   CTRL: COURIR   V: CORPS OU CAMERA",
@@ -386,6 +407,8 @@ mod tests {
                 drilling: true,
                 choosing,
                 placing,
+                carried: None,
+                naming: None,
                 holding: true,
                 sizes: Some(&sizes),
                 message: "RUPTURE: COLLE (123 %)",

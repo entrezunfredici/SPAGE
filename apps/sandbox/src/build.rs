@@ -22,6 +22,9 @@ pub enum Mesh {
     Pyramid(u32),
     /// Aperçu d'un contour sur mesure ; une fois posé, c'est un `Fragment`.
     Custom(Outline),
+    /// Bouffée de flamme ou de fumée : une boule sans ombrage, à part des corps que la
+    /// lumière en direct calcule.
+    Puff,
     /// Morceau d'une pièce cassée ou pièce sur mesure, repéré par son numéro.
     Fragment(u64),
 }
@@ -485,6 +488,36 @@ impl Brush {
         let heights = tool.iter().flatten().map(|&v| (turn * v).dot(normal));
         let top = heights.fold(f64::NEG_INFINITY, f64::max);
         anchor - normal * (top - 2e-3)
+    }
+
+    /// Traits de la grille autour du point visé, sur sa surface : centre, orientation et
+    /// demi-dimensions (m) de chacun, et vrai tous les mètres. Aucun sans grille.
+    pub fn grid(&self, point: DVec3, normal: DVec3) -> Vec<(DVec3, DQuat, DVec3, bool)> {
+        /// Traits de chaque côté du point.
+        const AROUND: i32 = 10;
+        // La grille suit les axes du monde : rien à montrer sur une surface de travers.
+        let Some(axis) = (0..3).find(|&k| normal[k].abs() > 0.999) else {
+            return Vec::new();
+        };
+        if !self.snap {
+            return Vec::new();
+        }
+        let center = self.snapped(point, normal) + 5e-3 * normal;
+        let sides = [(axis + 1) % 3, (axis + 2) % 3];
+        let half = f64::from(AROUND) * STEP;
+        let mut lines = Vec::new();
+        for (across, length) in [(sides[0], sides[1]), (sides[1], sides[0])] {
+            for k in -AROUND..=AROUND {
+                let mut at = center;
+                at[across] += f64::from(k) * STEP;
+                let metre = (at[across] / STEP).round() as i64 % 10 == 0;
+                let mut size = DVec3::splat(if metre { 8e-3 } else { 4e-3 });
+                size[length] = half;
+                size[axis] = 1e-3;
+                lines.push((at, DQuat::IDENTITY, size, metre));
+            }
+        }
+        lines
     }
 
     /// Point de la surface, ramené à la grille si elle est active.

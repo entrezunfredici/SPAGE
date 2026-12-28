@@ -97,12 +97,12 @@ const FLAT: f32 = 2.0;
 const GHOST: f32 = 3.0;
 
 fn opaque(body: &Drawn) -> bool {
-    body.visual.opacity >= 1.0
+    body.visual.opacity >= 1.0 && body.visual.mesh != Mesh::Puff
 }
 
 /// Maillages connus, dans l'ordre des tampons ; le sol vient après.
 fn kinds() -> Vec<Mesh> {
-    let mut kinds = vec![Mesh::Cube, Mesh::Sphere, Mesh::Cylinder];
+    let mut kinds = vec![Mesh::Cube, Mesh::Sphere, Mesh::Cylinder, Mesh::Puff];
     kinds.extend((MIN_SIDES..=MAX_SIDES).map(Mesh::Prism));
     kinds.extend((MIN_SIDES..=MAX_SIDES).map(Mesh::Pyramid));
     kinds
@@ -129,8 +129,8 @@ pub struct Frame<'a> {
     /// Position de la caméra, autour de laquelle le ciel est placé.
     pub eye: DVec3,
     pub bodies: &'a [Drawn],
-    /// Aperçu de la forme à poser.
-    pub ghost: Option<Drawn>,
+    /// Aperçu de ce qui va être posé.
+    pub ghosts: &'a [Drawn],
     pub quads: &'a [Quad],
     /// Montrer l'image de [`Renderer::set_photo`] à la place de la scène.
     pub photo: bool,
@@ -157,7 +157,7 @@ pub struct Renderer {
     /// autre `Arc`) est renvoyé à la carte.
     fragments: Fragments,
     /// Dernier contour sur mesure montré en aperçu.
-    custom: Option<(Outline, Geometry)>,
+    custom: Vec<(Outline, Geometry)>,
     instances: wgpu::Buffer,
     /// Projection et instances du texte à l'écran.
     screen: wgpu::Buffer,
@@ -405,7 +405,7 @@ impl Renderer {
             .into_iter()
             .map(|kind| match kind {
                 Mesh::Cube => mesh::cube(),
-                Mesh::Sphere => mesh::sphere(),
+                Mesh::Sphere | Mesh::Puff => mesh::sphere(),
                 Mesh::Cylinder => mesh::cylinder(),
                 Mesh::Prism(sides) => mesh::prism(sides),
                 Mesh::Pyramid(sides) => mesh::pyramid(sides),
@@ -426,7 +426,7 @@ impl Renderer {
             bind,
             meshes,
             fragments: BTreeMap::new(),
-            custom: None,
+            custom: Vec::new(),
             instances,
             screen,
             screen_bind,
@@ -506,16 +506,19 @@ impl Renderer {
             0,
             bytemuck::cast_slice(&globals(frame.view_projection, light)),
         );
-        if let Some(ghost) = frame.ghost
-            && let Mesh::Custom(outline) = ghost.visual.mesh
-            && self
-                .custom
-                .as_ref()
-                .is_none_or(|(known, _)| *known != outline)
-        {
-            let vertices = mesh::custom(&outline);
-            let geometry = Geometry::new(device, queue, &vertices);
-            self.custom = Some((outline, geometry));
+        let drawn = |outline: &Outline| {
+            let mut ghosts = frame.ghosts.iter();
+            ghosts.any(|ghost| ghost.visual.mesh == Mesh::Custom(*outline))
+        };
+        self.custom.retain(|(outline, _)| drawn(outline));
+        for ghost in frame.ghosts {
+            if let Mesh::Custom(outline) = ghost.visual.mesh
+                && self.custom.iter().all(|(known, _)| *known != outline)
+            {
+                let vertices = mesh::custom(&outline);
+                let geometry = Geometry::new(device, queue, &vertices);
+                self.custom.push((outline, geometry));
+            }
         }
         let mut instances: Vec<Instance> = Vec::new();
         // Un intervalle d'instances par maillage, le sol en dernier.
@@ -529,9 +532,8 @@ impl Renderer {
                     .filter(|body| body.visual.mesh == kind && opaque(body))
                     .map(|body| instance(model(body), body.visual.color, LIT)),
             );
-            if let Some(ghost) = frame.ghost.filter(|g| g.visual.mesh == kind) {
-                instances.push(instance(model(&ghost), ghost.visual.color, GHOST));
-            }
+            let ghosts = frame.ghosts.iter().filter(|g| g.visual.mesh == kind);
+            instances.extend(ghosts.map(|g| instance(model(g), g.visual.color, GHOST)));
             if kind == Mesh::Sphere && frame.live.is_none() {
                 let (center, radius) = sun::ball(frame.eye);
                 let model = Mat4::from_scale_rotation_translation(
@@ -554,12 +556,13 @@ impl Renderer {
                 instances.push(instance(model(body), body.visual.color, PIECE));
             }
         }
-        if let Some(ghost) = &frame.ghost
-            && let Mesh::Custom(_) = ghost.visual.mesh
-            && let Some((_, geometry)) = &self.custom
-        {
-            pieces.push((geometry, instances.len() as u32));
-            instances.push(instance(model(ghost), ghost.visual.color, GHOST));
+        for ghost in frame.ghosts {
+            if let Mesh::Custom(outline) = ghost.visual.mesh
+                && let Some((_, geometry)) = self.custom.iter().find(|(o, _)| *o == outline)
+            {
+                pieces.push((geometry, instances.len() as u32));
+                instances.push(instance(model(ghost), ghost.visual.color, GHOST));
+            }
         }
         if frame.live.is_none() {
             let ground = instances.len() as u32;
@@ -584,7 +587,8 @@ impl Renderer {
             if let Some(geometry) = find(&self.meshes, &self.fragments, &kinds, body) {
                 glazed.push((geometry, instances.len() as u32));
                 let look = body.visual;
-                instances.push(instance(model(body), look.color, -look.opacity));
+                let flat = if look.mesh == Mesh::Puff { 1.0 } else { 0.0 };
+                instances.push(instance(model(body), look.color, -look.opacity - flat));
             }
         }
         let needed = instances.len() as u64;

@@ -24,7 +24,7 @@ pub(crate) fn at(mixture: &Mixture, t: f64, p: f64) -> Result<Mixture, Chemistry
             "température et pression strictement positives",
         ));
     }
-    let elements: Vec<Element> = (Element::ALL.into_iter())
+    let elements: Vec<Element> = (Element::GASES.into_iter())
         .filter(|e| mixture.atoms(*e) > 0.0)
         .collect();
     let [carbon, oxygen] = [Element::Carbon, Element::Oxygen].map(|e| mixture.atoms(e));
@@ -37,7 +37,7 @@ pub(crate) fn at(mixture: &Mixture, t: f64, p: f64) -> Result<Mixture, Chemistry
     let size: f64 = elements.iter().map(|e| mixture.atoms(*e)).sum();
     let wanted: Vec<f64> = elements.iter().map(|e| mixture.atoms(*e) / size).collect();
     let species: Vec<Species> = (PRODUCTS.into_iter())
-        .filter(|s| (Element::ALL.iter()).all(|e| s.atoms(*e) == 0 || elements.contains(e)))
+        .filter(|s| (Element::GASES.iter()).all(|e| s.atoms(*e) == 0 || elements.contains(e)))
         .collect();
     let count = |s: &Species, k: usize| f64::from(s.atoms(elements[k]));
     let own: Vec<f64> = (species.iter())

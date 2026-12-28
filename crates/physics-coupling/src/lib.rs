@@ -28,8 +28,10 @@
 //! le corps porte (autres corps posés dessus) : le solide ne voit pas ces corps, et
 //! un pas de retard sur ce poids double la compression (mesuré).
 
+mod cavity;
 mod floating;
 
+pub use cavity::{Cavity, Enclosure, Face, SEAL, Slit, Trace, Wall};
 pub use floating::{Floating, Medium};
 
 use engine_core::quantities::Position;

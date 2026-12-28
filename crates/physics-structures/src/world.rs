@@ -539,6 +539,11 @@ impl Structures {
             .map_or_else(Vec::new, |assembly| assembly.parts.clone())
     }
 
+    /// Chaque fixation : la pièce, son appui et le moyen.
+    pub fn fixings(&self) -> impl Iterator<Item = (PartId, Support, Fixing)> + '_ {
+        (self.joints.iter()).map(|joint| (joint.part, joint.support, joint.fixing))
+    }
+
     /// Nombre de liaisons.
     pub fn joints(&self) -> usize {
         self.joints
@@ -1033,7 +1038,7 @@ impl Structures {
         let mass = piece.mass * factor.powi(3);
         let part = Part {
             offset: DVec3::ZERO,
-            shape: Arc::new(Oriented::new(shape.clone(), piece.rotation)?),
+            shape: Self::oriented(piece, shape.clone(), piece.rotation)?,
         };
         let compound = Arc::new(Compound::with_masses(vec![part], &[mass])?);
         let collider = Collider::new(compound, self.restitution)?.with_friction(self.friction)?;
@@ -1150,7 +1155,7 @@ impl Structures {
             tensor += own + parallel(mass, arm);
             parts.push(Part {
                 offset: arm,
-                shape: Arc::new(Oriented::new(piece.shape.clone(), state.orientation)?),
+                shape: Self::oriented(piece, piece.shape.clone(), state.orientation)?,
             });
         }
         let compound = Compound::with_masses(parts, &masses)?;
@@ -1185,6 +1190,19 @@ impl Structures {
             },
         );
         Ok(())
+    }
+
+    /// Forme d'une pièce tournée dans son corps, avec le frottement de sa matière.
+    fn oriented(
+        piece: &Piece,
+        shape: Arc<dyn Shape>,
+        rotation: DQuat,
+    ) -> Result<Arc<dyn Shape>, SimulationError> {
+        let shape = Oriented::new(shape, rotation)?;
+        Ok(Arc::new(match piece.material.friction() {
+            Some(friction) => shape.with_friction(friction)?,
+            None => shape,
+        }))
     }
 
     /// Pousse une pièce au point `point` avec la force `force` (N), dans le monde, pendant le

@@ -117,7 +117,7 @@ pub(super) fn unjam(
                     found.normal,
                 );
                 c.target = -point.gap.max(0.0) / time_step;
-                c.parts = (p.part, q.part);
+                c.touch(solids, (p.part, q.part));
                 if let Some((push, drag)) = recall(previous, &key, &c, (p, q)) {
                     (c.push, c.drag) = (push, drag);
                 }

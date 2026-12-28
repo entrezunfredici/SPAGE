@@ -714,5 +714,138 @@ Fiches [réactions](../knowledge/physics/chemistry/reactions.md), [feu](../knowl
 | Onde entre les deux liquides, 16, 32 puis 64 mailles | Théorie, avec l'inertie de l'eau partout | Période 7,2, 4,0 puis 2,6 % trop longue (tolérance 3 %) |
 | Pétrole mêlé à 30 % autour d'un cube qui flotte, 12 s | Séparation, volume conservé | Moins de 2 % au fond, plus de 90 % en surface |
 | 60 L versés près d'un corps, sous du pétrole | Bilan de volume | `1e-3` |
+| Gerbes de 0,4 L à 2, 5, 10 et 20 m/s, trois angles | Eau au plus 25 % plus rapide que la gerbe, chute en plus ; volume | 14 % au pire (41 % et plus sans la projection) ; volume à `1e-9` m³ |
 | Bac à sable : jet de 60 L dans les cinq bassins | Volume gagné | 0,1 % en eau et pétrole ; tout part en vapeur sur la lave et le métal |
 | Bac à sable : plaque d'acier au-dessus d'un feu | Échauffement au-dessus réduit de plus de moitié | 369 K au lieu de 662 K |
+
+## Principes et machines
+
+[Fiche](../knowledge/physics/thermodynamics/heat-engines.md) ; tests `crates/physics-thermal/tests/principles.rs` et `apps/sandbox/src/scene/machine.rs`. Tolérances de la centrale à vapeur fixées après la première mesure.
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| Huit transformations lentes | `ΔU = W + Q` ; `−∫ p dV` et `∫ T dS` numériques | `1e-12` ; `1e-5` de l'énergie |
+| Détente de Joule | `m r ln 2` créés | `1e-12` |
+| Pression quadruplée puis rendue d'un coup | Entropie créée, retour plus chaud | Oui, plus de 20 % |
+| Carnot, Otto, Diesel, Brayton, Stirling avec et sans régénérateur | Rendements idéaux | `1e-11` |
+| Entropie créée par ces cycles | Travail perdu face à Carnot, sur `T_f` | `1e-12` J/K |
+| Carnot à l'envers, 275 et 310 K | 7,857 et 8,857 | `1e-10` |
+| Mouvement perpétuel, chaleur toute en travail, froid vers chaud, 51 % pour 50 | Refusés, avec le bon principe | Oui |
+| Entropie de l'eau, du CO₂ et du fer | Somme de `dh/T` | `1e-8` |
+| Glace à −10 °C dans autant d'eau à 30 °C | 0 °C, 31,5 % de la glace fondue | `1e-5` ; `1e-4` |
+| Centrale à vapeur, 3 MPa, 350 °C, 75 kPa | Exercice publié : 26,0 % ; 712,8 et 2 728 kJ/kg ; vapeur 0,886 | 25,8 % ; 680 et 2 636 kJ/kg ; 0,859 |
+
+## Gaz enfermé
+
+[Fiche](../knowledge/physics/thermodynamics/enclosed-gas.md) ; tests `crates/physics-thermal/tests/enclosed.rs` et `steam.rs`, `crates/physics-coupling/tests/cavity.rs` et `apps/sandbox/src/scene/chamber.rs`. Tolérances des scènes fixées après la première mesure.
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| Compression en petits pas | `p V^γ` constant | `1e-12` |
+| Vidange d'un réservoir par un col sonique | Loi exacte | 0,02 % ; tolérance 1 % |
+| Boîte droite : volume et aires | Géométrie | `1e-15` ; tolérance 1 % |
+| Boîte inclinée | Géométrie ; force et moment nets nuls | 0,03 et 0,7 % ; `1e-12` |
+| Piston rond dans un puits carré : fentes | (Jeu − 2 mm) × périmètre | moins de 10 % ; tolérance 10 % |
+| Piston de PTFE de 68 kg, fond chauffé, avec de l'air puis de l'eau | Surpression : son poids sur 0,16 m² | Moins de 3 % (air) ; 0,02 % (eau) ; tolérance 3 % |
+| 1 kg d'eau dans 0,1 m³, de 25 à 150 °C | Table de vapeur (de mémoire) : 4,76 bar, titre 0,253, 1 009 kJ | 4,77 bar ; 0,242 ; 990 kJ |
+| Marmite percée, 20 kW | 100 °C ; vapeur `Q / L` | 100,2 °C ; 0,1 % |
+| Détente puis compression lentes de vapeur | Énergie rendue en travail, retour au départ | `1e-6` ; `1e-3` K |
+| 4 L versés au jet, couvercle de pin posé | Bout à 100 °C | 100,3 °C au plus ; tolérance 2 °C |
+| Même marmite, couvercle de verre collé de 2 cm | Éclate et souffle | À 2,48 bar |
+| Piston de 10 cm de haut, 250 kg sur un coin | Air comprimé de son poids ; se coince en acier | PTFE 3 % sous le compte ; acier : 2 % de la charge passe |
+| Boîtes de 6 cm et de 2,4 m de côté | Volume | Exact ; tolérance 2 % |
+| Boîte soudée chauffée de 42 °C | `p / T` constant | `1e-3` |
+| Couvercle d'acier posé, 98 kg | S'ouvre à 6 016 Pa | 6 458 Pa au plus, 7 % de plus ; tolérance 10 % |
+| Couvercle de verre de 80 cm de portée, 2 et 1 cm | Pression de rupture en carré de l'épaisseur : rapport 4 | 46,2 et 11,6 kPa : 3,99 ; accepté de 3 à 5 |
+
+Eau enfermée, ajouts :
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| Détente d'eau bouillante de 10 et 5 bar à 1 bar | Tables de vapeur : 55,65 et 29,5 kJ/kg | 55,4 et 29,7 : 0,4 et 0,7 % ; titre à 2 % |
+| Vidange par une fente verticale | Formule intégrée : 13,96 L restants | 13,75 L |
+| Bois dans une cuve fermée | Archimède | À moins de 15 % ; l'acier reste au fond |
+| Piston lancé | Un joint qui frotte l'arrête | 18, 9 puis 0,3 mm en 1,5 s |
+| Soupape chargée pour 30 kPa sur une chaudière trop chauffée | Pression limitée par son poids | 28,9 kPa au plus, levée de 9 mm ; accepté de 95 à 115 % |
+| Machine à soupapes, 40 s dont 17 s sans démarreur | Plus vite que les 4 rad/s du démarreur, par la vapeur seule ; chaudière tenue par son poids | 13,6 tours, 6,6 rad/s au plus à la fin, 74 kPa au plus, rien de cassé ; accepté dès 8 tours, 4,8 rad/s et sous 90 kPa. Contrôle de bon fonctionnement, sans référence publiée |
+| Plaque sur le trou entre deux boîtes, 20 kPa dessus ou dessous | Plaquée, ou soulevée | 20,0 kPa tenus ; levée de 1 cm, écart final 2,7 kPa |
+| Cloison retirée puis remise entre deux boîtes | `p V` ajoutés, puis détente dans la place de la plaque | Moins de 0,1 % ; tolérance 2 % |
+| Échange entre deux volumes par un orifice | Débit isentropique ; masse et énergie conservées | 1 % |
+
+## Liaisons par contacts
+
+[Fiche](../knowledge/physics/mechanics/contact-joints.md) ; tests `apps/sandbox/src/scene/drive.rs` et `crates/engine-core/src/geometry.rs`. Tolérances fixées après la première mesure.
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| Engrenage de 12 et 24 dents | Rapport −1/2 | −0,500 ; tolérance 0,01 |
+| Came d'écart 6 cm | Course 12 cm | 12,3 cm ; tolérance 5 mm |
+| Levier, 13,5 kg contre 53,8 kg | Le bras long l'emporte | Charge levée de 2,6 cm |
+| Axe visé à 2 cm du centre d'un trou de 10 cm | Centré, diamètre 9,9 cm, libre | À moins de 3 mm |
+| Machine à vapeur, 16 s sans démarreur | Plus vite que les 4 rad/s du démarreur | 7,1 rad/s, 16,4 tours (test long) |
+| Axe presque aligné dans son trou, 20 000 poses | Écart qui sépare vraiment | `1e-6` m ; sans la correction, le calcul ne finit pas |
+
+Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pour 10,0 en théorie ; bielle-manivelle à 1 ou 2 mm de sa géométrie, tenue des deux côtés.
+
+## Oxydoréduction
+
+[Fiche](../knowledge/physics/chemistry/redox.md) ; tests `crates/physics-chemistry/tests/redox.rs`, `apps/sandbox/src/scene/{pile,alkali}.rs`. Tolérances des potentiels, de la vitesse du sodium et de la durée de la bille fixées après la première mesure.
+
+| Cas | Référence | Résultat |
+| --- | --- | --- |
+| 132 réactions entre 12 couples, en milieu acide et basique | Atomes et charge | Exact |
+| Potentiels standard de 14 couples | OpenStax, annexe L | De 0 à 15 mV ; fer 38 mV, les deux tables diffèrent |
+| `ln K` de H₂ + ½ O₂, par les ions et par les gaz | Deux jeux de données indépendants | `2e-4` |
+| Argent déposé par un coulomb | 1,118 mg | `6e-6` |
+| Pile Daniell vidée à 99,9 % dans 10 Ω | Intégrale de `F dx / I`, calculée à part | `2e-7` de la charge |
+| Pile en court-circuit jusqu'au bout | Loi d'action de masse ; enthalpie | `ln K` à `1e-6` ; `1e-9` |
+| Pile de concentration | `exp(−t/τ)` | `9e-5` |
+| Pile débitée puis rechargée | Énergie conservée, plus coûteuse à recharger | `1e-3` du reste |
+| 0,441 g de sodium | 0,0096 mol de dihydrogène mesurés | `2e-3` |
+| Vitesse du sodium, 20 à 60 °C | Ashworth, cinq mesures | 6 à 12 % |
+| Bille de sodium de 0,1 g à 20 °C | Environ 30 s, essai scolaire | 28 s |
+
+## Circuits électriques
+
+[Fiche](../knowledge/physics/electromagnetism/circuits.md) ; `crates/physics-electromagnetism/tests/circuits.rs` et `apps/sandbox/src/scene/circuit.rs`.
+
+| Cas | Référence | Tolérance |
+| --- | --- | --- |
+| Série et parallèle | Loi d'Ohm | `1e-12` A |
+| Pont de Wheatstone, équilibré ou non | Formule de Thévenin | `1e-9` et `1e-8` A |
+| Cube de douze résistances de 1 Ω | 5/6 Ω entre coins opposés | `1e-12` |
+| Réseau quelconque, 60 nœuds, 1 µΩ à 1 Ω | Courants nuls en somme ; énergie fournie égale à la chaleur | `1e-8` ; `1e-9` |
+| Résistivités entre les points inscrits | Autres points des mêmes tables | 1 % |
+| Tension de fusion d'un contact, cuivre et argent | 0,43 et 0,37 V (Holm, de mémoire) | 0,02 V |
+| Barre d'inox dans la scène `circuit` | Chaleur reçue égale à celle qu'elle rayonne et cède à l'air | 3 % (mesuré : 1 560 K) |
+| Barre de plomb à sa place | Elle fond et coupe ; le cuivre tient | Exact |
+
+## Mélanges, corrosion et batteries
+
+Fiches [mélanges](../knowledge/physics/chemistry/mixtures.md), [corrosion](../knowledge/physics/chemistry/corrosion.md) et [oxydoréduction](../knowledge/physics/chemistry/redox.md) ; tests `crates/physics-chemistry/tests/{mixtures,salts,fires}.rs`, `apps/sandbox/src/scene.rs`, `apps/sandbox/src/scene/{beaker,pile,alkali}.rs`.
+
+| Cas | Référence | Tolérance |
+| --- | --- | --- |
+| pKa acétique, ammonium, carbonique (deux) | 4,76 ; 9,25 ; 6,35 ; 10,33 | 0,01 à 0,02 |
+| Solubilité du chlorure d'argent, de la calcite | 9,75 ; 8,48 | 0,02 ; 0,2 (les tables NBS donnent 8,30 pour la calcite) |
+| Acide fort dans la soude, six points | Solution exacte en `asinh` | `1e-6` en pH |
+| Acide acétique, tampon, ammoniaque à 0,1 mol/L | pH 2,88 ; 4,76 ; 11,12 | 0,01 à 0,02 |
+| Craie dans le vinaigre | Bilans du carbone et de la charge | `1e-9` mol |
+| Élément au plomb ; lithium-fer-phosphate | 2,04 V ; 3,32 V | 0,01 V |
+| Aluminothermie | 851,5 kJ | 0,1 kJ |
+| Acier en C5, 10 et 50 ans, 130 µm la première année | 433 et 1 112 µm (loi ISO 9224) | 1 µm |
+| Sodium de 8 cm dans 40 cm d'eau à 20 °C, pendant 20 s | Au moins 90 g perdus, de 1 à 3 explosions ; au sec, moins de 1 % perdu | Mesuré : 1 explosion |
+| Zinc en grains dans un excès d'acide | Loi exacte des grains qui rapetissent, `r²` linéaire | 1 % à mi-temps |
+| Craie en poudre dans le vinaigre | Même équilibre que le mélange immédiat | `1e-6` en pH |
+| Métaux qui brûlent en bloc | Lithium, sodium et magnésium seulement | Exact |
+| Cube de magnésium de 6 cm et cube d'acier, 10 s de chalumeau | Le magnésium perd plus de la moitié de sa masse, l'acier rien | Mesuré : reste 0,16 kg sur 0,38 |
+| Acier dans la mer, 25 ans | 0,90 mm (EN 1993-5) | Exact |
+| 21 produits de solubilité | OpenStax, annexe J (sulfate de baryum écarté : 2,3e-8 contre 1,1e-10 dans les tables NBS) | Facteur 100 |
+| Chaleur de dissolution, soude et nitrate d'ammonium | −44,51 et +25,69 kJ/mol (tables NBS) | 0,05 kJ/mol |
+| Toutes les paires de 101 composés neutres | Atomes et charge conservés | `1e-9` mol |
+| Grain de magnésium de 120 µm | 16,8 ms mesurés | Facteur 2 (calculé : 29,6) |
+| Poudres de 20 µm | Toutes brûlent sauf le cuivre ; aucun bloc de fer ou d'aluminium | Exact |
+| Batterie au cobalt au four | Limite mesurée entre 145 et 155 °C | Moins de 15 K à 145, plus de 100 K à 155 |
+| Batterie au phosphate au four | Moins de 50 K à 185 °C ; environ 150 K à 218 °C | 75 à 180 K à 218 °C (calculé : 96) |
+| Usure du lithium-fer-phosphate | Loi en `Ah^0,55` | `1e-9` |
+| 100 g de sodium près de boîtes de 60 g | Poussées de plus de 2 cm | Mesuré : 1 à 38 cm |

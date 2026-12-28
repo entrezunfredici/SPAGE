@@ -16,6 +16,7 @@ physics-acoustics = { path = "../../crates/physics-acoustics" }
 physics-coupling = { path = "../../crates/physics-coupling" }
 physics-fluids = { path = "../../crates/physics-fluids" }
 physics-chemistry.workspace = true
+physics-electromagnetism = { path = "../../crates/physics-electromagnetism" }
 physics-thermal = { path = "../../crates/physics-thermal" }
 glam.workspace = true
 wgpu = "30"

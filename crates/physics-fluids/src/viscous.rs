@@ -24,7 +24,7 @@ const BLOCK: usize = 4;
 const MOST_BLOCKS: usize = 64;
 
 /// Lignes à partir desquelles un produit par la matrice est réparti sur les fils.
-const LONG: usize = 16 * 1024;
+const LONG: usize = 3000;
 
 /// Vitesses du liquide aux faces, et de translation et rotation des corps ; ou les
 /// efforts qui leur correspondent.
@@ -346,7 +346,7 @@ impl<'a> Viscous<'a> {
                 }
             }
         }
-        self.sweeps = Sweeps::default();
+        self.sweeps = Sweeps::new(self.free.len());
         for &(axis, i) in &self.free {
             let row = self.matrix.row(axis * n + i).iter();
             let others = row.map(|&(j, value)| (rank[j as usize], value));
@@ -582,7 +582,8 @@ impl<'a> Viscous<'a> {
     }
 
     fn smooth(&self, residual: &Flat, z: &mut Flat, moves: &mut [f64]) {
-        self.sweeps.apply(&residual.faces, &mut z.faces);
+        self.sweeps
+            .apply(self.compute, &residual.faces, &mut z.faces);
         moves.fill(0.0);
         for (site, r) in self.sites.iter().zip(&residual.faces) {
             Blocks::gather(moves, site, *r);

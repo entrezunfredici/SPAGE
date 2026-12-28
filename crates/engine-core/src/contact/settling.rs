@@ -174,7 +174,7 @@ pub(super) fn settle(
                     (at_end[a].0, at_end[b].0),
                     found.normal,
                 );
-                c.parts = (p.part, q.part);
+                c.touch(solids, (p.part, q.part));
                 // Vitesse normale qui amène ce point au contact en fin de pas.
                 let normal_speed = c.relative(solids).dot(c.normal);
                 c.target = (normal_speed - point.gap.min(0.0) / span).min(0.0);

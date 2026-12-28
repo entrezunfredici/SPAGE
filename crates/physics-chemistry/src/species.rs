@@ -1,6 +1,6 @@
 //! Gaz parfaits, avec les polynômes NASA de leurs propriétés thermodynamiques.
 
-use crate::GAS_CONSTANT;
+use crate::{GAS_CONSTANT, oxidation};
 
 /// Élément chimique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,11 +13,60 @@ pub enum Element {
     Oxygen,
     /// Azote.
     Nitrogen,
+    /// Lithium.
+    Lithium,
+    /// Sodium.
+    Sodium,
+    /// Magnésium.
+    Magnesium,
+    /// Aluminium.
+    Aluminium,
+    /// Chlore.
+    Chlorine,
+    /// Manganèse.
+    Manganese,
+    /// Fer.
+    Iron,
+    /// Cuivre.
+    Copper,
+    /// Zinc.
+    Zinc,
+    /// Argent.
+    Silver,
+    /// Phosphore.
+    Phosphorus,
+    /// Soufre.
+    Sulfur,
+    /// Calcium.
+    Calcium,
+    /// Plomb.
+    Lead,
+    /// Potassium.
+    Potassium,
+    /// Baryum.
+    Barium,
+    /// Nickel.
+    Nickel,
+    /// Cobalt.
+    Cobalt,
+    /// Étain.
+    Tin,
+    /// Cadmium.
+    Cadmium,
+    /// Chrome.
+    Chromium,
+    /// Fluor.
+    Fluorine,
+    /// Brome.
+    Bromine,
+    /// Iode.
+    Iodine,
 }
 
 impl Element {
-    /// Tous, dans l'ordre des tableaux.
-    pub(crate) const ALL: [Self; 4] = [Self::Carbon, Self::Hydrogen, Self::Oxygen, Self::Nitrogen];
+    /// Ceux des gaz, dans l'ordre de leurs tableaux.
+    pub(crate) const GASES: [Self; 4] =
+        [Self::Carbon, Self::Hydrogen, Self::Oxygen, Self::Nitrogen];
 
     /// Masse molaire, en kg/mol (masses atomiques abrégées de l'IUPAC).
     pub fn molar_mass(self) -> f64 {
@@ -26,6 +75,30 @@ impl Element {
             Self::Hydrogen => 1.008e-3,
             Self::Oxygen => 15.999e-3,
             Self::Nitrogen => 14.007e-3,
+            Self::Lithium => 6.94e-3,
+            Self::Sodium => 22.990e-3,
+            Self::Magnesium => 24.305e-3,
+            Self::Aluminium => 26.982e-3,
+            Self::Chlorine => 35.45e-3,
+            Self::Manganese => 54.938e-3,
+            Self::Iron => 55.845e-3,
+            Self::Copper => 63.546e-3,
+            Self::Zinc => 65.38e-3,
+            Self::Silver => 107.87e-3,
+            Self::Phosphorus => 30.974e-3,
+            Self::Sulfur => 32.06e-3,
+            Self::Calcium => 40.078e-3,
+            Self::Lead => 207.2e-3,
+            Self::Potassium => 39.098e-3,
+            Self::Barium => 137.33e-3,
+            Self::Nickel => 58.693e-3,
+            Self::Cobalt => 58.933e-3,
+            Self::Tin => 118.71e-3,
+            Self::Cadmium => 112.41e-3,
+            Self::Chromium => 51.996e-3,
+            Self::Fluorine => 18.998e-3,
+            Self::Bromine => 79.904e-3,
+            Self::Iodine => 126.90e-3,
         }
     }
 }
@@ -35,7 +108,7 @@ impl Element {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Species {
     name: &'static str,
-    /// Nombre d'atomes, dans l'ordre d'[`Element::ALL`].
+    /// Nombre d'atomes, dans l'ordre d'[`Element::GASES`].
     atoms: [u32; 4],
     /// Températures basse, de raccord et haute (K).
     range: [f64; 3],
@@ -431,12 +504,18 @@ impl Species {
 
     /// Nombre d'atomes de l'élément dans une molécule.
     pub fn atoms(&self, element: Element) -> u32 {
-        self.atoms[element as usize]
+        self.atoms.get(element as usize).copied().unwrap_or(0)
+    }
+
+    /// Nombre d'oxydation moyen de l'élément ; voir [`crate::Compound::oxidation_number`].
+    pub fn oxidation_number(&self, element: Element) -> Option<f64> {
+        let atoms: Vec<_> = Element::GASES.into_iter().zip(self.atoms).collect();
+        oxidation::number(&atoms, 0, element)
     }
 
     /// Masse molaire, en kg/mol.
     pub fn molar_mass(&self) -> f64 {
-        (Element::ALL.iter().zip(self.atoms))
+        (Element::GASES.iter().zip(self.atoms))
             .map(|(e, n)| f64::from(n) * e.molar_mass())
             .sum()
     }

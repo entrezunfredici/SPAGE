@@ -146,6 +146,8 @@ impl FreeSurfaceFlow {
                         *u += share * (velocity[a] - *u);
                     }
                 }
+                // Le débit change d'un coup : le pas suivant ne se déduit plus du dernier.
+                state.disturbed = true;
                 left -= added * open * cell;
             }
             match self.grid.neighbor(i, up, sense > 0.0) {

@@ -13,6 +13,7 @@ use engine_core::{DQuat, DVec3};
 use physics_structures::{Fixing, Material};
 
 use crate::build::{Brush, FORMS, Form, MAX_SIDES, MIN_SIDES};
+use crate::objects::Gadget;
 use crate::outline::Outline;
 use crate::replay::Recording;
 use crate::scene::Kind;
@@ -21,6 +22,11 @@ use crate::settings::Precision;
 
 /// Dossier des sauvegardes, relatif au dossier de lancement.
 pub const FOLDER: &str = "sauvegardes";
+
+/// Dossier des objets du joueur, relatif au dossier de lancement.
+pub const OBJECTS: &str = "objets";
+/// Extension de leurs fichiers.
+const OBJECT: &str = "spo";
 
 const SCENARIO: &str = "SPAGE SCENARIO 1";
 
@@ -80,10 +86,17 @@ pub enum Op {
     },
     /// Boule lancée.
     Ball { position: DVec3, velocity: DVec3 },
-    /// Pièce chauffée au chalumeau, par son rang.
-    Torch(usize),
+    /// Pièce chauffée au chalumeau, par son rang, et l'endroit visé : point et normale.
+    Torch(usize, Option<(DVec3, DVec3)>),
     /// Nuage qui explose.
     Burst(DVec3),
+    /// Moteur posé, inversé ou retiré sur la pièce de ce rang.
+    Motor(usize),
+    /// Contenu du volume fermé autour de ce point : eau (m³), surpression (Pa) et
+    /// température (K).
+    Fill(DVec3, [f64; 3]),
+    /// Brûleur sous la première pièce, et démarreur sur la seconde.
+    Engine(usize, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +140,181 @@ fn form_of(text: &str) -> Option<(Form, Outline)> {
     ((form == Form::Custom) == outline.is_some()).then(|| (form, outline.unwrap_or_default()))
 }
 
+fn unreadable(line: &str) -> String {
+    format!("ligne illisible : {line}")
+}
+
+impl Op {
+    /// Une ligne, fin comprise.
+    pub fn line(&self) -> String {
+        match self {
+            Op::Place {
+                brush,
+                position,
+                fixings,
+            } => format!(
+                "pose\t{}\t{}\t{}\t{}\t{}\n",
+                form_text(brush),
+                brush.material.name,
+                fixings.text(),
+                brush.sides,
+                numbers(&[
+                    position.x,
+                    position.y,
+                    position.z,
+                    brush.size.x,
+                    brush.size.y,
+                    brush.size.z,
+                    brush.angles.x,
+                    brush.angles.y,
+                    brush.angles.z,
+                ]),
+            ),
+            Op::Remove(rank) => format!("retrait\t{rank}\n"),
+            Op::Drill {
+                brush,
+                rank,
+                position: at,
+                turn: q,
+            } => format!(
+                "trou\t{}\t{}\t{rank}\t{}\n",
+                form_text(brush),
+                brush.sides,
+                numbers(&[
+                    at.x,
+                    at.y,
+                    at.z,
+                    q.x,
+                    q.y,
+                    q.z,
+                    q.w,
+                    brush.size.x,
+                    brush.size.y,
+                    brush.size.z,
+                ]),
+            ),
+            Op::Torch(rank, None) => format!("chalumeau\t{rank}\n"),
+            Op::Torch(rank, Some((x, n))) => format!(
+                "chalumeau\t{rank}\t{}\n",
+                numbers(&[x.x, x.y, x.z, n.x, n.y, n.z])
+            ),
+            Op::Motor(rank) => format!("moteur\t{rank}\n"),
+            Op::Burst(center) => {
+                format!("explosion\t{}\n", numbers(&[center.x, center.y, center.z]))
+            }
+            Op::Ball { position, velocity } => format!(
+                "boule\t{}\n",
+                numbers(&[
+                    position.x, position.y, position.z, velocity.x, velocity.y, velocity.z
+                ])
+            ),
+            Op::Fill(at, [water, over, warm]) => format!(
+                "contenu\t{}\n",
+                numbers(&[at.x, at.y, at.z, *water, *over, *warm])
+            ),
+            Op::Engine(floor, shaft) => format!("machine\t{floor}\t{shaft}\n"),
+        }
+    }
+
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let bad = || unreadable(line);
+        let values = |from: usize, count: usize| -> Result<Vec<f64>, String> {
+            let part = fields.get(from..).filter(|part| part.len() == count);
+            part.ok_or_else(bad)?
+                .iter()
+                .map(|f| f.parse::<f64>().ok().filter(|v| v.is_finite()))
+                .collect::<Option<_>>()
+                .ok_or_else(bad)
+        };
+        let word = |index: usize| fields.get(index).copied().ok_or_else(bad);
+        Ok(match fields[0] {
+            "pose" => {
+                let v = values(5, 9)?;
+                let (form, outline) = form_of(word(1)?).ok_or_else(bad)?;
+                let brush = Brush {
+                    form,
+                    outline,
+                    material: Material::named(word(2)?).ok_or_else(bad)?,
+                    sides: sides(word(4)?).ok_or_else(bad)?,
+                    size: DVec3::new(v[3], v[4], v[5]),
+                    angles: DVec3::new(v[6], v[7], v[8]),
+                    snap: false,
+                    magnet: false,
+                };
+                Op::Place {
+                    brush,
+                    position: DVec3::new(v[0], v[1], v[2]),
+                    fixings: Fixings::parse(word(3)?).ok_or_else(bad)?,
+                }
+            }
+            "trou" => {
+                let v = values(4, 10)?;
+                let (form, outline) = form_of(word(1)?).ok_or_else(bad)?;
+                let turn = DQuat::from_xyzw(v[3], v[4], v[5], v[6]);
+                if !turn.is_normalized() {
+                    return Err(bad());
+                }
+                Op::Drill {
+                    brush: Brush {
+                        form,
+                        outline,
+                        sides: sides(word(2)?).ok_or_else(bad)?,
+                        size: DVec3::new(v[7], v[8], v[9]),
+                        ..Brush::default()
+                    },
+                    rank: word(3)?.parse().map_err(|_| bad())?,
+                    position: DVec3::new(v[0], v[1], v[2]),
+                    turn,
+                }
+            }
+            "retrait" => {
+                let rank = word(1)?.parse().map_err(|_| bad())?;
+                Op::Remove(rank)
+            }
+            "chalumeau" => {
+                let rank = word(1)?.parse().map_err(|_| bad())?;
+                // Les anciens fichiers ne disent pas où.
+                let spot = if word(2).is_ok() {
+                    let v = values(2, 6)?;
+                    Some((DVec3::new(v[0], v[1], v[2]), DVec3::new(v[3], v[4], v[5])))
+                } else {
+                    None
+                };
+                Op::Torch(rank, spot)
+            }
+            "moteur" => {
+                let rank = word(1)?.parse().map_err(|_| bad())?;
+                Op::Motor(rank)
+            }
+            "explosion" => {
+                let v = values(1, 3)?;
+                Op::Burst(DVec3::new(v[0], v[1], v[2]))
+            }
+            "boule" => {
+                let v = values(1, 6)?;
+                Op::Ball {
+                    position: DVec3::new(v[0], v[1], v[2]),
+                    velocity: DVec3::new(v[3], v[4], v[5]),
+                }
+            }
+            "contenu" => {
+                let v = values(1, 6)?;
+                let positive = v[3] >= 0.0 && v[5] >= 0.0;
+                if !positive {
+                    return Err(bad());
+                }
+                Op::Fill(DVec3::new(v[0], v[1], v[2]), [v[3], v[4], v[5]])
+            }
+            "machine" => {
+                let rank = |index| word(index)?.parse().map_err(|_| bad());
+                Op::Engine(rank(1)?, rank(2)?)
+            }
+            _ => return Err(bad()),
+        })
+    }
+}
+
 impl Scenario {
     pub fn text(&self) -> String {
         let mut text = format!(
@@ -135,63 +323,7 @@ impl Scenario {
             self.precision.level()
         );
         for op in &self.ops {
-            text += &match op {
-                Op::Place {
-                    brush,
-                    position,
-                    fixings,
-                } => format!(
-                    "pose\t{}\t{}\t{}\t{}\t{}\n",
-                    form_text(brush),
-                    brush.material.name,
-                    fixings.text(),
-                    brush.sides,
-                    numbers(&[
-                        position.x,
-                        position.y,
-                        position.z,
-                        brush.size.x,
-                        brush.size.y,
-                        brush.size.z,
-                        brush.angles.x,
-                        brush.angles.y,
-                        brush.angles.z,
-                    ]),
-                ),
-                Op::Remove(rank) => format!("retrait\t{rank}\n"),
-                Op::Drill {
-                    brush,
-                    rank,
-                    position: at,
-                    turn: q,
-                } => format!(
-                    "trou\t{}\t{}\t{rank}\t{}\n",
-                    form_text(brush),
-                    brush.sides,
-                    numbers(&[
-                        at.x,
-                        at.y,
-                        at.z,
-                        q.x,
-                        q.y,
-                        q.z,
-                        q.w,
-                        brush.size.x,
-                        brush.size.y,
-                        brush.size.z,
-                    ]),
-                ),
-                Op::Torch(rank) => format!("chalumeau\t{rank}\n"),
-                Op::Burst(center) => {
-                    format!("explosion\t{}\n", numbers(&[center.x, center.y, center.z]))
-                }
-                Op::Ball { position, velocity } => format!(
-                    "boule\t{}\n",
-                    numbers(&[
-                        position.x, position.y, position.z, velocity.x, velocity.y, velocity.z
-                    ])
-                ),
-            };
+            text += &op.line();
         }
         text
     }
@@ -207,86 +339,19 @@ impl Scenario {
             ops: Vec::new(),
         };
         for line in lines.filter(|line| !line.is_empty()) {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let bad = || format!("ligne illisible : {line}");
-            let values = |from: usize, count: usize| -> Result<Vec<f64>, String> {
-                let part = fields.get(from..).filter(|part| part.len() == count);
-                part.ok_or_else(bad)?
-                    .iter()
-                    .map(|f| f.parse::<f64>().ok().filter(|v| v.is_finite()))
-                    .collect::<Option<_>>()
-                    .ok_or_else(bad)
-            };
-            let word = |index: usize| fields.get(index).copied().ok_or_else(bad);
-            match fields[0] {
+            let (field, value) = line.split_once('\t').unwrap_or((line, ""));
+            let bad = || unreadable(line);
+            match field {
                 "scene" => {
                     found.kind = Kind::ALL
                         .into_iter()
-                        .find(|k| Ok(k.name()) == word(1))
+                        .find(|k| k.name() == value)
                         .ok_or_else(bad)?;
                 }
                 "precision" => {
-                    found.precision = Precision::new(word(1)?.parse().map_err(|_| bad())?);
+                    found.precision = Precision::new(value.parse().map_err(|_| bad())?);
                 }
-                "pose" => {
-                    let v = values(5, 9)?;
-                    let (form, outline) = form_of(word(1)?).ok_or_else(bad)?;
-                    let brush = Brush {
-                        form,
-                        outline,
-                        material: Material::named(word(2)?).ok_or_else(bad)?,
-                        sides: sides(word(4)?).ok_or_else(bad)?,
-                        size: DVec3::new(v[3], v[4], v[5]),
-                        angles: DVec3::new(v[6], v[7], v[8]),
-                        snap: false,
-                        magnet: false,
-                    };
-                    found.ops.push(Op::Place {
-                        brush,
-                        position: DVec3::new(v[0], v[1], v[2]),
-                        fixings: Fixings::parse(word(3)?).ok_or_else(bad)?,
-                    });
-                }
-                "trou" => {
-                    let v = values(4, 10)?;
-                    let (form, outline) = form_of(word(1)?).ok_or_else(bad)?;
-                    let turn = DQuat::from_xyzw(v[3], v[4], v[5], v[6]);
-                    if !turn.is_normalized() {
-                        return Err(bad());
-                    }
-                    found.ops.push(Op::Drill {
-                        brush: Brush {
-                            form,
-                            outline,
-                            sides: sides(word(2)?).ok_or_else(bad)?,
-                            size: DVec3::new(v[7], v[8], v[9]),
-                            ..Brush::default()
-                        },
-                        rank: word(3)?.parse().map_err(|_| bad())?,
-                        position: DVec3::new(v[0], v[1], v[2]),
-                        turn,
-                    });
-                }
-                "retrait" => {
-                    let rank = word(1)?.parse().map_err(|_| bad())?;
-                    found.ops.push(Op::Remove(rank));
-                }
-                "chalumeau" => {
-                    let rank = word(1)?.parse().map_err(|_| bad())?;
-                    found.ops.push(Op::Torch(rank));
-                }
-                "explosion" => {
-                    let v = values(1, 3)?;
-                    found.ops.push(Op::Burst(DVec3::new(v[0], v[1], v[2])));
-                }
-                "boule" => {
-                    let v = values(1, 6)?;
-                    found.ops.push(Op::Ball {
-                        position: DVec3::new(v[0], v[1], v[2]),
-                        velocity: DVec3::new(v[3], v[4], v[5]),
-                    });
-                }
-                _ => return Err(bad()),
+                _ => found.ops.push(Op::parse(line)?),
             }
         }
         Ok(found)
@@ -352,6 +417,43 @@ fn file_name(path: &Path) -> String {
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
+/// Écrit un objet du joueur ; retourne le nom du fichier.
+pub fn save_object(folder: &Path, gadget: &Gadget) -> io::Result<String> {
+    let stem = gadget.name.trim().to_lowercase().replace(' ', "-");
+    let (mut file, path) = create(folder, (&stem, OBJECT))?;
+    file.write_all(gadget.text().as_bytes())?;
+    Ok(file_name(&path))
+}
+
+/// Les objets du joueur et leurs fichiers, par nom. Un fichier illisible est sauté.
+pub fn objects(folder: &Path) -> Vec<(String, Gadget)> {
+    let mut found: Vec<(String, Gadget)> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.ok()?.file_name().into_string().ok()?;
+            let path = folder.join(&file);
+            if path.extension()? != OBJECT {
+                return None;
+            }
+            match Gadget::parse(&fs::read_to_string(path).ok()?) {
+                Ok(gadget) => Some((file, gadget)),
+                Err(error) => {
+                    eprintln!("{file} : {error}");
+                    None
+                }
+            }
+        })
+        .collect();
+    found.sort_by(|a, b| (&a.1.name, &a.0).cmp(&(&b.1.name, &b.0)));
+    found
+}
+
+/// Efface le fichier d'un objet du joueur.
+pub fn remove_object(folder: &Path, file: &str) -> io::Result<()> {
+    fs::remove_file(folder.join(file))
+}
+
 /// Écrit le scénario ; retourne le nom du fichier.
 pub fn save_scenario(folder: &Path, scenario: &Scenario) -> io::Result<String> {
     let (mut file, path) = create(folder, Saved::Scenario.name())?;
@@ -398,6 +500,26 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("spage-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         folder
+    }
+
+    #[test]
+    fn the_objects_of_the_player_are_kept_in_files() {
+        let folder = scratch("objets");
+        assert!(objects(&folder).is_empty());
+        let mut gadget = crate::objects::boiler().0;
+        gadget.name = crate::objects::clean("Ma chaudière n°1/../x");
+        assert_eq!(gadget.name, "MA CHAUDIERE N1X");
+        let first = save_object(&folder, &gadget).unwrap();
+        // Le même nom ne remplace rien.
+        let second = save_object(&folder, &gadget).unwrap();
+        assert_ne!(first, second);
+        fs::write(folder.join("abime.spo"), "nom\tX\nposer").unwrap();
+        let found = objects(&folder);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|(_, read)| read.text() == gadget.text()));
+        remove_object(&folder, &first).unwrap();
+        assert_eq!(objects(&folder)[0].0, second);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     fn bits(scene: &Scene) -> Vec<u64> {

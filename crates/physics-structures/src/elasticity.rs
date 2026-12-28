@@ -40,6 +40,7 @@ impl Material {
                 Family::Wood | Family::Stone => (1e-2, true),
                 Family::Alloy | Family::Metal | Family::Glass => (1e-3, true),
                 Family::Mineral => (5e-4, true),
+                Family::Plastic => (5e-2, true),
             },
         };
         Elasticity {
@@ -162,6 +163,9 @@ fn modulus(name: &str) -> (f64, f64, bool) {
         "FLUORITE" => guess(110.0, 0.28),
         "CALCITE" => guess(80.0, 0.3),
         "SEL GEMME" => guess(37.0, 0.25),
+        "BRONZE HUILE" => guess(60.0, 0.25),
+        "PTFE" => guess(0.5, 0.46),
+        "BATTERIE" => guess(1.5, 0.4),
         _ => guess(50.0, 0.3),
     }
 }
@@ -169,7 +173,7 @@ fn modulus(name: &str) -> (f64, f64, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MATERIALS;
+    use crate::{Family, MATERIALS};
 
     #[test]
     fn every_material_has_a_possible_elasticity() {
@@ -182,12 +186,21 @@ mod tests {
                 "{}",
                 material.name
             );
-            assert!(e.young > 1e9 && e.young < 2e12, "{}", material.name);
+            // Un plastique est bien plus souple qu'un métal ou qu'une pierre.
+            let (softest, slowest) = match material.family {
+                Family::Plastic => (1e8, 200.0),
+                _ => (1e9, 700.0),
+            };
+            assert!(e.young > softest && e.young < 2e12, "{}", material.name);
             assert!(e.poisson >= 0.0 && e.poisson < 0.5, "{}", material.name);
             assert!(e.loss > 0.0 && e.loss < 0.1, "{}", material.name);
-            // Vitesse des ondes d'une barre : entre le plomb et le diamant.
+            // Vitesse des ondes d'une barre : entre le plomb et le diamant, hors plastiques.
             let speed = (e.young / material.density).sqrt();
-            assert!((700.0..19e3).contains(&speed), "{} {speed}", material.name);
+            assert!(
+                (slowest..19e3).contains(&speed),
+                "{} {speed}",
+                material.name
+            );
         }
     }
 }

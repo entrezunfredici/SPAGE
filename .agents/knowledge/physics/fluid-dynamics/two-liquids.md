@@ -23,11 +23,13 @@ Le [liquide à surface libre](free-surface.md) porte une part `s` de léger (ent
 
 **Versement** (`add_liquid`). Le volume remplit la maille visée, puis celles au-dessus. Son élan se partage aux faces selon les masses, sa chaleur dans la maille. Une boîte pleine à 95 % refuse le reste. `draw_heat` prend de la chaleur à la surface.
 
+Verser change la vitesse d'un coup, comme un choc : avant le pas suivant, une projection sans durée la remet à divergence nulle, et le pas se choisit sans tenir compte du précédent. Sans elle, une goutte rapide rendait ce pas négatif (`Diverged`) ou accélérait l'eau voisine.
+
 ## Dans le bac à sable
 
 - `petrole` : 27 cm de brut sur 45 cm d'eau. La nappe en feu monte avec le niveau. Le pétrole brûlé n'est pas retiré du bassin (environ 2 mm par minute).
 - L'eau versée entre dans `eau`, `ebullition` et `petrole`. Un bassin plein déborde par le côté le plus proche.
-- Sur la lave et l'aluminium, elle s'étale, part en vapeur et prend `2,59 MJ/kg` à la surface, sans explosion de vapeur. La lave ralentit alors le jeu : 4 s simulées en 8 s.
+- Sur la lave et l'aluminium, elle s'étale, part en vapeur et prend `2,59 MJ/kg` à la surface, sans explosion de vapeur. La lave ralentit alors le jeu : 4 s simulées en 5,4 s (4,4 s sans eau), juste après l'effondrement de départ.
 - Au sol, il n'y a que de l'eau : le pétrole ne déborde pas, c'est de l'eau qui sort.
 
 ## Cas de référence

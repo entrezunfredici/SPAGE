@@ -218,7 +218,7 @@ impl Burning {
         warmth: &Warmth,
         carrier: &Faces,
         density: &[f64],
-        mix: impl Fn(usize, usize, usize) -> f64 + Sync,
+        mixing: &Faces,
         loss: impl Fn(usize) -> f64 + Sync,
         dt: f64,
         [first, previous]: [f64; 2],
@@ -232,7 +232,8 @@ impl Burning {
                     let h = grid.spacing[a];
                     for high in [false, true] {
                         if let Some(j) = grid.neighbor(i, a, high) {
-                            rate += mix(a, i, j) * (share(j) - share(i)) / (h * h);
+                            let face = if high { j } else { i };
+                            rate += mixing[a][face] * (share(j) - share(i)) / (h * h);
                         }
                     }
                 }

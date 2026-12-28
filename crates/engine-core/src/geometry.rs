@@ -409,6 +409,8 @@ fn epa(support: &impl Fn(DVec3) -> DVec3, simplex: Vec<DVec3>, size: f64) -> (DV
         .collect();
 
     let mut best = (DVec3::Z, 0.0);
+    // Plus petite profondeur sûre : écarter d'autant sépare vraiment les formes.
+    let mut safe = (DVec3::Z, f64::INFINITY);
     for _ in 0..ITERATIONS {
         let Some(nearest) = faces
             .iter()
@@ -420,6 +422,10 @@ fn epa(support: &impl Fn(DVec3) -> DVec3, simplex: Vec<DVec3>, size: f64) -> (DV
         };
         best = (nearest.normal, nearest.distance.max(0.0));
         let next = support(nearest.normal);
+        let reach = nearest.normal.dot(next);
+        if reach < safe.1 {
+            safe = (nearest.normal, reach.max(0.0));
+        }
         if nearest.normal.dot(next) - nearest.distance <= 1e-10 * size {
             break;
         }
@@ -448,6 +454,12 @@ fn epa(support: &impl Fn(DVec3) -> DVec3, simplex: Vec<DVec3>, size: f64) -> (DV
         }
         for (a, b) in horizon {
             faces.push(face(&points, [a, b, added]));
+        }
+        // Un polyèdre fermé a au plus 2n - 4 faces (Euler). Au-delà, l'arrondi
+        // entre faces presque coplanaires a mal refermé le trou : les faces en
+        // double doubleraient à chaque tour, sans fin.
+        if faces.len() > 2 * points.len() {
+            return safe;
         }
     }
     best
@@ -552,6 +564,48 @@ mod tests {
             state ^= state >> 7;
             state ^= state << 17;
             (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0
+        }
+    }
+
+    /// Un axe rond à peine enfoncé dans un morceau du bord de son trou, presque
+    /// parfaitement aligné : les faces presque coplanaires ouvrent le polyèdre une fois sur
+    /// cent, et sans garde-fou leur nombre double à chaque tour.
+    #[test]
+    fn an_axle_in_its_hole_does_not_run_away() {
+        const SIDES: f64 = 8.0;
+        let mut noise = noise();
+        let step = std::f64::consts::TAU / SIDES;
+        let ring =
+            |i: f64, far: f64| DVec3::new(far * (i * step).cos(), 0.0, far * (i * step).sin());
+        let axle = Cylinder::new(0.05, 0.04).unwrap();
+        let mut tilt = [0.0; 3];
+        for _ in 0..20_000 {
+            let i = ((0.5 + 0.5 * noise()) * SIDES).floor();
+            // Deux coins du trou, et un point dans la matière.
+            let inner = 0.040_25 / (0.5 * step).cos();
+            let points = [ring(i, inner), ring(i + 1.0, inner), ring(i + 0.5, 0.055)];
+            let points = points.map(|p| [-0.045, 0.045].map(|y| p.with_y(y)));
+            let hull = ConvexHull::new(points.concat()).unwrap();
+            let depth = 6e-4 * noise().abs();
+            let push = ring(i + noise().abs(), depth) + DVec3::Y * 5e-11 * noise();
+            tilt.fill_with(|| 5e-12 * noise());
+            let corner = Piece {
+                rotation: DQuat::from_xyzw(tilt[0], tilt[1], tilt[2], 1.0),
+                ..piece(&hull, hull.center_offset() - push)
+            };
+            let axle = Piece {
+                rotation: DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2),
+                ..piece(&axle, DVec3::ZERO)
+            };
+            let gap = gap(corner, axle).unwrap();
+            // Reculer de cet écart le long de la normale sépare vraiment.
+            assert!(gap.distance > -6e-4, "{}", gap.distance);
+            let apart = along(corner, axle, gap.normal);
+            assert!(
+                (apart - gap.distance).abs() < 1e-6,
+                "{apart} {}",
+                gap.distance
+            );
         }
     }
 

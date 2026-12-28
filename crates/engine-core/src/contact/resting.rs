@@ -86,10 +86,10 @@ pub(super) fn rest(
                 c.restitution = restitution;
                 c.target = 0.0;
             }
+            c.touch(solids, (p.part, q.part));
             if let Some((push, drag)) = recall(previous, &key, &c, (p, q)) {
                 (c.push, c.drag) = (push, drag);
             }
-            c.parts = (p.part, q.part);
             constraints.push(c);
             owners.push(key);
         }

@@ -31,7 +31,7 @@ impl Reaction {
             }
             terms.push((species, n));
         }
-        for element in Element::ALL {
+        for element in Element::GASES {
             let count = |(s, n): &(Species, f64)| f64::from(s.atoms(element)) * n;
             let size: f64 = terms.iter().map(|t| count(t).abs()).sum();
             if terms.iter().map(count).sum::<f64>().abs() > 1e-9 * size {
@@ -44,7 +44,7 @@ impl Reaction {
     /// Combustion complète d'une mole de `fuel`, fait de carbone, d'hydrogène et d'oxygène,
     /// en dioxyde de carbone et en vapeur d'eau.
     pub fn combustion(fuel: Species) -> Result<Self, ChemistryError> {
-        let [c, h, o, n] = Element::ALL.map(|e| f64::from(fuel.atoms(e)));
+        let [c, h, o, n] = Element::GASES.map(|e| f64::from(fuel.atoms(e)));
         let oxygen = c + 0.25 * h - 0.5 * o;
         if n > 0.0 || oxygen <= 0.0 {
             return Err(ChemistryError::InvalidInput(

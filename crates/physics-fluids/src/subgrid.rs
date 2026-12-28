@@ -2,7 +2,7 @@
 
 use engine_core::Compute;
 
-use crate::{FluidError, flow::Faces, flow::beyond, grid::Links};
+use crate::{FluidError, flow::Faces, flow::beyond, gas::HEAVY, grid::Links};
 
 /// Viscosité turbulente `(C Δ)² |S|`, au centre des mailles.
 #[derive(Debug, Clone)]
@@ -43,7 +43,7 @@ impl Subgrid {
     pub(crate) fn update(&mut self, compute: &Compute, grid: &Links, velocity: &Faces, slip: bool) {
         shear_all(compute, grid, velocity, slip, &mut self.shears);
         let (area, shears) = (self.area, &self.shears);
-        compute.for_each_mut(&mut self.viscosity, |i, v| {
+        compute.for_each_mut_from(HEAVY, &mut self.viscosity, |i, v| {
             *v = area * strain(grid, velocity, shears, slip, i);
         });
     }
@@ -87,7 +87,7 @@ pub(crate) fn shear_all(
     for (axis, shears) in shears.iter_mut().enumerate() {
         let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
         shears.resize(grid.len(), 0.0);
-        compute.for_each_mut(shears, |i, s| {
+        compute.for_each_mut_from(HEAVY, shears, |i, s| {
             let at = grid.coordinates(i).map(|c| c as isize);
             *s = shear(grid, velocity, slip, a, b, at);
         });

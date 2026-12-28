@@ -236,6 +236,12 @@ pub trait Shape: Debug + Send + Sync {
         self.mass_properties().map(|properties| properties.volume)
     }
 
+    /// Frottement propre de cette pièce d'un assemblage, s'il remplace celui du corps
+    /// ([`Oriented::with_friction`]).
+    fn friction(&self) -> Option<f64> {
+        None
+    }
+
     /// Sommets du cœur les plus avancés dans cette direction : une face, une
     /// arête ou un point. Sert à trouver les points de contact.
     fn feature(&self, direction: DVec3) -> Vec<DVec3> {
@@ -684,6 +690,7 @@ impl Shape for Compound {
 pub struct Oriented {
     shape: Arc<dyn Shape>,
     rotation: DQuat,
+    friction: Option<f64>,
 }
 
 impl Oriented {
@@ -700,11 +707,26 @@ impl Oriented {
         Ok(Self {
             shape,
             rotation: rotation.normalize(),
+            friction: None,
         })
+    }
+
+    /// Coefficient de frottement de cette pièce, à la place de celui du corps qui la porte :
+    /// un axe glissant tient à une roue qui accroche.
+    pub fn with_friction(mut self, friction: f64) -> Result<Self, SimulationError> {
+        if !(friction.is_finite() && friction >= 0.0) {
+            return Err(SimulationError::InvalidParameter("frottement", friction));
+        }
+        self.friction = Some(friction);
+        Ok(self)
     }
 }
 
 impl Shape for Oriented {
+    fn friction(&self) -> Option<f64> {
+        self.friction
+    }
+
     /// Seulement si la rotation est l'identité : une pièce tournée n'a pas de
     /// description par dimensions seules.
     fn primitive(&self) -> Option<Primitive> {

@@ -99,8 +99,8 @@ pub(crate) struct State {
     pub(crate) warmth: Option<Warmth>,
     /// Second liquide, qui flotte ; jamais avec `warmth`.
     pub(crate) light: Option<Light>,
-    /// Vrai si l'appelant a changé un corps depuis le dernier pas.
-    disturbed: bool,
+    /// Vrai si l'appelant a changé un corps ou versé du liquide depuis le dernier pas.
+    pub(crate) disturbed: bool,
 }
 
 impl FreeSurfaceFlow {

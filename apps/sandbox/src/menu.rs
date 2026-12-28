@@ -11,6 +11,8 @@ pub enum Page {
     Settings,
     /// Liste des sauvegardes à ouvrir.
     Files,
+    /// Inventaire d'objets.
+    Objects,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,7 @@ pub enum Choice {
     Stress,
     Magnet,
     Eco,
+    Heat,
     Live,
     Sound,
     SaveScenario,
@@ -34,6 +37,10 @@ pub enum Choice {
     Browse,
     /// La sauvegarde de ce rang.
     File(usize),
+    /// Faire un objet de la construction visée.
+    Capture,
+    /// L'objet de ce rang.
+    Object(usize),
     Back,
     Resume,
     Home,
@@ -53,6 +60,8 @@ pub enum Outcome {
     Precision,
     /// Le mode éco a changé : l'appliquer à la scène.
     Eco,
+    /// La vitesse de chauffe a changé : l'appliquer à la scène.
+    Heat,
     SaveScenario,
     SaveReplay,
     Browse,
@@ -60,6 +69,11 @@ pub enum Outcome {
     Settings,
     /// Ouvrir cette sauvegarde.
     Open(String),
+    Capture,
+    /// Prendre l'objet de ce rang.
+    Take(usize),
+    /// Effacer l'objet de ce rang.
+    Discard(usize),
     Back,
     Resume,
     Home,
@@ -70,6 +84,18 @@ pub enum Outcome {
 const HEADER: usize = 2;
 /// Sauvegardes proposées au plus : les plus récentes.
 const SHOWN: usize = 12;
+/// Objets montrés à la fois.
+const WINDOW: usize = 18;
+
+/// Une ligne de l'inventaire d'objets.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub family: &'static str,
+    pub name: String,
+    pub about: String,
+    /// Fait par le joueur, qui peut l'effacer.
+    pub own: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Menu {
@@ -80,6 +106,11 @@ pub struct Menu {
     /// Une partie est en cours ; sinon les paramètres s'ouvrent de l'accueil.
     playing: bool,
     files: Vec<String>,
+    objects: Vec<Item>,
+    /// Première entrée affichée d'une longue liste.
+    top: usize,
+    /// Objet à effacer si on le demande une seconde fois.
+    doomed: Option<usize>,
     /// Réponse à la dernière demande, affichée sous la liste.
     pub note: String,
 }
@@ -92,6 +123,9 @@ impl Menu {
             scene: Kind::Site,
             playing: true,
             files: Vec::new(),
+            objects: Vec::new(),
+            top: 0,
+            doomed: None,
             note: String::new(),
         }
     }
@@ -115,6 +149,33 @@ impl Menu {
         }
     }
 
+    /// L'inventaire d'objets.
+    pub fn objects(objects: Vec<Item>) -> Self {
+        Self {
+            objects,
+            // Sur le premier objet : la première ligne enregistre.
+            selected: 1,
+            ..Self::new(Page::Objects)
+        }
+    }
+
+    /// Demande d'effacer l'objet sélectionné : faite deux fois, elle est exécutée.
+    pub fn discard(&mut self) -> Outcome {
+        let Choice::Object(rank) = self.choices()[self.selected] else {
+            return Outcome::Stay;
+        };
+        if !self.objects[rank].own {
+            self.note = "CET OBJET EST FOURNI: IL NE S EFFACE PAS".into();
+            return Outcome::Stay;
+        }
+        if self.doomed == Some(rank) {
+            return Outcome::Discard(rank);
+        }
+        self.doomed = Some(rank);
+        self.note = "SUPPR ENCORE POUR EFFACER CET OBJET POUR TOUJOURS".into();
+        Outcome::Stay
+    }
+
     fn choices(&self) -> Vec<Choice> {
         match self.page {
             Page::Home => vec![
@@ -132,6 +193,7 @@ impl Menu {
                 Choice::Help,
                 Choice::Stress,
                 Choice::Eco,
+                Choice::Heat,
                 Choice::Live,
                 Choice::Sound,
                 Choice::Magnet,
@@ -144,6 +206,7 @@ impl Menu {
                 Choice::Help,
                 Choice::Stress,
                 Choice::Eco,
+                Choice::Heat,
                 Choice::Live,
                 Choice::Sound,
                 Choice::Magnet,
@@ -159,22 +222,41 @@ impl Menu {
                 .map(Choice::File)
                 .chain([Choice::Back])
                 .collect(),
+            Page::Objects => [Choice::Capture]
+                .into_iter()
+                .chain((0..self.objects.len()).map(Choice::Object))
+                .chain([Choice::Resume])
+                .collect(),
         }
     }
 
     /// Entrée voisine, en boucle.
     pub fn move_by(&mut self, steps: i32) {
         let count = self.choices().len() as i32;
-        self.selected = (self.selected as i32 + steps).rem_euclid(count) as usize;
+        self.select((self.selected as i32 + steps).rem_euclid(count) as usize);
+        if self.page == Page::Objects {
+            // La fenêtre suit la sélection.
+            let least = (self.selected + 1).saturating_sub(WINDOW);
+            self.top = self.top.clamp(least, self.selected);
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        if index != self.selected && self.doomed.take().is_some() {
+            self.note.clear();
+        }
+        self.selected = index;
     }
 
     /// Sélectionne l'entrée écrite sur cette ligne, s'il y en a une.
     pub fn point(&mut self, line: usize) -> bool {
         let found = line
             .checked_sub(HEADER)
+            .filter(|&row| self.page != Page::Objects || row < WINDOW)
+            .map(|row| row + self.top)
             .filter(|&index| index < self.choices().len());
         if let Some(index) = found {
-            self.selected = index;
+            self.select(index);
         }
         found.is_some()
     }
@@ -229,6 +311,10 @@ impl Menu {
                 settings.eco = !settings.eco;
                 Outcome::Eco
             }
+            Choice::Heat => {
+                settings.true_heat = !settings.true_heat;
+                Outcome::Heat
+            }
             _ => Outcome::Stay,
         }
     }
@@ -242,6 +328,8 @@ impl Menu {
             Choice::Browse => Outcome::Browse,
             Choice::Settings => Outcome::Settings,
             Choice::File(rank) => Outcome::Open(self.files[rank].clone()),
+            Choice::Capture => Outcome::Capture,
+            Choice::Object(rank) => Outcome::Take(rank),
             Choice::Back => Outcome::Back,
             // Au bout du curseur, on repart du début.
             Choice::Precision if settings.precision.level() == Precision::LEVELS => {
@@ -265,6 +353,7 @@ impl Menu {
             | Choice::Stress
             | Choice::Magnet
             | Choice::Eco
+            | Choice::Heat
             | Choice::Live
             | Choice::Sound => self.adjust(1, settings),
             Choice::Resume => Outcome::Resume,
@@ -286,10 +375,17 @@ impl Menu {
             Page::Settings => format!("PARAMETRES - {}", settings.play.name()),
             Page::Files if self.files.is_empty() => "AUCUNE SAUVEGARDE".to_string(),
             Page::Files => "OUVRIR UNE SAUVEGARDE".to_string(),
+            Page::Objects => "INVENTAIRE D OBJETS".to_string(),
         };
         let yes = |value: bool| if value { "OUI" } else { "NON" };
         let mut lines = vec![title, String::new()];
-        for (index, choice) in self.choices().into_iter().enumerate() {
+        let shown = if self.page == Page::Objects {
+            WINDOW
+        } else {
+            usize::MAX
+        };
+        let choices = self.choices().into_iter().enumerate();
+        for (index, choice) in choices.skip(self.top).take(shown) {
             let text = match choice {
                 Choice::Start(play) => play.name().to_string(),
                 Choice::Scene => format!("SCENE: < {} >", self.scene.name().to_uppercase()),
@@ -318,6 +414,8 @@ impl Menu {
                 Choice::Magnet => format!("ATTRACTION DES PIECES: {}", yes(settings.magnet)),
                 Choice::Eco if self.lab(settings) => "MODE ECO: NON (AU JEU SEULEMENT)".to_string(),
                 Choice::Eco => format!("MODE ECO: {}", yes(settings.eco)),
+                Choice::Heat if settings.true_heat => "CHAUFFE DES PIECES: VITESSE REELLE".into(),
+                Choice::Heat => "CHAUFFE DES PIECES: ACCELEREE 30 FOIS".into(),
                 Choice::Live => format!("LUMIERE EN DIRECT: {}", yes(settings.live)),
                 Choice::Sound if settings.sound == 0 => "SON: COUPE".to_string(),
                 Choice::Sound => format!("SON: {}/{}", settings.sound, Settings::LOUDEST),
@@ -325,6 +423,11 @@ impl Menu {
                 Choice::SaveReplay => "SAUVEGARDER LE REPLAY".to_string(),
                 Choice::Browse => "OUVRIR UNE SAUVEGARDE".to_string(),
                 Choice::File(rank) => self.files[rank].to_uppercase(),
+                Choice::Capture => "ENREGISTRER LA CONSTRUCTION VISEE COMME OBJET".to_string(),
+                Choice::Object(rank) => {
+                    let item = &self.objects[rank];
+                    format!("{:<12}{}", item.family, item.name)
+                }
                 Choice::Back => "RETOUR".to_string(),
                 Choice::Resume => "REPRENDRE".to_string(),
                 Choice::Home => "MENU PRINCIPAL".to_string(),
@@ -361,6 +464,10 @@ impl Menu {
                 lines.push("UNE PIECE POSEE SE COLLE A SES VOISINES".into());
                 lines.push("ET S ALIGNE SUR LEURS BORDS   (E EN JEU)".into());
             }
+            Choice::Heat => {
+                lines.push("VITESSE REELLE: UNE PLAQUE EPAISSE MET DES MINUTES".into());
+                lines.push("A CHAUFFER, COMME EN VRAI".into());
+            }
             Choice::Live => {
                 lines.push("VRAIES OMBRES ET REFLETS, UN PEU DE GRAIN".into());
                 lines.push("DEMANDE BEAUCOUP A LA CARTE GRAPHIQUE".into());
@@ -371,6 +478,19 @@ impl Menu {
             Choice::Eco => {
                 lines.push("MOINS DE CALCUL POUR LES TAS DE DEBRIS".into());
                 lines.push("LES DEBRIS FINISSENT UN PEU AILLEURS".into());
+            }
+            Choice::Object(rank) => {
+                let item = &self.objects[rank];
+                lines.push(item.about.clone());
+                lines.push(if item.own {
+                    "ENTREE: LE PRENDRE EN MAIN   SUPPR: L EFFACER".into()
+                } else {
+                    "ENTREE: LE PRENDRE EN MAIN".into()
+                });
+            }
+            Choice::Capture => {
+                lines.push("LA PIECE VISEE ET TOUT CE QUI LA TOUCHE, DE PROCHE EN PROCHE".into());
+                lines.push("PIECES, TROUS, FIXATIONS, MOTEURS ET EAU ENFERMEE".into());
             }
             _ => {}
         }
@@ -426,6 +546,40 @@ mod tests {
             Menu::files(many).lines(&settings).len(),
             HEADER + (SHOWN + 1) + 3
         );
+    }
+
+    #[test]
+    fn the_inventory_takes_captures_scrolls_and_erases_only_when_asked_twice() {
+        let mut settings = Settings::default();
+        let item = |rank: usize| Item {
+            name: format!("OBJET {rank}"),
+            own: rank >= 30,
+            family: "MACHINES",
+            about: String::new(),
+        };
+        let mut menu = Menu::objects((0..32).map(item).collect());
+        assert_eq!(menu.activate(&mut settings), Outcome::Take(0));
+        // Fourni : il ne s'efface pas.
+        assert_eq!(menu.discard(), Outcome::Stay);
+        assert_eq!(menu.discard(), Outcome::Stay);
+        menu.move_by(-1);
+        assert_eq!(menu.activate(&mut settings), Outcome::Capture);
+        for rank in 0..32 {
+            menu.move_by(1);
+            assert_eq!(menu.activate(&mut settings), Outcome::Take(rank));
+            // L'objet choisi reste visible, et se clique où il est écrit.
+            let lines = menu.lines(&settings);
+            let name = format!("OBJET {rank}");
+            let line = lines.iter().position(|l| l.contains(&name)).unwrap();
+            assert!(lines[line].starts_with('>'), "{}", lines[line]);
+            assert!(menu.point(line));
+            assert_eq!(menu.activate(&mut settings), Outcome::Take(rank));
+        }
+        assert_eq!(menu.discard(), Outcome::Stay);
+        // Changer d'objet annule la demande.
+        menu.move_by(-1);
+        assert_eq!(menu.discard(), Outcome::Stay);
+        assert_eq!(menu.discard(), Outcome::Discard(30));
     }
 
     #[test]
@@ -487,7 +641,7 @@ mod tests {
     fn the_volume_stays_in_range_and_wraps_on_enter() {
         let mut settings = Settings::default();
         let mut menu = Menu::new(Page::Settings);
-        menu.move_by(7);
+        menu.move_by(8);
         for _ in 0..9 {
             menu.adjust(1, &mut settings);
         }

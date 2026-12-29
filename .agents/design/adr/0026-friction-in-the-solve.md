@@ -61,3 +61,11 @@ Implémentée dans `friction.rs` (`Solid::solve_friction`) et `solve.rs` (`Solid
 ## Boîte sans frottement sur une colonne
 
 Une boîte posée sans frottement (`μ = 0`) sur une colonne déformable finit par glisser et tomber (vers le pas 1000 à `h = 4 ms`, maillage de Kuhn) : sa vitesse latérale croît de façon exponentielle (1,8e-3, 4,3e-3, 1,6e-2, 5,3e-2 m/s aux pas 100, 200, 400, 600), le long de la diagonale `(−x, −y)`. Ce n'est pas un défaut du frottement : le décentrage incline la surface, le pavé glisse, et le décentrage augmente. La graine était la dérive latérale du maillage de Kuhn. Sur `TetMesh::symmetric_block`, la vitesse latérale au pas 50 est 160 fois plus faible (`4,8e-6` contre `7,7e-4 m/s`) et la boîte tient encore au pas 1000 (centre à `0,0967 / 0,0982` pour `0,1` au départ). La croissance exponentielle reste, ce qui est attendu : l'instabilité est physique et il subsiste une graine plus petite (échantillonnage des faces, intégration). Avec `μ = 0,5`, la boîte reste en place (sonde `probe_resting_box_settling`).
+
+## Recul du corps rigide (29 décembre 2026)
+
+Le frottement était résolu contre la vitesse **supposée** du corps dans le point fixe du couplage. Contre un solide raide, son sens s'inversait dès que cette vitesse franchissait celle du solide, et le point fixe sautait d'un côté à l'autre : le choc d'un bloc d'acier sur une barre d'acier échouait (`NotConverged("couplage rigide")`). C'est l'option 5, réduite à la part du corps rigide.
+
+- La vitesse de départ d'un contact est celle que le corps aurait sans frottement, sous les poussées du passage. L'opérateur `W` reçoit en plus la réponse du corps, `J / m + (I⁻¹ (r × J)) × r'`. Au point fixe, les équations sont les mêmes qu'avant.
+- Test : `a_steel_block_dropped_on_a_steel_bar_comes_to_rest_on_it`. Dans le balayage de 60 lancers de `a_brutal_impact_is_subdivided_instead_of_failing`, 1 lancer demande encore des demi-pas, au lieu de 7.
+- Essayés et retirés, car inutiles une fois le recul pris en compte : dérivée exacte du frottement et pas de Newton raccourcis (1 095 passes au lieu de 1 493 sur ce cas).

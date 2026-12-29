@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use engine_core::quantities::{Force, Time};
-use engine_core::{BodyId, BodyState, DMat3, DQuat, DVec3, ForceModel, Shape, SimulationError};
+use engine_core::{
+    BodyId, BodyState, DMat3, DQuat, DVec3, ForceModel, Primitive, Shape, SimulationError,
+};
 use physics_electromagnetism::{
     Bit, Couplings, MU_0, Magnetism, Slab, current_field, field_of, magnetize, pull,
 };
@@ -61,8 +63,15 @@ const PINCHING: f64 = 100.0;
 const EASED: f64 = 0.02;
 const SHIFTED: f64 = 1e-3;
 /// Part de son mouvement qu'un corps perdrait en un pas, au-delà de laquelle son freinage est
-/// calculé pour ses six mouvements à la fois.
+/// calculé pour ses six mouvements à la fois, et couples de corps au plus résolus ensemble.
 const STIFF: f64 = 0.2;
+const TOGETHER: usize = 4;
+/// Part du champ le plus fort sous laquelle un second aimant ne compte pas dans un métal agité.
+const FAINT: f64 = 0.1;
+/// Freinage (m/s²) trop faible pour être calculé, et masse volumique (kg/m³) la plus faible d'une
+/// pièce aimantée, celle de la ferrite.
+const NEGLIGIBLE: f64 = 0.1;
+const LIGHT: f64 = 4.8e3;
 /// Lignes de champ dessinées par aimant, leurs points, et l'écart entre deux (m).
 const LINES: usize = 9;
 const POINTS: usize = 36;
@@ -70,6 +79,8 @@ const STRIDE: f64 = 0.012;
 
 /// Une pièce, sa force (N) et le moment autour de son centre (N·m).
 type Push = (PartId, [DVec3; 2]);
+/// Force (N) et moment (N·m) autour de son centre que chaque métal reçoit de chaque aimant.
+type Born = BTreeMap<(PartId, PartId), [DVec3; 2]>;
 
 /// Ce qu'un corps mobile subit pendant le prochain pas.
 #[derive(Debug, Clone, Copy)]
@@ -147,11 +158,12 @@ struct Pinched {
     push: [DVec3; 2],
 }
 
-/// Les métaux qui freinent un corps, leur corps s'il est libre, et si ce freinage est raide.
+/// Un corps aimanté, et les métaux d'un autre corps qui le freinent ; aucun corps s'ils sont tenus.
+#[derive(Debug, Clone, PartialEq)]
 struct Brake {
-    metals: Vec<PartId>,
+    magnet: BodyId,
     other: Option<BodyId>,
-    strong: bool,
+    metals: Vec<PartId>,
 }
 
 /// Un corps libre : centre, orientation, masse (kg) et inverse de son inertie, dans son repère.
@@ -179,35 +191,34 @@ impl Motion {
     }
 }
 
-/// Ce que des métaux tenus opposent au mouvement d'un corps, et où il était alors.
+/// Ce que des métaux opposent aux mouvements d'un groupe de corps, et où ils étaient alors.
 struct Drag {
-    metals: Vec<PartId>,
-    /// Du corps, et de celui des métaux s'ils sont libres.
-    poses: [(DVec3, DQuat); 2],
-    matrix: [[f64; 6]; 6],
+    group: Vec<Brake>,
+    poses: Vec<(DVec3, DQuat)>,
+    /// Six lignes (force, moment) et six colonnes (vitesse, rotation) par couple de corps.
+    matrix: Vec<Vec<f64>>,
 }
 
 /// Résout `lines · x = right` par élimination, avec pivots.
-fn eliminate(mut lines: [[f64; 6]; 6], mut right: [f64; 6]) -> Option<[f64; 6]> {
-    for k in 0..6 {
-        let best = (k..6).max_by(|&i, &j| lines[i][k].abs().total_cmp(&lines[j][k].abs()))?;
+fn eliminate(mut lines: Vec<Vec<f64>>, mut right: Vec<f64>) -> Option<Vec<f64>> {
+    let n = right.len();
+    for k in 0..n {
+        let best = (k..n).max_by(|&i, &j| lines[i][k].abs().total_cmp(&lines[j][k].abs()))?;
         lines.swap(k, best);
         right.swap(k, best);
-        let top = lines[k];
+        let (above, below) = lines.split_at_mut(k + 1);
+        let top = &above[k];
         if top[k] == 0.0 {
             return None;
         }
-        for i in k + 1..6 {
-            let share = lines[i][k] / top[k];
-            lines[i]
-                .iter_mut()
-                .zip(top)
-                .for_each(|(a, b)| *a -= share * b);
-            right[i] -= share * right[k];
+        for (i, line) in below.iter_mut().enumerate() {
+            let share = line[k] / top[k];
+            (line.iter_mut().zip(top)).for_each(|(a, b)| *a -= share * b);
+            right[k + 1 + i] -= share * right[k];
         }
     }
-    for k in (0..6).rev() {
-        let sum: f64 = (k + 1..6).map(|j| lines[k][j] * right[j]).sum();
+    for k in (0..n).rev() {
+        let sum: f64 = (k + 1..n).map(|j| lines[k][j] * right[j]).sum();
         right[k] = (right[k] - sum) / lines[k][k];
     }
     right.iter().all(|x| x.is_finite()).then_some(right)
@@ -267,8 +278,8 @@ pub struct Magnetic {
     stirring: BTreeMap<PartId, (PartId, f64)>,
     /// Induction de chaque pièce dans les mailles de chaque métal.
     seen: BTreeMap<(PartId, PartId), Seen>,
-    /// Freinage de chaque corps que des métaux arrêteraient en quelques pas.
-    drags: BTreeMap<BodyId, Drag>,
+    /// Freinage de chaque groupe de corps que des métaux arrêteraient en quelques pas.
+    drags: Vec<Drag>,
     /// Conducteurs qui se poussent, et leur force et moment autour de leur centre.
     pinched: Vec<Pinched>,
     /// Aimants qui ont trop chauffé.
@@ -324,6 +335,12 @@ fn cuts(size: DVec3, source: DVec3, width: f64, marks: &[f64]) -> [Vec<f64>; 3] 
 }
 
 impl Magnetic {
+    /// Force magnétique (N) sur une pièce au dernier pas.
+    #[cfg(test)]
+    pub(super) fn force_on(&self, id: PartId) -> DVec3 {
+        self.forces.get(&id).copied().unwrap_or_default()
+    }
+
     /// Retient l'aimantation présente des pièces attirées.
     fn remember(&mut self) {
         for (id, piece) in self.pieces.iter().filter(|(_, p)| p.remanence.is_none()) {
@@ -560,43 +577,55 @@ impl Scene {
         self.pinch();
         self.look();
         let stiff = self.stiff(&shares);
-        for id in stiff.values().flat_map(|brake| &brake.metals) {
+        for id in stiff.iter().flatten().flat_map(|brake| &brake.metals) {
             softened.insert(*id, 1.0);
         }
-        let (mut pushes, mut stirred) = self.pushes(&softened);
+        let (mut pushes, mut stirred, born) = self.pushes(&softened);
         let mut slowed: BTreeMap<BodyId, [DVec3; 2]> = BTreeMap::new();
-        for (body, brake) in &stiff {
-            let Some((change, kept)) = self.slow_down(*body, brake, &stirred) else {
+        let mut drags = Vec::new();
+        for group in &stiff {
+            let Some(changes) = self.slow_down(group, &born, &mut drags) else {
                 continue;
             };
-            slowed.insert(*body, change);
-            for id in &brake.metals {
-                softened.insert(*id, kept);
-            }
-            if let Some(other) = brake.other {
-                // Le corps des métaux reçoit l'opposé, au même endroit.
-                let [Some(here), Some(there)] =
-                    [*body, other].map(|body| Some(self.simulation.body(body)?.position().0))
-                else {
+            let mut left: BTreeMap<PartId, f64> = BTreeMap::new();
+            for (brake, (change, kept)) in group.iter().zip(changes) {
+                let sum = slowed.entry(brake.magnet).or_default();
+                (sum[0], sum[1]) = (sum[0] + change[0], sum[1] + change[1]);
+                for id in &brake.metals {
+                    let most = left.entry(*id).or_default();
+                    *most = most.max(kept);
+                }
+                if let Some(other) = brake.other {
+                    // Le corps des métaux reçoit l'opposé, au même endroit.
+                    let [Some(here), Some(there)] = [brake.magnet, other]
+                        .map(|body| Some(self.simulation.body(body)?.position().0))
+                    else {
+                        continue;
+                    };
+                    let moment = change[1] + (here - there).cross(change[0]);
+                    let sum = slowed.entry(other).or_default();
+                    (sum[0], sum[1]) = (sum[0] - change[0], sum[1] - moment);
                     continue;
-                };
-                let moment = change[1] + (here - there).cross(change[0]);
-                slowed.insert(other, [-change[0], -moment]);
-            } else {
-                for (id, push) in &mut pushes {
+                }
+                for ((id, magnet), raw) in &born {
                     if brake.metals.contains(id)
-                        && let Some(raw) = stirred.get(id)
+                        && self.structures.body(*magnet) == Some(brake.magnet)
+                        && let Some((_, push)) = pushes.iter_mut().find(|(part, _)| part == id)
                     {
                         push[0] -= (1.0 - kept) * raw[0];
                         push[1] -= (1.0 - kept) * raw[1];
                     }
                 }
             }
+            softened.extend(left);
             stirred.retain(|id, _| {
                 let own = self.structures.body(*id);
-                own != Some(*body) && (own.is_none() || own != brake.other)
+                own.is_none_or(|own| {
+                    (group.iter()).all(|b| b.magnet != own && b.other != Some(own))
+                })
             });
         }
+        self.magnetic.drags = drags;
         // Le courant de la fin du pas est plus faible d'autant, et chauffe comme son carré.
         for (id, kept) in &softened {
             if let Some(bar) = self.circuit.bars.get_mut(id) {
@@ -691,134 +720,175 @@ impl Scene {
         Ok(())
     }
 
-    /// Les corps qu'un freinage arrêterait en quelques pas, les métaux qui les freinent, et le corps
-    /// de ces métaux s'il est libre.
-    fn stiff(&self, shares: &BTreeMap<PartId, f64>) -> BTreeMap<BodyId, Brake> {
-        let mut found: BTreeMap<BodyId, Brake> = BTreeMap::new();
-        let mut loose = BTreeSet::new();
-        for (id, (magnet, _)) in &self.magnetic.stirring {
+    /// Les corps qu'un freinage arrêterait en quelques pas, chacun avec les métaux qui le freinent,
+    /// rangés en groupes qui n'ont aucun corps libre en commun.
+    fn stiff(&self, shares: &BTreeMap<PartId, f64>) -> Vec<Vec<Brake>> {
+        let mut found: BTreeMap<(BodyId, Option<BodyId>), Vec<PartId>> = BTreeMap::new();
+        // Même immobile devant le métal, un second aimant repousse les courants que l'autre y fait
+        // naître : il en reçoit l'opposé.
+        let strength = |seen: &Seen| seen.fields.iter().map(|b| b.length()).sum::<f64>();
+        let mut most: BTreeMap<PartId, f64> = BTreeMap::new();
+        let agitated: Vec<(&(PartId, PartId), f64)> = (self.magnetic.seen.iter())
+            .filter(|((id, _), _)| self.magnetic.stirring.contains_key(id))
+            .filter(|((id, magnet), _)| {
+                [id, magnet]
+                    .iter()
+                    .any(|part| shares.get(part).is_some_and(|share| *share > STIFF))
+            })
+            .map(|(pair, seen)| (pair, strength(seen)))
+            .collect();
+        for ((id, _), strength) in &agitated {
+            let most = most.entry(*id).or_default();
+            *most = most.max(*strength);
+        }
+        for ((id, magnet), strength) in agitated {
+            if strength < FAINT * most[id] {
+                continue;
+            }
             let Some(body) = self.structures.body(*magnet) else {
                 continue;
             };
             let other = (self.structures.body(*id)).filter(|_| self.weight(*id).is_finite());
-            if self.weight(*magnet).is_infinite() || other == Some(body) {
-                loose.insert(body);
+            if self.weight(*magnet).is_finite() && other != Some(body) {
+                let metals = found.entry((body, other)).or_default();
+                if !metals.contains(id) {
+                    metals.push(*id);
+                }
             }
-            let brake = found.entry(body).or_insert_with(|| Brake {
-                metals: Vec::new(),
+        }
+        let mut groups: Vec<Vec<Brake>> = Vec::new();
+        for ((magnet, other), metals) in found {
+            let brake = Brake {
+                magnet,
                 other,
-                strong: false,
-            });
-            // Des métaux de plusieurs corps qui bougent chacun à sa façon.
-            if brake.other != other {
-                loose.insert(body);
-            }
-            brake.strong |= shares.get(magnet).is_some_and(|share| *share > STIFF);
-            brake.metals.push(*id);
+                metals,
+            };
+            let shared = |b: &Brake| {
+                [Some(b.magnet), b.other]
+                    .into_iter()
+                    .flatten()
+                    .any(|body| body == magnet || Some(body) == other)
+                    || b.metals.iter().any(|id| brake.metals.contains(id))
+            };
+            let (mut joined, apart): (Vec<_>, Vec<_>) =
+                (groups.into_iter()).partition(|group| group.iter().any(shared));
+            groups = apart;
+            let mut whole: Vec<Brake> = joined.drain(..).flatten().collect();
+            whole.push(brake);
+            groups.push(whole);
         }
-        // Deux aimants qui se freinent l'un l'autre, ou trois corps à la suite.
-        let bodies: BTreeSet<BodyId> = found.keys().copied().collect();
-        let mut others = BTreeSet::new();
-        for brake in found.values().filter(|brake| brake.strong) {
-            if let Some(other) = brake.other
-                && (bodies.contains(&other) || !others.insert(other))
-            {
-                loose.insert(other);
-            }
-        }
-        found.retain(|body, brake| {
-            brake.strong
-                && !loose.contains(body)
-                && brake.other.is_none_or(|other| !loose.contains(&other))
-        });
-        found
+        // Un grand tas : chaque corps à part, sans quoi le temps réel serait perdu.
+        groups.retain(|group| group.len() <= TOGETHER);
+        groups
     }
 
-    /// Le freinage du corps `body` par des métaux, à la vitesse de la **fin** du pas :
-    /// `F = F₀ − dt K W F`, force et moment réunis, `−K` étant la force due à un mouvement unité
-    /// de l'aimant vu des métaux, et `W` ce mouvement par unité d'impulsion : l'inverse des masses,
-    /// des deux corps si les métaux sont libres. Rend ce qu'il faut ajouter à la force et au moment
-    /// `stirred`, et la part gardée des courants.
+    /// Le freinage d'un groupe de corps, à la vitesse de la **fin** du pas : `F = F₀ − dt K W F`,
+    /// force et moment de tous les couples réunis, `−K` étant la force due à un mouvement unité de
+    /// l'aimant vu des métaux, et `W` ce mouvement par unité d'impulsion : l'inverse des masses.
+    ///
+    /// `born` donne la force et le moment sur chaque métal, par aimant. Rend, pour chaque couple, ce
+    /// qu'il faut ajouter à la force et au moment sur l'aimant, et la part gardée des courants.
     fn slow_down(
-        &mut self,
-        body: BodyId,
-        Brake { metals, other, .. }: &Brake,
-        stirred: &BTreeMap<PartId, [DVec3; 2]>,
-    ) -> Option<([DVec3; 2], f64)> {
-        let particle = self.simulation.body(body)?;
-        let (center, mass) = (particle.position().0, particle.mass().0);
-        let turn = self.simulation.rotation(body)?.orientation;
-        let solid = self.simulation.shape(body)?.mass_properties()?;
-        let mut raw = [DVec3::ZERO; 2];
-        for (id, [force, moment]) in stirred {
-            if self.structures.body(*id) == Some(body) {
-                raw[0] += *force;
-                raw[1] += *moment + (self.placed(*id)?.0 - center).cross(*force);
+        &self,
+        group: &[Brake],
+        born: &Born,
+        drags: &mut Vec<Drag>,
+    ) -> Option<Vec<([DVec3; 2], f64)>> {
+        let mut centers = Vec::new();
+        let mut poses = Vec::new();
+        for brake in group {
+            let here = self.simulation.body(brake.magnet)?.position().0;
+            centers.push(here);
+            for body in [Some(brake.magnet), brake.other].into_iter().flatten() {
+                let place = self.simulation.body(body)?.position().0;
+                poses.push((place, self.simulation.rotation(body)?.orientation));
             }
         }
-        let mut poses = [(center, turn); 2];
-        if let Some(other) = other {
-            let there = self.simulation.body(*other)?.position().0;
-            poses[1] = (there, self.simulation.rotation(*other)?.orientation);
+        // Ce que chaque aimant reçoit, autour du centre de son corps.
+        let mut push = Vec::new();
+        for (brake, center) in group.iter().zip(&centers) {
+            let mut raw = [DVec3::ZERO; 2];
+            for ((id, magnet), [force, moment]) in born {
+                if brake.metals.contains(id) && self.structures.body(*magnet) == Some(brake.magnet)
+                {
+                    raw[0] -= *force;
+                    raw[1] -= *moment + (self.placed(*id)?.0 - center).cross(*force);
+                }
+            }
+            push.extend(raw.iter().flat_map(|v| v.to_array()));
         }
-        let fresh = self.magnetic.drags.get(&body).is_some_and(|drag| {
-            drag.metals == *metals
+        let known = self.magnetic.drags.iter().find(|drag| {
+            drag.group == group
                 && (drag.poses.iter().zip(&poses))
                     .all(|(a, b)| a.0.distance(b.0) < SHIFTED && a.1.angle_between(b.1) < EASED)
         });
-        if !fresh {
-            let matrix = self.drag(body, center, metals)?;
-            let drag = Drag {
-                metals: metals.clone(),
-                poses,
-                matrix,
-            };
-            self.magnetic.drags.insert(body, drag);
+        let (poses, matrix) = match known {
+            Some(drag) => (drag.poses.clone(), drag.matrix.clone()),
+            None => {
+                let matrix = self.drag(group, &centers)?;
+                (poses, matrix)
+            }
+        };
+        // Chaque corps libre : ce qu'il oppose, et les couples où il est aimant (+) ou métal (−).
+        type Role = (usize, f64);
+        let mut lights: Vec<(BodyId, Light, Vec<Role>)> = Vec::new();
+        for (k, brake) in group.iter().enumerate() {
+            for (body, sign) in [(Some(brake.magnet), 1.0), (brake.other, -1.0)] {
+                let Some(body) = body else { continue };
+                if let Some((.., ranks)) = lights.iter_mut().find(|(own, ..)| *own == body) {
+                    ranks.push((k, sign));
+                } else {
+                    lights.push((body, self.light(body)?, vec![(k, sign)]));
+                }
+            }
         }
-        let drag = &self.magnetic.drags[&body].matrix;
-        let lights: Vec<Light> = [Some(body), *other]
-            .into_iter()
-            .flatten()
-            .map(|body| self.light(body))
-            .collect::<Option<_>>()?;
-        let mut lines = [[0.0; 6]; 6];
-        for column in 0..6 {
-            let axis = DVec3::AXES[column % 3];
-            let [force, moment] = if column < 3 {
+        let n = push.len();
+        let mut lines = vec![vec![0.0; n]; n];
+        for column in 0..n {
+            let (from, axis) = (column / 6, DVec3::AXES[column % 3]);
+            let [force, moment] = if column % 6 < 3 {
                 [axis, DVec3::ZERO]
             } else {
                 [DVec3::ZERO, axis]
             };
-            // Vitesse et rotation données au centre de l'aimant par une impulsion unité.
-            let mut gained = [DVec3::ZERO; 2];
-            for light in &lights {
-                let arm = center - light.center;
-                let spin = light.turn
-                    * (light.inverse * (light.turn.inverse() * (moment + arm.cross(force))));
-                gained[0] += force / light.mass + spin.cross(arm);
-                gained[1] += spin;
+            // Mouvement de chaque aimant vu de ses métaux, donné par une impulsion unité au couple
+            // `from`.
+            let mut gained = vec![0.0; n];
+            for (_, light, ranks) in &lights {
+                let Some((_, sign)) = ranks.iter().find(|(k, _)| *k == from) else {
+                    continue;
+                };
+                let arm = centers[from] - light.center;
+                let turned = light.turn.inverse() * (moment + arm.cross(force));
+                let spin = light.turn * (light.inverse * turned);
+                for (k, side) in ranks {
+                    let speed = force / light.mass + spin.cross(centers[*k] - light.center);
+                    let both = speed.to_array().into_iter().chain(spin.to_array());
+                    (gained[6 * k..].iter_mut().zip(both)).for_each(|(u, v)| *u += sign * side * v);
+                }
             }
-            let gained = [
-                gained[0].x,
-                gained[0].y,
-                gained[0].z,
-                gained[1].x,
-                gained[1].y,
-                gained[1].z,
-            ];
             for (row, line) in lines.iter_mut().enumerate() {
-                let slowed: f64 = drag[row].iter().zip(gained).map(|(k, u)| k * u).sum();
+                let slowed: f64 = matrix[row].iter().zip(&gained).map(|(k, u)| k * u).sum();
                 line[column] = TIME_STEP * slowed + f64::from(u8::from(row == column));
             }
         }
-        let push = [raw[0].x, raw[0].y, raw[0].z, raw[1].x, raw[1].y, raw[1].z];
-        let kept = eliminate(lines, push)?;
-        let [force, moment] = [0, 3].map(|k| DVec3::new(kept[k], kept[k + 1], kept[k + 2]));
-        // Longueur qui rend comparables force et moment.
-        let long = 0.5 * mass * solid.inertia.x_axis.x.max(solid.inertia.z_axis.z);
-        let size = |f: DVec3, m: DVec3| f.length_squared() + m.length_squared() * mass / long;
-        let share = (size(force, moment) / size(raw[0], raw[1]).max(1e-12)).sqrt();
-        Some(([force - raw[0], moment - raw[1]], share.min(1.0)))
+        let kept = eliminate(lines, push.clone())?;
+        let mut changes = Vec::new();
+        for ((brake, new), raw) in group.iter().zip(kept.chunks(6)).zip(push.chunks(6)) {
+            let [new, raw] = [new, raw].map(|v| [0, 3].map(|k| DVec3::from_slice(&v[k..])));
+            let solid = self.simulation.shape(brake.magnet)?.mass_properties()?;
+            // Carré de la longueur qui rend comparables force et moment.
+            let long = 0.5 * solid.inertia.x_axis.x.max(solid.inertia.z_axis.z);
+            let size = |[f, m]: [DVec3; 2]| f.length_squared() + m.length_squared() / long;
+            let share = (size(new) / size(raw).max(1e-12)).sqrt();
+            changes.push(([new[0] - raw[0], new[1] - raw[1]], share.min(1.0)));
+        }
+        drags.push(Drag {
+            group: group.to_vec(),
+            poses,
+            matrix,
+        });
+        Some(changes)
     }
 
     /// Ce qu'un corps libre oppose à une impulsion.
@@ -834,51 +904,55 @@ impl Scene {
         })
     }
 
-    /// Force et moment, au signe près, que les métaux `metals` opposent à un mouvement unité du
-    /// corps `body` : trois translations (m/s), puis trois rotations (rad/s).
-    fn drag(&self, body: BodyId, center: DVec3, metals: &[PartId]) -> Option<[[f64; 6]; 6]> {
-        // Induction des seuls aimants de ce corps dans chaque métal.
-        let mut seen: BTreeMap<PartId, Vec<DVec3>> = BTreeMap::new();
+    /// Force et moment, au signe près, que les métaux de chaque couple opposent à un mouvement unité
+    /// de l'aimant d'un autre : trois translations (m/s), puis trois rotations (rad/s) par couple.
+    fn drag(&self, group: &[Brake], centers: &[DVec3]) -> Option<Vec<Vec<f64>>> {
+        // Induction, dans chaque métal d'un couple, des seuls aimants de ce couple.
+        let mut seen: Vec<BTreeMap<PartId, Vec<DVec3>>> = vec![BTreeMap::new(); group.len()];
         for ((id, other), found) in &self.magnetic.seen {
-            if metals.contains(id) && self.structures.body(*other) == Some(body) {
-                let sum = seen
-                    .entry(*id)
-                    .or_insert_with(|| vec![DVec3::ZERO; found.fields.len()]);
-                sum.iter_mut()
-                    .zip(&found.fields)
-                    .for_each(|(a, b)| *a += *b);
+            let body = self.structures.body(*other);
+            for (brake, seen) in group.iter().zip(&mut seen) {
+                if brake.metals.contains(id) && body == Some(brake.magnet) {
+                    let none = || vec![DVec3::ZERO; found.fields.len()];
+                    let sum = seen.entry(*id).or_insert_with(none);
+                    (sum.iter_mut().zip(&found.fields)).for_each(|(a, b)| *a += *b);
+                }
             }
         }
-        let mut matrix = [[0.0; 6]; 6];
-        for column in 0..6 {
-            let axis = DVec3::AXES[column % 3];
+        let n = 6 * group.len();
+        let mut matrix = vec![vec![0.0; n]; n];
+        for column in 0..n {
+            let (from, axis) = (column / 6, DVec3::AXES[column % 3]);
             let speed = |x: DVec3| {
-                if column < 3 {
+                if column % 6 < 3 {
                     axis
                 } else {
-                    axis.cross(x - center)
+                    axis.cross(x - centers[from])
                 }
             };
             let mut fields = BTreeMap::new();
-            for (id, field) in &seen {
+            for (id, field) in &seen[from] {
                 let bar = self.circuit.bars.get(id)?;
-                let centers = bar.block.as_ref()?.centers();
+                let cells = bar.block.as_ref()?.centers();
                 let back = bar.pose.1.inverse();
-                let field = (centers.iter().zip(field))
+                let field = (cells.iter().zip(field))
                     .map(|(x, b)| back * b.cross(speed(bar.world(*x))))
                     .collect();
                 fields.insert(*id, field);
             }
             for (id, flows) in self.circuit.stirred_by(&fields).ok()? {
                 let bar = &self.circuit.bars[&id];
-                let cells = bar.block.as_ref()?.centers().iter().zip(&seen[&id]);
-                for ((x, b), flow) in cells.zip(flows) {
-                    // La force sur le métal est l'opposé de celle sur l'aimant.
-                    let force = (bar.pose.1 * flow).cross(*b);
-                    let moment = (bar.world(*x) - center).cross(force);
-                    for k in 0..3 {
-                        matrix[k][column] += force[k];
-                        matrix[3 + k][column] += moment[k];
+                let cells = bar.block.as_ref()?.centers();
+                for (to, (seen, center)) in seen.iter().zip(centers).enumerate() {
+                    let Some(field) = seen.get(&id) else { continue };
+                    for ((x, b), flow) in cells.iter().zip(field).zip(&flows) {
+                        // La force sur le métal est l'opposé de celle sur l'aimant.
+                        let force = (bar.pose.1 * *flow).cross(*b);
+                        let moment = (bar.world(*x) - center).cross(force);
+                        for k in 0..3 {
+                            matrix[6 * to + k][column] += force[k];
+                            matrix[6 * to + 3 + k][column] += moment[k];
+                        }
                     }
                 }
             }
@@ -1273,13 +1347,38 @@ impl Scene {
         self.magnetic.pairs = pairs;
     }
 
+    /// Vrai si un corps d'une seule pièce s'appuie en `point` par une surface ronde.
+    fn rolls_on(&self, body: BodyId, point: DVec3, push: DVec3) -> bool {
+        let found = (self.simulation.shape(body)).and_then(|shape| shape.oriented_primitive());
+        let pose = (self.simulation.body(body)).zip(self.simulation.rotation(body));
+        let (Some((primitive, turn)), Some((particle, rotation))) = (found, pose) else {
+            return false;
+        };
+        let back = (rotation.orientation * turn).inverse();
+        let local = back * (point - particle.position().0);
+        match primitive {
+            Primitive::Sphere { .. } => true,
+            // Couché, et non sur le bord d'un bout, où il basculerait.
+            Primitive::Cylinder { radius, .. } => {
+                (local.truncate().length() - radius).abs() < 0.05 * radius
+                    && (back * push).normalize_or(DVec3::Z).z.abs() < 0.05
+            }
+            _ => false,
+        }
+    }
+
     /// Met à jour ce que chaque couple peut se déplacer : plus, tant qu'il se touche.
     fn tighten(&mut self) {
         // Par une arête, une pièce bascule encore : tirer plus fort la ferait passer au travers.
+        // Une boule ou un cylindre couché, non : l'appui passe par son centre.
         let mut touching: BTreeMap<_, usize> = BTreeMap::new();
         for contact in (self.simulation.contact_impulses().iter()).filter(|c| !c.impact) {
             // Chaque contact est donné deux fois, une par corps.
-            *touching.entry((contact.body, contact.other.0)).or_default() += 1;
+            let rolls = [contact.body, contact.other.0]
+                .iter()
+                .any(|body| self.rolls_on(*body, contact.point, contact.impulse));
+            *touching.entry((contact.body, contact.other.0)).or_default() +=
+                if rolls { FLAT } else { 1 };
         }
         let mut hops = BTreeMap::new();
         for (parts, _) in &self.magnetic.pairs {
@@ -1454,6 +1553,29 @@ impl Scene {
             .unwrap_or(f64::INFINITY)
     }
 
+    /// Vrai si une pièce aimantée ne peut presque rien contre un métal qui passe à `speed` : la force
+    /// est au plus `σ B² v` par volume de métal, `B` étant le champ sur l'axe, au plus près.
+    fn barely(&self, bar: &Bar, piece: &Piece, speed: f64) -> bool {
+        let Some(metal) = &bar.metal else {
+            return false;
+        };
+        let (slab, half) = (&piece.whole, 0.5 * bar.size);
+        let from = bar.pose.1.inverse() * (slab.center - bar.world(DVec3::ZERO));
+        let gap = (from - from.clamp(-half, half)).length();
+        // Au moins un demi-côté : plus près, le champ ne dépasse plus celui de la matière.
+        let away = gap.max(slab.half.min_element());
+        let moment = (self.magnetic.slabs[piece.slabs.clone()].iter())
+            .map(Slab::moment)
+            .sum::<DVec3>()
+            .length();
+        let b = MU_0 * moment / (2.0 * std::f64::consts::PI * away.powi(3));
+        let conductivity = 1.0 / metal.resistivity(super::AMBIENT);
+        let force = conductivity * b * b * speed * bar.size.element_product();
+        // L'aimant peut être le plus léger des deux.
+        let lightest = bar.mass.min(8.0 * slab.half.element_product() * LIGHT);
+        force < NEGLIGIBLE * lightest
+    }
+
     /// Le champ (V/m) qui pousse les charges des métaux en mouvement près d'un aimant : `v × B`,
     /// `v` étant la vitesse du métal par rapport à cet aimant.
     fn induce(&mut self) {
@@ -1511,7 +1633,7 @@ impl Scene {
                 let speed = (ends.iter())
                     .map(|x| relative(*x).length())
                     .fold(0.0, f64::max);
-                if speed < SLOW {
+                if speed < SLOW || self.barely(bar, piece, speed) {
                     continue;
                 }
                 // Son énergie, par unité de masse : celle de l'aimant vu du métal, rotation comprise.
@@ -1573,13 +1695,15 @@ impl Scene {
     /// Force et moment autour du centre de chaque pièce : aimants, fer, et courants, dont la
     /// force `I L × B` est multipliée par `softened`. L'aimant reçoit l'opposé.
     ///
-    /// Rend aussi, à part, ce qui vient des courants que le mouvement fait naître.
+    /// Rend aussi, à part, ce qui vient des courants que le mouvement fait naître : par pièce, puis
+    /// sur chaque métal par chaque aimant.
     fn pushes(
         &self,
         softened: &BTreeMap<PartId, f64>,
-    ) -> (Vec<Push>, BTreeMap<PartId, [DVec3; 2]>) {
+    ) -> (Vec<Push>, BTreeMap<PartId, [DVec3; 2]>, Born) {
         let mut all: BTreeMap<PartId, [DVec3; 2]> = BTreeMap::new();
         let mut stirred = BTreeMap::new();
+        let mut born = Born::new();
         // Une force au point `x`, et un moment autour de lui.
         type Pushes = BTreeMap<PartId, [DVec3; 2]>;
         let centers: BTreeMap<PartId, DVec3> = (self.magnetic.pieces.keys())
@@ -1615,6 +1739,9 @@ impl Scene {
                     force += own;
                     moment += (bar.world(*center) - bar.pose.0).cross(own);
                 }
+                if braked {
+                    born.insert((*id, **other), [force, moment]);
+                }
                 for (part, sign) in [(*id, 1.0), (**other, -1.0)] {
                     add(&mut all, part, bar.pose.0, sign * force, sign * moment);
                     if braked {
@@ -1643,7 +1770,7 @@ impl Scene {
                 sum[1] += sign * (*moment - position.cross(*force));
             }
         }
-        (all.into_iter().collect(), stirred)
+        (all.into_iter().collect(), stirred, born)
     }
 
     /// Ce que l'écran dit des aimants.
@@ -2045,5 +2172,77 @@ mod tests {
                 1e3 * worst
             );
         }
+    }
+
+    /// Trois corps libres : un aimant glisse entre deux plaques de cuivre. Puis
+    /// deux aimants de part et d'autre d'une plaque. Personne ne dépasse personne, et la somme des forces est nulle.
+    #[test]
+    fn free_bodies_brake_together() {
+        let plate = |z| ("CUIVRE", [2.0, -2.0, z], [0.2, 0.1, 0.005]);
+        let magnet = |z| (MAGNET, [2.0, -2.0, z], [0.04, 0.04, 0.02]);
+        for bodies in [
+            vec![magnet(6.0), plate(5.985), plate(6.015)],
+            vec![magnet(6.0), plate(5.985), magnet(5.97)],
+        ] {
+            let mut scene = Scene::new(Kind::Wall).unwrap();
+            let ids: Vec<PartId> = (bodies.iter())
+                .map(|(name, center, size)| put(&mut scene, name, *center, *size))
+                .collect();
+            let masses: Vec<f64> = ids.iter().map(|id| scene.objects[id].mass).collect();
+            let free: Vec<BodyId> = (ids.iter())
+                .map(|id| scene.structures.body(*id).unwrap())
+                .collect();
+            let push = 0.3 * masses[0];
+            (scene.simulation)
+                .apply_impulse(free[0], DVec3::X * push)
+                .unwrap();
+            let mut last = 0.3;
+            for step in 0..20 {
+                scene.step().unwrap();
+                let v: Vec<f64> = (free.iter())
+                    .map(|body| scene.simulation.body(*body).unwrap().velocity().0.x)
+                    .collect();
+                let forces: DVec3 = ids.iter().map(|id| scene.magnetic.force_on(*id)).sum();
+                assert!(forces.length() < 1e-9, "{forces}");
+                if step == 0 {
+                    // Ensuite, les pièces se touchent.
+                    let sum: f64 = v.iter().zip(&masses).map(|(v, m)| v * m).sum();
+                    assert!((sum / push - 1.0).abs() < 1e-6, "{sum}");
+                }
+                let group: usize = scene.magnetic.drags.iter().map(|d| d.group.len()).sum();
+                println!("{step} : {v:?} m/s, {group} couples");
+                assert!(step > 0 || group >= 2);
+                if masses[1] == masses[2] {
+                    assert!((v[1] - v[2]).abs() < 1e-3, "{v:?}");
+                    let slide = v[0] - v[1];
+                    assert!(slide < last + 1e-3 && slide > -0.01, "{slide} après {last}");
+                    last = slide;
+                }
+            }
+            assert!(last < 0.02 || masses[1] != masses[2], "{last}");
+        }
+    }
+
+    /// Une boule d'acier sur un aimant tient par un seul point, et de toute la force de l'aimant.
+    #[test]
+    fn a_ball_is_held_by_one_point() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        put(&mut scene, MAGNET, [2.0, -2.0, 0.01], [0.04, 0.04, 0.02]);
+        let mut ball = block("ACIER", [2.0, -2.0, 0.0302], [0.02; 3]).unwrap();
+        ball.model =
+            crate::build::model(crate::build::Form::Sphere, DVec3::splat(0.02), 6).unwrap();
+        ball.mass = ball.material.density * ball.model.volume;
+        ball.brush = None;
+        let weight = 9.81 * ball.mass;
+        scene.add(ball, &[]).unwrap();
+        let id = *scene.objects.keys().next_back().unwrap();
+        run(&mut scene, 1.0);
+        let force = scene.magnetic.force_on(id);
+        println!(
+            "{force} N pour un poids de {weight} N, en {}",
+            at(&scene, id)
+        );
+        assert!(-force.z > 7.0 * weight);
+        assert!((at(&scene, id).z - 0.03).abs() < 5e-4);
     }
 }

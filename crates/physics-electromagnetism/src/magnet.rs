@@ -55,8 +55,8 @@ impl Magnetism {
             // nickel de 56 à 23 000. Aciers et fonte : ordres de grandeur, de mémoire.
             "FER" => (2.15, 1043.0, 100.0),
             "ACIER" => (2.0, 1043.0, 400.0),
-            // Trempé, il garde bien mieux son aimantation.
-            "ACIER CR-MO" => (2.0, 1043.0, 1500.0),
+            // Trempé et revenu, 2 000 à 4 000 A/m : il garde bien mieux son aimantation.
+            "ACIER CR-MO" => (2.0, 1043.0, 2400.0),
             "FONTE" => (1.6, 1043.0, 500.0),
             "COBALT" => (1.8, 1400.0, 800.0),
             "NICKEL" => (0.61, 627.0, 100.0),

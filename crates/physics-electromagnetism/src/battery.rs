@@ -16,8 +16,8 @@ const CELLS: f64 = 6.0;
 const HEAT: f64 = 1080.0;
 /// Échange avec l'air calme, rayonnement compris, en W/(m²·K) : ordre de grandeur.
 const TO_AIR: f64 = 10.0;
-/// Ébullition de l'acide, en K : au-delà elle est détruite.
-const BOILING: f64 = 381.0;
+/// Ébullition de l'acide à 37 % (113 à 116 °C), en K : au-delà elle est détruite.
+const BOILING: f64 = 387.0;
 
 /// Une batterie, sa charge et sa température.
 #[derive(Debug, Clone, PartialEq)]

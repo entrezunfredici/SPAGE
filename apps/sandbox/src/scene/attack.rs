@@ -3,7 +3,7 @@
 //! se corrodent, des années en quelques secondes. Voir
 //! `.agents/knowledge/physics/chemistry/corrosion.md` et `redox.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use engine_core::{DQuat, DVec3};
 use physics_chemistry::{AlkaliMetal, Atmosphere, Bath, Corroding};
@@ -198,6 +198,23 @@ impl Attack {
     /// Vrai si l'eau ou l'air attaque ce matériau ici.
     pub fn concerns(&self, material: &str) -> bool {
         alkali(material).is_some() || (self.climate.is_some() && corroding(material).is_some())
+    }
+
+    /// Arrête le temps du climat et donne à une pièce déjà suivie cette épaisseur mangée (m).
+    #[cfg(test)]
+    pub fn rust(&mut self, id: PartId, depth: f64) {
+        self.climate.get_or_insert_with(Climate::new).speed = 0;
+        if let Some(piece) = self.pieces.get_mut(&id) {
+            piece.depth = depth;
+        }
+    }
+
+    /// Les pièces dont l'air a mangé plus de `depth` (m) : leur rouille est plus épaisse encore.
+    pub fn thicker(&self, depth: f64) -> BTreeSet<PartId> {
+        (self.pieces.iter())
+            .filter(|(_, piece)| piece.depth > depth)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Avance d'un pas. `area` donne la surface d'une pièce nouvelle. Une seule pièce explose

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use engine_core::{DQuat, DVec3, Shape, SimulationError};
 use physics_electromagnetism::{
     Battery, Bit, Block, Branch, Conductor, ElectricError, Flow, Inertia, MU_0, Port, Response,
-    Shock, Slab, bits, body_resistance, constriction, contact_voltage, entering, field_of,
-    heat_conductance, linkage, shock, solve, solve_slowly, swept, vector_potential,
+    Shock, Slab, bits, body_resistance, consistent, constriction, contact_voltage, entering,
+    field_of, heat_conductance, linkage, shock, solve, solve_slowly, swept, vector_potential,
 };
 use physics_fluids::Panels;
 use physics_structures::{Fixing, Material, PartId, Support};
@@ -83,15 +83,19 @@ const COUPLED: f64 = 0.12;
 const COUPLING: u64 = 240;
 /// Courant (A) à partir duquel il en fait naître un autre à côté.
 const INDUCING: f64 = 10.0;
+/// Courant (A) sous lequel les tourbillons d'une pièce isolée sont éteints.
+const WHIRLING: f64 = 1.0;
+/// Côté du cube de même potentiel en son centre qu'une plaque carrée de côté 1 : 2,38 / 3,53.
+const FLAT: f64 = 0.675;
 /// Résistance (Ω) d'un arc éteint, et tours au plus pour trouver son courant.
 const CUT: f64 = 1e12;
 const ARC_TURNS: usize = 60;
-/// Un arc entre deux métaux qui s'écartent : sa tension la plus faible (V), ce qu'il demande de
-/// plus par mètre (V/m) et le courant (A) sous lequel il s'éteint. Les métaux vont de 10 à 15 V et
-/// de 0,4 à 1 A ; 13 V pour le cuivre, de mémoire.
-const ARC: f64 = 13.0;
+/// Ce qu'un arc demande de plus par mètre d'écart, en V/m.
 const ARC_COLUMN: f64 = 1.2e3;
-const ARC_LEAST: f64 = 0.4;
+/// Champ (V/m) qui perce un oxyde : 10⁷ à 10⁸ selon l'oxyde ; la rouille, poreuse, au plus bas.
+const PIERCING: f64 = 1e7;
+/// Épaisseur de rouille par épaisseur de métal mangé (Pilling et Bedworth, environ 2).
+const SWELLING: f64 = 2.0;
 /// Part de sa vitesse propre au-delà de laquelle un métal balayé chasse le champ : 3 % de force.
 const SWEPT: f64 = 0.2;
 /// Mailles au plus de ce calcul, qui croît comme leur carré : les pièces les plus rapides d'abord.
@@ -103,7 +107,7 @@ const SEAMS: f64 = 24.0;
 pub(super) struct Bar {
     name: &'static str,
     /// Aucun pour une batterie.
-    metal: Option<Conductor>,
+    pub(super) metal: Option<Conductor>,
     /// Direction du plus grand côté et milieu, dans son repère.
     axis: DVec3,
     middle: DVec3,
@@ -115,7 +119,7 @@ pub(super) struct Bar {
     shape: Arc<dyn Shape>,
     /// Surface (m²) et masse (kg).
     surface: f64,
-    mass: f64,
+    pub(super) mass: f64,
     hardness: f64,
     pub(super) pose: (DVec3, DQuat),
     /// Chaleur de fusion déjà reçue, en J.
@@ -540,6 +544,13 @@ pub struct Circuit {
     carried: BTreeMap<PartId, DVec3>,
     /// Courant (A) alors donné par les sources.
     drawn: f64,
+    /// Le courant et le fer d'avant le dernier changement, tant que les pièces isolées d'à côté ne
+    /// l'ont pas senti.
+    shift: Option<(Vec<Bit>, Vec<Slab>)>,
+    /// Pièces trop rouillées pour qu'un simple contact y laisse passer le courant.
+    rusted: BTreeSet<PartId>,
+    /// Pièces isolées où ces changements font tourner des courants : numéro des mailles et courants.
+    eddies: BTreeMap<PartId, (u64, Vec<DVec3>)>,
     /// Vrai si les courants de ce pas sont déjà calculés.
     pub(super) ready: bool,
     /// Pièces voisines d'un fort courant, et dernier pas où elles l'étaient.
@@ -731,8 +742,13 @@ impl Circuit {
         let own = |fields: &[DVec3]| {
             let flows = self.stirred_by(&split(fields))?;
             let mut trail = Vec::with_capacity(cells.len());
+            let mut twist = vec![DVec3::ZERO; cells.len()];
             for (id, range, turn) in &spans {
                 let Some(flows) = flows.get(id) else { continue };
+                if let Some(block) = &self.bars[id].block {
+                    let own = block.twist(flows);
+                    (twist[range.clone()].iter_mut().zip(own)).for_each(|(to, h)| *to = *turn * h);
+                }
                 trail.extend((cells[range.clone()].iter().zip(flows)).map(
                     |((center, side), flow)| Bit {
                         center: *center,
@@ -742,7 +758,7 @@ impl Circuit {
                 ));
             }
             Ok(compute().map_from(16 * SPREAD, cells.len(), |k| {
-                MU_0 * field_of(&trail, cells[k].0)
+                MU_0 * (field_of(&trail, cells[k].0) + twist[k])
             }))
         };
         let found = split(&swept(&given, &speeds, 1e-2, own)?);
@@ -826,12 +842,13 @@ impl Circuit {
         for rank in 0..self.links.len() {
             let link = &self.links[rank];
             if let Hold::Arc(gap) = link.hold {
-                let volts = ARC + ARC_COLUMN * gap;
-                arcs.push((branches.len(), volts));
+                let [least, weakest] = self.arc_between(link.parts);
+                let volts = least + ARC_COLUMN * gap;
+                arcs.push((branches.len(), volts, weakest));
                 places.push(Place::Link(rank));
                 branches.push(Branch {
                     ends: [0, 1].map(|k| first[&link.parts[k]] + link.nodes[k]),
-                    resistance: if link.current.abs() < ARC_LEAST {
+                    resistance: if link.current.abs() < weakest {
                         CUT
                     } else {
                         volts / link.current.abs()
@@ -879,10 +896,10 @@ impl Circuit {
         // fournit pas, le courant baisse à chaque tour, et l'arc s'éteint.
         for _ in 0..if arcs.is_empty() { 0 } else { ARC_TURNS } {
             let mut change = 0.0f64;
-            for &(i, volts) in &arcs {
+            for &(i, volts, weakest) in &arcs {
                 let branch = &mut branches[i];
                 let current = flow.currents[i].abs();
-                let new = if current < ARC_LEAST {
+                let new = if current < weakest {
                     CUT
                 } else {
                     volts / current
@@ -1028,6 +1045,93 @@ impl Circuit {
                     }
                 }
                 Place::Water => self.leak += 0.5 * current.abs(),
+            }
+        }
+        Ok(())
+    }
+
+    /// Courants qu'un courant voisin qui change fait tourner dans une pièce isolée :
+    /// `E = −ΔA / Δt`, `A` étant le potentiel vecteur des circuits, du fer et de ces courants
+    /// eux-mêmes, à la fin du pas (Euler implicite). Ils s'éteignent ensuite dans la résistance.
+    fn whirl(&mut self, heat: impl Fn(PartId) -> f64, iron: &[Slab]) -> Result<(), ElectricError> {
+        let shift = self.shift.take();
+        if shift.is_none() && self.eddies.is_empty() {
+            return Ok(());
+        }
+        let before = std::mem::take(&mut self.eddies);
+        // Du fer qui bouge est déjà compté avec les aimants.
+        let still = shift.as_ref().is_some_and(|(_, old)| {
+            old.len() == iron.len()
+                && (old.iter().zip(iron)).all(|(a, b)| a.center.distance(b.center) < SAME)
+        });
+        let soft = |slabs: &[Slab], x: DVec3| -> DVec3 {
+            (slabs.iter().filter(|slab| still && slab.soft.is_some()))
+                .map(|slab| slab.potential(x))
+                .sum()
+        };
+        for id in self.coupled.keys() {
+            let Some(bar) = self.bars.get(id).filter(|_| !self.fields.contains_key(id)) else {
+                continue;
+            };
+            let (Some(metal), Some(block)) = (&bar.metal, &bar.block) else {
+                continue;
+            };
+            // Par un seul contact, aucun courant ne sort.
+            if bar.ports.len() > 1 {
+                continue;
+            }
+            let conductivity = 1.0 / metal.resistivity(heat(*id).min(metal.melting_point()));
+            let (turn, back) = (bar.pose.1, bar.pose.1.inverse());
+            let cells: Vec<(DVec3, f64)> = (block.centers().iter().zip(block.sizes()))
+                .map(|(x, size)| {
+                    let volume = size.element_product();
+                    // Un cube, ou un carré plat de même potentiel en son centre.
+                    let side = volume
+                        .cbrt()
+                        .max(FLAT * (volume / size.min_element()).sqrt());
+                    (bar.world(*x), side)
+                })
+                .collect();
+            let potential = |flows: &[DVec3]| -> Vec<DVec3> {
+                let bits: Vec<Bit> = (cells.iter().zip(flows))
+                    .map(|((center, side), flow)| Bit {
+                        center: *center,
+                        flow: turn * *flow,
+                        side: *side,
+                    })
+                    .collect();
+                compute().map_from(16 * SPREAD, cells.len(), |k| {
+                    back * vector_potential(&bits, cells[k].0)
+                })
+            };
+            let mut given = vec![DVec3::ZERO; cells.len()];
+            if let Some((trail, old)) = &shift {
+                given = compute().map_from(SPREAD, cells.len(), |k| {
+                    let x = cells[k].0;
+                    let change = vector_potential(&self.trail, x) - vector_potential(trail, x)
+                        + soft(iron, x)
+                        - soft(old, x);
+                    -(back * change) / TIME_STEP
+                });
+            }
+            if let Some((stamp, flows)) = before.get(id)
+                && *stamp == bar.stamp
+            {
+                (given.iter_mut().zip(potential(flows))).for_each(|(e, a)| *e += a / TIME_STEP);
+            }
+            let fields = consistent(&given, 1e-2, |fields| {
+                let own = potential(&block.swirl(fields, conductivity).0);
+                Ok(own.into_iter().map(|a| -a / TIME_STEP).collect())
+            })?;
+            let (flows, _) = block.swirl(&fields, conductivity);
+            // Un tour à mi-chemin du bord.
+            let around = 0.5 * std::f64::consts::PI * bar.size.max_element();
+            let current = flows.iter().map(|flow| flow.length()).sum::<f64>() / around;
+            let power: f64 = flows.iter().zip(&fields).map(|(j, e)| j.dot(*e)).sum();
+            if current > WHIRLING {
+                self.eddies.insert(*id, (bar.stamp, flows.clone()));
+                let bar = self.bars.get_mut(id).expect("pièce du réseau");
+                (bar.flows, bar.current, bar.power) = (flows, current, power.max(0.0));
             }
         }
         Ok(())
@@ -1262,8 +1366,10 @@ impl Circuit {
         self.entered = entered(&found);
         self.carried = self.carry(&self.entered);
         self.drawn = given(&found);
-        self.trail = coils.trail(&self.entered);
-        self.iron = iron.to_vec();
+        let trail = std::mem::replace(&mut self.trail, coils.trail(&self.entered));
+        let iron = std::mem::replace(&mut self.iron, iron.to_vec());
+        // Le premier état du pas, s'il est calculé deux fois.
+        self.shift.get_or_insert((trail, iron));
         // Établi quand l'inertie ne retient plus rien : le courant est celui des résistances.
         let late: Vec<f64> = (self.entered.iter().zip(&into))
             .map(|(a, b)| a - b)
@@ -1445,17 +1551,38 @@ impl Circuit {
         drawn
     }
 
+    /// Tension de toutes les batteries en série, en V.
+    fn highest(&self) -> f64 {
+        self.batteries.values().map(Battery::emf).sum()
+    }
+
+    /// Tension (V) et courant (A) les plus faibles d'un arc entre deux pièces : la moyenne de leurs
+    /// métaux, un seul des deux s'usant à la fois. Une borne compte comme le métal qui la touche.
+    fn arc_between(&self, parts: [PartId; 2]) -> [f64; 2] {
+        let metals = parts.map(|id| self.bars.get(&id).and_then(|bar| bar.metal));
+        let known: Vec<[f64; 2]> = metals.iter().flatten().map(Conductor::arc).collect();
+        let known = if known.is_empty() {
+            vec![Conductor::unknown_metal().arc()]
+        } else {
+            known
+        };
+        [0, 1].map(|k| known.iter().map(|arc| arc[k]).sum::<f64>() / known.len() as f64)
+    }
+
     /// Vrai si les batteries, en série, peuvent entretenir un arc : un contact qui s'ouvre est alors
     /// suivi à chaque pas.
     fn can_arc(&self) -> bool {
-        self.driven() && self.batteries.values().map(Battery::emf).sum::<f64>() > ARC
+        let least = (self.bars.values().filter_map(|bar| bar.metal))
+            .map(|metal| metal.arc()[0])
+            .fold(f64::INFINITY, f64::min);
+        self.driven() && self.highest() > least
     }
 
     /// Les arcs qui durent : place, courant (A) et tension (V).
     pub(super) fn arcs(&self) -> impl Iterator<Item = (DVec3, f64, f64)> {
         self.links.iter().filter_map(|link| {
             let current = link.current.abs();
-            if !matches!(link.hold, Hold::Arc(_)) || current < ARC_LEAST {
+            if !matches!(link.hold, Hold::Arc(_)) || current < self.arc_between(link.parts)[1] {
                 return None;
             }
             let [a, b] = [0, 1].map(|k| (self.bars.get(&link.parts[k]), link.places[k]));
@@ -1512,6 +1639,7 @@ impl Scene {
         // Une tension née du mouvement change à chaque pas, un courant qui s'établit aussi.
         let moving = !self.circuit.fields.is_empty()
             || self.circuit.settling
+            || !self.circuit.eddies.is_empty()
             || self.circuit.can_arc() && self.rewired(&self.conductors());
         if moving || self.circuit.steps.is_multiple_of(EVERY) {
             let (rewired, result) = self.rewire(near_magnets);
@@ -1530,6 +1658,9 @@ impl Scene {
             let fast = circuit.swept_fast();
             if settled.is_ok() && !fast.is_empty() {
                 settled = (circuit.sweep(&fast)).and_then(|()| circuit.settle(surface, slabs));
+            }
+            if settled.is_ok() {
+                settled = circuit.whirl(surface, slabs);
             }
             if let Err(error) = settled {
                 for bar in self.circuit.bars.values_mut() {
@@ -1550,9 +1681,15 @@ impl Scene {
     pub(super) fn rewire(&mut self, near: BTreeSet<PartId>) -> (bool, Result<(), ElectricError>) {
         let poses = self.conductors();
         let near = self.couple(&poses, near);
-        if !self.rewired(&poses) && near == self.circuit.near_magnets {
+        let skin = self.circuit.highest() / (PIERCING * SWELLING);
+        let rusted = self.attack.thicker(skin);
+        if !self.rewired(&poses)
+            && near == self.circuit.near_magnets
+            && rusted == self.circuit.rusted
+        {
             return (false, Ok(()));
         }
+        self.circuit.rusted = rusted;
         let result = self.wire(poses, &near);
         self.circuit.near_magnets = near;
         (true, result)
@@ -1617,8 +1754,10 @@ impl Scene {
         let circuit = &mut self.circuit;
         let step = circuit.steps;
         if step.is_multiple_of(EVERY) {
+            // Un circuit ouvert peut se fermer d'un coup : ce qui l'entoure est prêt d'avance.
+            let idle = circuit.idle();
             let strong: Vec<(DVec3, DVec3)> = (circuit.bars.values())
-                .filter(|bar| bar.current.abs() > INDUCING)
+                .filter(|bar| bar.current.abs() > INDUCING || idle && !bar.ports.is_empty())
                 .map(|bar| {
                     let turn = bar.pose.1;
                     let half = 0.5 * bar.size;
@@ -1895,6 +2034,13 @@ impl Scene {
                     // La colle, le mortier et le ciment isolent.
                     Some(Fixing::Glue | Fixing::Mortar | Fixing::Cement) => continue,
                     Some(Fixing::Bolts | Fixing::Nails) => Hold::Clamped(CLAMPED),
+                    // Un écrou ou un clou perce la rouille, le poids d'une pièce non.
+                    _ if [id, other]
+                        .iter()
+                        .any(|id| self.circuit.rusted.contains(id)) =>
+                    {
+                        continue;
+                    }
                     _ => Hold::Resting(9.81 * lightest),
                 };
                 let places = pair.map(|bar| bar.local(touch.center()));
@@ -1969,7 +2115,10 @@ impl Scene {
         let circuit = &mut self.circuit;
         // Ce qui ne se touche plus et portait un courant.
         let mut arcs: Vec<Link> = Vec::new();
-        for link in old.iter().filter(|link| link.current.abs() > ARC_LEAST) {
+        for link in &old {
+            if link.current.abs() < circuit.arc_between(link.parts)[1] {
+                continue;
+            }
             if links.iter().any(|new| new.parts == link.parts) {
                 continue;
             }
@@ -2558,5 +2707,91 @@ mod tests {
         println!("{energy} J, {strongest} A");
         assert!((0.05..50.0).contains(&energy), "{energy} J");
         assert!(strongest > 20.0, "{strongest} A");
+    }
+
+    /// Une plaque isolée au-dessus d'une boucle : repoussée quand le courant s'établit, attirée
+    /// quand il cesse. La charge qui y tourne en tout ne dépend que de la variation du flux :
+    /// `∫ J dt = −σ ΔA`, rendu sans divergence, quelle que soit son inductance.
+    #[test]
+    fn a_changing_current_stirs_a_lone_plate() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        let [x, y] = [2.0, -1.0];
+        put(&mut scene, BATTERY, [x, y - 1.2, 0.1], [0.25, 0.17, 0.20]);
+        for side in [-0.1405, 0.1405] {
+            let size = [0.03, 1.07, 0.03];
+            put(&mut scene, "CUIVRE", [x + side, y - 0.75, 0.015], size);
+        }
+        put(&mut scene, "PIN", [x, y - 0.7, 0.025], [0.1, 0.4, 0.05]);
+        let center = [x, y - 0.7, 0.0525];
+        let plate = put(&mut scene, "ALUMINIUM", center, [0.3, 0.3, 0.005]);
+        run(&mut scene, 0.2);
+        let switch = [x, y - 0.35, 0.045];
+        let switch = put(&mut scene, "CUIVRE", switch, [0.34, 0.03, 0.03]);
+        let mut up = 0.0;
+        for k in 0..60 {
+            scene.step().unwrap();
+            let force = scene.magnetic.force_on(plate);
+            up += force.z * TIME_STEP;
+            if k < 6 {
+                println!("{force} N, {} A", scene.circuit.supplied());
+            }
+        }
+        let bar = &scene.circuit.bars[&plate];
+        let (block, sigma) = (
+            bar.block.as_ref().unwrap(),
+            1.0 / bar.metal.as_ref().unwrap().resistivity(AMBIENT),
+        );
+        let given: Vec<DVec3> = (block.centers().iter())
+            .map(|x| bar.pose.1.inverse() * vector_potential(&scene.circuit.trail, bar.world(*x)))
+            .collect();
+        let expected = block.swirl(&given, sigma).0;
+        let mut turned = vec![DVec3::ZERO; expected.len()];
+        scene.remove_part(switch).unwrap();
+        let mut down = 0.0;
+        for k in 0..60 {
+            scene.step().unwrap();
+            down += scene.magnetic.force_on(plate).z * TIME_STEP;
+            let flows = &scene.circuit.bars[&plate].flows;
+            (turned.iter_mut().zip(flows)).for_each(|(to, j)| *to += *j * TIME_STEP);
+            if k < 6 {
+                println!("{} A", scene.circuit.bars[&plate].current);
+            }
+        }
+        let size = |v: &[DVec3]| v.iter().map(|x| x.length_squared()).sum::<f64>().sqrt();
+        let gap: Vec<DVec3> = (turned.iter().zip(&expected))
+            .map(|(a, b)| *a - *b)
+            .collect();
+        println!("{up} et {down} N·s, écart {}", size(&gap) / size(&expected));
+        assert!(up > 0.0 && down <= 0.0, "{up} {down}");
+        assert!(size(&gap) < 0.05 * size(&expected));
+        assert!(scene.circuit.eddies.is_empty());
+    }
+
+    /// La rouille isole : une barre d'acier posée ne ferme plus le circuit.
+    #[test]
+    fn rust_stops_a_battery() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        let [x, y] = [2.0, -1.0];
+        put(&mut scene, BATTERY, [x, y - 1.2, 0.1], [0.25, 0.17, 0.20]);
+        for side in [-0.1405, 0.1405] {
+            let size = [0.03, 1.07, 0.03];
+            put(&mut scene, "CUIVRE", [x + side, y - 0.75, 0.015], size);
+        }
+        let bar = put(
+            &mut scene,
+            "ACIER",
+            [x, y - 0.35, 0.045],
+            [0.34, 0.03, 0.03],
+        );
+        scene.attack.rust(bar, 0.0);
+        run(&mut scene, 0.3);
+        assert!(scene.circuit.supplied() > 100.0);
+        // Une fleur de rouille, plus mince que ce que 12 V percent, puis 20 µm.
+        scene.attack.rust(bar, 3e-7);
+        run(&mut scene, 0.3);
+        assert!(scene.circuit.supplied() > 100.0);
+        scene.attack.rust(bar, 1e-5);
+        run(&mut scene, 0.3);
+        assert!(scene.circuit.supplied().abs() < 1e-3);
     }
 }

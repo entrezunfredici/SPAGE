@@ -8,6 +8,9 @@ const LORENZ: f64 = 2.443e-8;
 /// 1 µΩ·cm, soit 10⁻⁸ Ω·m, l'unité des tables.
 const UNIT: f64 = 1e-8;
 
+/// Arc du cuivre (13,1 V mesurés), pris aussi pour les métaux sans mesure.
+const ARC: [f64; 2] = [13.0, 0.4];
+
 /// Un métal, vu par le courant.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Conductor {
@@ -17,6 +20,8 @@ pub struct Conductor {
     added: f64,
     /// Température de fusion (K) et chaleur qu'elle prend (J/kg).
     melting: [f64; 2],
+    /// Tension (V) et courant (A) les plus faibles d'un arc.
+    arc: [f64; 2],
     estimated: bool,
 }
 
@@ -41,8 +46,8 @@ impl Conductor {
     /// Métal du catalogue de matériaux, par son nom ; aucun s'il n'a pas de mesure ici.
     ///
     /// Températures et chaleurs de fusion des corps purs : tables du CRC. Celles des alliages
-    /// tombent dans les plages publiées, sauf le 2014, de mémoire ; leurs chaleurs de fusion sont
-    /// des ordres de grandeur, de mémoire.
+    /// tombent dans les plages publiées, sauf le 2014, de mémoire. Chaleurs de fusion du laiton, de
+    /// la fonte et du titane : tables d'ingénieur ; inox, bronzes, 2014 et 6061 : de mémoire.
     pub fn measured(name: &str) -> Option<Self> {
         let (table, added, melting): (&'static [[f64; 2]], f64, [f64; 2]) = match name {
             // Matula, 1979.
@@ -157,9 +162,9 @@ impl Conductor {
             "SODIUM" => (&[[273.0, 4.33], [300.0, 4.93]], 0.0, [370.9, 113e3]),
             // Valeur à 20 °C et coefficient usuels : 4,2e-3, 1,5e-3 par kelvin.
             "ETAIN" => (&[[293.0, 11.5], [493.0, 21.2]], 0.0, [505.1, 60e3]),
-            "LAITON" => (&[[293.0, 6.2], [693.0, 9.92]], 0.0, [1200.0, 180e3]),
+            "LAITON" => (&[[293.0, 6.2], [693.0, 9.92]], 0.0, [1200.0, 168e3]),
             // Une seule valeur, tenue constante.
-            "FONTE" => (&[[293.0, 100.0]], 0.0, [1420.0, 240e3]),
+            "FONTE" => (&[[293.0, 100.0]], 0.0, [1420.0, 126e3]),
             "BRONZE" => (&[[293.0, 14.4]], 0.0, [1200.0, 200e3]),
             // Bronze fritté, un quart de pores : 14,4 / 0,75^1,5 (Bruggeman), estimé.
             "BRONZE HUILE" => (&[[293.0, 22.2]], 0.0, [1200.0, 200e3]),
@@ -167,13 +172,26 @@ impl Conductor {
             "ALU 2014" => (&[[293.0, 3.4]], 0.0, [780.0, 390e3]),
             // Aimants frittés : milieu de 110 à 170, sans mesure à chaud. La ferrite isole.
             "AIMANT NEODYME" => (&[[293.0, 140.0]], 0.0, [1450.0, 250e3]),
-            "TITANE" => (&[[293.0, 42.0]], 0.0, [1941.0, 295e3]),
+            "TITANE" => (&[[293.0, 42.0]], 0.0, [1941.0, 390e3]),
             _ => return None,
+        };
+        // Arcs : cuivre et or mesurés, les autres d'après Holm, de mémoire.
+        let arc = match name {
+            "ARGENT" => [12.0, 0.4],
+            "OR" => [15.0, 0.38],
+            "FER" | "ACIER" | "ACIER CR-MO" | "ACIER INOX" | "FONTE" => [14.0, 0.45],
+            "NICKEL" => [14.0, 0.5],
+            "TUNGSTENE" => [15.0, 1.0],
+            "ZINC" => [10.5, 0.1],
+            "PLATINE" => [17.5, 0.9],
+            "MOLYBDENE" => [17.0, 0.75],
+            _ => ARC,
         };
         Some(Self {
             table,
             added,
             melting,
+            arc,
             estimated: false,
         })
     }
@@ -185,6 +203,7 @@ impl Conductor {
             table: &[[293.0, 50.0]],
             added: 0.0,
             melting: [1500.0, 200e3],
+            arc: ARC,
             estimated: true,
         }
     }
@@ -219,6 +238,11 @@ impl Conductor {
     /// Température de fusion, en K.
     pub fn melting_point(&self) -> f64 {
         self.melting[0]
+    }
+
+    /// Tension (V) et courant (A) sous lesquels un arc ne tient pas.
+    pub fn arc(&self) -> [f64; 2] {
+        self.arc
     }
 
     /// Chaleur de fusion, en J/kg.

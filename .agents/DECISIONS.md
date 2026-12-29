@@ -51,6 +51,7 @@
 | [ADR 0048 — Le magnétisme agit sur les pièces ordinaires](design/adr/0048-magnetism-without-special-parts.md) | Accepté, implémenté |
 | [ADR 0049 — L'inertie des courants et le freinage magnétique](design/adr/0049-coils-eddies-and-wheel.md) | Accepté, implémenté |
 | [ADR 0050 — Arcs, mémoire du fer et freinage rapide](design/adr/0050-arcs-memory-and-fast-braking.md) | Accepté, implémenté |
+| [ADR 0051 — Plaques isolées, freinage de groupe et contacts rouillés](design/adr/0051-lone-plates-and-group-braking.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

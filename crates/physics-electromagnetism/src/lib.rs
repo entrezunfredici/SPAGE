@@ -17,7 +17,7 @@ pub use battery::Battery;
 pub use block::{Block, Port};
 pub use body::{Shock, body_resistance, shock};
 pub use coil::{
-    Bit, Inertia, bits, entering, field_of, inductances, linkage, solve_slowly, swept,
+    Bit, Inertia, bits, consistent, entering, field_of, inductances, linkage, solve_slowly, swept,
     vector_potential,
 };
 pub use conductor::{Conductor, constriction, contact_voltage, heat_conductance};

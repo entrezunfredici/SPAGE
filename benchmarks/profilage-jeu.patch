@@ -1,0 +1,403 @@
+diff --git a/crates/physics-structures/src/lib.rs b/crates/physics-structures/src/lib.rs
+index 6b8f551..f59efed 100644
+--- a/crates/physics-structures/src/lib.rs
++++ b/crates/physics-structures/src/lib.rs
+@@ -10,6 +10,23 @@ mod fracture;
+ mod material;
+ mod world;
+
++use std::sync::atomic::{AtomicU64, Ordering};
++static STATS: [AtomicU64; 29] = [const { AtomicU64::new(0) }; 29];
++/// Compte une recherche de cavité.
++pub fn count_search() {
++    STATS[21].fetch_add(1, Ordering::Relaxed);
++}
++/// Diagnostic chronométrique de la copie isolée.
++pub fn watch(idx: usize, clock: &mut std::time::Instant) {
++    let now = std::time::Instant::now();
++    STATS[idx].fetch_add((now - *clock).as_nanos() as u64, Ordering::Relaxed);
++    *clock = now;
++}
++/// Lecture des compteurs.
++pub fn reset_stats() -> [u64; 29] {
++    std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed))
++}
++
+ pub use analysis::{Effort, Link, Load, solve, utilization};
+ pub use carve::{in_one_piece, subtract};
+ pub use elasticity::Elasticity;
+diff --git a/crates/physics-structures/src/analysis.rs b/crates/physics-structures/src/analysis.rs
+index 7bc253d..080e946 100644
+--- a/crates/physics-structures/src/analysis.rs
++++ b/crates/physics-structures/src/analysis.rs
+@@ -366,14 +366,19 @@ pub(crate) fn solve_kept(factors: &mut Factors, loads: &[Load], links: &[Link])
+         Some(6 * part + k % 6)
+     };
+     let key = key(loads, links);
++    crate::STATS[0].fetch_add(1, crate::Ordering::Relaxed);
+     let found = match factors.kept.iter().position(|f| f.key == key) {
+         Some(found) => found,
+         None => {
++            crate::STATS[1].fetch_add(1, crate::Ordering::Relaxed);
++            let mut t = std::time::Instant::now();
+             let matrix = assemble(loads, links, &pinned, &index);
++            crate::watch(2, &mut t);
+             if factors.kept.len() == KEPT {
+                 factors.kept.remove(0);
+             }
+             factors.kept.push(Factored::new(key, matrix));
++            crate::watch(3, &mut t);
+             factors.kept.len() - 1
+         }
+     };
+diff --git a/crates/physics-structures/src/world.rs b/crates/physics-structures/src/world.rs
+index 06aeabc..770835e 100644
+--- a/crates/physics-structures/src/world.rs
++++ b/crates/physics-structures/src/world.rs
+@@ -1275,8 +1275,11 @@ impl Structures {
+         if !self.pressed.is_empty() {
+             self.push(simulation, &self.pressed, time)?;
+         }
++        let mut t = std::time::Instant::now();
+         simulation.advance()?;
++        crate::watch(4, &mut t);
+         self.evaluate(simulation);
++        crate::watch(5, &mut t);
+         let mut pressed = std::mem::take(&mut self.pressed);
+         pressed.retain(|(id, ..)| self.pieces.contains_key(id) && self.anchored(*id));
+
+diff --git a/apps/sandbox/src/scene.rs b/apps/sandbox/src/scene.rs
+index 2a73f5f..8280059 100644
+--- a/apps/sandbox/src/scene.rs
++++ b/apps/sandbox/src/scene.rs
+@@ -2157,6 +2157,8 @@ impl Scene {
+     /// Avance d'un pas, remplace les pièces fendues par leurs morceaux et
+     /// retire les pièces parties trop loin.
+     pub fn step(&mut self) -> Result<(), SimulationError> {
++        use physics_structures::watch;
++        let mut z = std::time::Instant::now();
+         self.started = true;
+         if let Some(player) = &self.player {
+             player.drive(&mut self.simulation, self.target, GRAVITY, TIME_STEP)?;
+@@ -2164,14 +2166,19 @@ impl Scene {
+         self.couple_soft();
+         self.blow()?;
+         self.pour();
++        let mut start_confine = std::time::Instant::now();
+         self.confine();
++        watch(19, &mut start_confine);
+         if self.enclosed != self.chambers.any() {
+             self.enclosed = !self.enclosed;
+             self.quicken();
+         }
+         self.spin_up();
++        watch(6, &mut z);
+         self.attract()?;
++        watch(7, &mut z);
+         let motions = self.motions();
++        watch(8, &mut z);
+         let before = self.simulation.step();
+         let coarse = (self.eco && self.crowded()).then_some(FRAGMENTS);
+         self.structures.set_fragments(coarse);
+@@ -2187,11 +2194,17 @@ impl Scene {
+                 return Err(error);
+             }
+         };
++        watch(9, &mut z);
+         self.electrify()?;
++        watch(10, &mut z);
+         self.burn()?;
++        watch(11, &mut z);
+         self.corrode()?;
++        watch(12, &mut z);
+         self.listen(&motions);
++        watch(13, &mut z);
+         self.falls(&motions);
++        watch(14, &mut z);
+         for broke in report.broken {
+             self.report([broke.part]);
+             let place = match broke.support {
+@@ -2216,6 +2229,7 @@ impl Scene {
+             self.lighten(&pieces)?;
+             self.crack(&pieces);
+         }
++        watch(15, &mut z);
+         let gone: Vec<PartId> = self
+             .objects
+             .keys()
+@@ -2228,6 +2242,7 @@ impl Scene {
+             }
+             self.structures.remove(&mut self.simulation, id)?;
+         }
++        watch(16, &mut z);
+         if let Some(tape) = &mut self.tape {
+             tape.steps += 1;
+             if tape.steps.is_multiple_of(u64::from(STEPS_PER_IMAGE)) {
+diff --git a/apps/sandbox/src/scene/load.rs b/apps/sandbox/src/scene/load.rs
+index e609e8b..fcb3324 100644
+--- a/apps/sandbox/src/scene/load.rs
++++ b/apps/sandbox/src/scene/load.rs
+@@ -23,6 +23,173 @@ use super::*;
+
+ /// Départs différents par scène à chocs.
+ const DRAWS: u32 = 5;
++
++#[test]
++#[ignore]
++fn profile_electric() {
++    use physics_structures::reset_stats;
++    println!("label,start,mean,mag,elec,conduct,rewire,prep,settle,whirl,slow,forces");
++    for k in [Kind::Coil, Kind::Wheel, Kind::Magnets, Kind::Circuit] {
++        let mut s = Scene::new(k).unwrap();
++        for start in (0..240).step_by(30) {
++            reset_stats();
++            let clock = Instant::now();
++            run(&mut s, 30);
++            let mean = clock.elapsed().as_secs_f64() * 1000. / 30.;
++            let counts = reset_stats();
++            print!("{},{start},{mean:.4}", k.name());
++            for i in [7, 10, 22, 23, 24, 25, 26, 27, 28] {
++                print!(",{:.5}", counts[i] as f64 / 30e6);
++            }
++            println!();
++        }
++    }
++}
++
++#[test]
++#[ignore]
++fn profile_chamber() {
++    use physics_structures::reset_stats;
++    println!("label,start,n,total_ms,confine_ms,look_ms,calls,sleep");
++    let trace = |name: &str, s: &mut Scene, windows: &[(u32, u32)]| {
++        let mut done = 0;
++        for &(start, n) in windows {
++            run(s, start - done);
++            reset_stats();
++            let clock = Instant::now();
++            run(s, n);
++            let total = clock.elapsed().as_secs_f64() * 1000. / f64::from(n);
++            let counts = reset_stats();
++            let avg = |i: usize| counts[i] as f64 / 1e6 / f64::from(n);
++            println!(
++                "{name},{start},{n},{total:.4},{:.4},{:.4},{},{}",
++                avg(19),
++                avg(20),
++                counts[21],
++                s.view().asleep()
++            );
++            done = start + n;
++        }
++    };
++    for (name, _, _, build) in LOADS {
++        match name {
++            "macon-60-repos" | "macon-100-repos" => {
++                trace(name, &mut build(0.), &[(0, 60), (540, 60), (780, 60)])
++            }
++            "macon-60-choc" | "decor-3000" => trace(name, &mut build(0.), &[(0, 120)]),
++            _ => (),
++        }
++    }
++}
++
++#[test]
++#[ignore]
++fn profile_spage() {
++    use physics_structures::{reset_stats, watch};
++    use std::hint::black_box;
++    println!(
++        "label,n,pieces,sleep,mean,p95,worst30,solves,miss,assemble,factor,core,evaluate,pre,mag,motions,advance,electric,burn,corrode,listen,falls,breakage,far,view,draw,hash"
++    );
++    let run_profile = |name: &str, s: &mut Scene, n: usize| {
++        let mut ts = Vec::new();
++        reset_stats();
++        for i in 0..n {
++            let clock = Instant::now();
++            s.step().unwrap();
++            ts.push(clock.elapsed().as_secs_f64() * 1000.);
++            black_box(s.take_noises());
++            black_box(s.take_events());
++            if i % 2 == 1 {
++                let mut t = Instant::now();
++                let view = s.view();
++                watch(17, &mut t);
++                black_box(view.drawn(false).collect::<Vec<_>>());
++                watch(18, &mut t);
++            }
++        }
++        let totals = reset_stats();
++        let mut hash = DefaultHasher::new();
++        for b in s.view().drawn(false) {
++            for value in b
++                .position
++                .to_array()
++                .into_iter()
++                .chain(b.orientation.to_array())
++            {
++                value.to_bits().hash(&mut hash);
++            }
++        }
++        let w = ts
++            .windows(30)
++            .map(|w| w.iter().sum::<f64>())
++            .fold(0., f64::max);
++        ts.sort_by(f64::total_cmp);
++        print!(
++            "{name},{n},{},{},{:.4},{:.4},{w:.2},{},{}",
++            s.len(),
++            s.view().asleep(),
++            ts.iter().sum::<f64>() / n as f64,
++            ts[n * 95 / 100],
++            totals[0],
++            totals[1]
++        );
++        for i in 2..=18 {
++            print!(
++                ",{:.5}",
++                totals[i] as f64 / 1e6 / (if i >= 17 { n / 2 } else { n }) as f64
++            );
++        }
++        println!(",{:016x}", hash.finish());
++    };
++    for (name, draws, n, build) in LOADS {
++        if !matches!(
++            name,
++            "macon-60-repos" | "macon-100-repos" | "macon-60-choc" | "decor-3000"
++        ) {
++            continue;
++        }
++        for i in 0..draws {
++            let mut s = build((i as f64 - (draws / 2) as f64) * 0.004);
++            run_profile(&format!("{name}-{i}"), &mut s, n);
++            if name.ends_with("repos") {
++                run(&mut s, 480);
++                run_profile(&format!("{name}-late"), &mut s, 60);
++            }
++        }
++    }
++    for k in [
++        Kind::Site,
++        Kind::Wall,
++        Kind::Tower,
++        Kind::Shapes,
++        Kind::Soft,
++        Kind::Water,
++        Kind::Lava,
++        Kind::Air,
++        Kind::States,
++        Kind::Melting,
++        Kind::Boiling,
++        Kind::Fire,
++        Kind::Oil,
++        Kind::Blast,
++        Kind::Machine,
++        Kind::Cell,
++        Kind::Alkali,
++        Kind::Rust,
++        Kind::Mixture,
++        Kind::Piston,
++        Kind::Steam,
++        Kind::Engine,
++        Kind::Mechanisms,
++        Kind::Circuit,
++        Kind::Magnets,
++        Kind::Coil,
++        Kind::Wheel,
++    ] {
++        let mut s = Scene::new(k).unwrap();
++        run_profile(k.name(), &mut s, 240);
++    }
++}
+ /// Pas d'un quart de seconde de jeu.
+ const QUARTER: usize = 30;
+ /// Vitesse voulue au pire quart de seconde, en % du temps réel.
+diff --git a/apps/sandbox/src/scene/chamber.rs b/apps/sandbox/src/scene/chamber.rs
+index 94e608e..263c9ae 100644
+--- a/apps/sandbox/src/scene/chamber.rs
++++ b/apps/sandbox/src/scene/chamber.rs
+@@ -223,6 +223,14 @@ impl Chambers {
+
+     /// Cherche les volumes fermés qui touchent la pièce `id`.
+     fn look_around(&mut self, id: PartId, sides: &[Side], basin: Basin) -> bool {
++        physics_structures::count_search();
++        let mut clock = std::time::Instant::now();
++        let found = self.search_around(id, sides, basin);
++        physics_structures::watch(20, &mut clock);
++        found
++    }
++
++    fn search_around(&mut self, id: PartId, sides: &[Side], basin: Basin) -> bool {
+         let Some(piece) = sides.iter().find(|s| s.id == id) else {
+             return false;
+         };
+diff --git a/apps/sandbox/src/scene/circuit.rs b/apps/sandbox/src/scene/circuit.rs
+index d5b8de5..2d8bb29 100644
+--- a/apps/sandbox/src/scene/circuit.rs
++++ b/apps/sandbox/src/scene/circuit.rs
+@@ -1328,7 +1328,9 @@ impl Circuit {
+                 before: &flux,
+                 duration,
+             };
++            let mut timer = std::time::Instant::now();
+             (found, lead) = solve_slowly(nodes, branches, fed, inertia)?;
++            physics_structures::watch(27, &mut timer);
+             let trail_now = coils.trail(&entered(&found));
+             // L'aimantation suit le courant, sans dépasser la saturation.
+             let after = answer(&trail_now);
+@@ -1619,6 +1621,12 @@ impl Circuit {
+ impl Scene {
+     /// Calcule les courants, s'ils ont pu changer.
+     pub(super) fn conduct(&mut self) {
++        let mut clock = std::time::Instant::now();
++        self.timed_conduct();
++        physics_structures::watch(22, &mut clock);
++    }
++
++    fn timed_conduct(&mut self) {
+         let is_battery = |o: &Object| o.visual.material.is_some_and(|m| m.name == BATTERY);
+         let near_magnets = self.magnetic.stirred();
+         if near_magnets.is_empty() && !self.objects.values().any(is_battery) {
+@@ -1642,7 +1650,9 @@ impl Scene {
+             || !self.circuit.eddies.is_empty()
+             || self.circuit.can_arc() && self.rewired(&self.conductors());
+         if moving || self.circuit.steps.is_multiple_of(EVERY) {
++            let mut probe = std::time::Instant::now();
+             let (rewired, result) = self.rewire(near_magnets);
++            physics_structures::watch(23, &mut probe);
+             let rewired = std::mem::take(&mut self.circuit.fresh) || rewired;
+             if rewired || self.circuit.steps.is_multiple_of(EVERY) {
+                 self.dip();
+@@ -1654,14 +1664,17 @@ impl Scene {
+             let fire = &self.fire;
+             let surface = |id| fire.as_ref().and_then(|f| f.surface(id)).unwrap_or(AMBIENT);
+             let (circuit, slabs) = (&mut self.circuit, &mut self.magnetic.slabs);
++            physics_structures::watch(24, &mut probe);
+             let mut settled = result.and_then(|()| circuit.settle(surface, slabs));
+             let fast = circuit.swept_fast();
+             if settled.is_ok() && !fast.is_empty() {
+                 settled = (circuit.sweep(&fast)).and_then(|()| circuit.settle(surface, slabs));
+             }
++            physics_structures::watch(25, &mut probe);
+             if settled.is_ok() {
+                 settled = circuit.whirl(surface, slabs);
+             }
++            physics_structures::watch(26, &mut probe);
+             if let Err(error) = settled {
+                 for bar in self.circuit.bars.values_mut() {
+                     (bar.power, bar.current) = (0.0, 0.0);
+diff --git a/apps/sandbox/src/scene/magnetism.rs b/apps/sandbox/src/scene/magnetism.rs
+index eae968d..919dc62 100644
+--- a/apps/sandbox/src/scene/magnetism.rs
++++ b/apps/sandbox/src/scene/magnetism.rs
+@@ -528,9 +528,11 @@ impl Scene {
+             }
+             return Ok(());
+         }
++        let mut timer = std::time::Instant::now();
+         if self.magnetic_pieces() {
+             self.magnetic_forces();
+         }
++        physics_structures::watch(28, &mut timer);
+         self.tighten();
+         self.magnetic.trace();
+         if !self.magnetic.stirred.is_empty() {

@@ -767,7 +767,7 @@ Eau enfermée, ajouts :
 | Bois dans une cuve fermée | Archimède | À moins de 15 % ; l'acier reste au fond |
 | Piston lancé | Un joint qui frotte l'arrête | 18, 9 puis 0,3 mm en 1,5 s |
 | Soupape chargée pour 30 kPa sur une chaudière trop chauffée | Pression limitée par son poids | 28,9 kPa au plus, levée de 9 mm ; accepté de 95 à 115 % |
-| Machine à soupapes, 120 s simulées, dont une centaine sans démarreur ; 80 s dans le test | Plus vite que les 4 rad/s du démarreur, par la vapeur seule ; chaudière tenue par son poids | 99 tours en 120 s, 7,8 rad/s au plus à la fin, 69 kPa au plus, rien de cassé ; accepté dès 40 tours en 80 s, 4,8 rad/s et sous 90 kPa. Contrôle de bon fonctionnement, sans référence publiée |
+| Machine à soupapes, 120 s simulées, dont une centaine sans démarreur ; 80 s dans le test | Plus vite que les 4 rad/s du démarreur, par la vapeur seule ; chaudière tenue par son poids | 92 tours en 120 s, 8,9 rad/s au plus à la fin, 66 kPa au plus, rien de cassé ; accepté dès 40 tours en 80 s, 4,8 rad/s et sous 90 kPa. Contrôle de bon fonctionnement, sans référence publiée |
 | Plaque sur le trou entre deux boîtes, 20 kPa dessus ou dessous | Plaquée, ou soulevée | 20,0 kPa tenus ; levée de 1 cm, écart final 2,7 kPa |
 | Cloison retirée puis remise entre deux boîtes | `p V` ajoutés, puis détente dans la place de la plaque | Moins de 0,1 % ; tolérance 2 % |
 | Échange entre deux volumes par un orifice | Débit isentropique ; masse et énergie conservées | 1 % |
@@ -828,7 +828,7 @@ Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pou
 | --- | --- | --- |
 | Champ sur l'axe d'un aimant pavé | Formule des fabricants | `1e-3` |
 | Forces de deux aimants l'un sur l'autre | Opposées, moments compris | `1e-12` |
-| Aimant contre une plaque de fer | Aimant image | 6 à 14 % mesurés |
+| Aimant contre une plaque de fer | Aimant image | 6 à 14 % mesurés ; 15 à 31 % avec le découpage du jeu, de 2 à 20 mm |
 | Aimant et fer, ou deux aimants, qui se recouvrent de 0,01 à 0,5 mm | Force au contact | 10 % |
 | Scène `aimant`, 3 s à côté de 2 200 A | Ce qui est collé le reste | Moins de 5 mm |
 | Inox et cuivre devant un aimant | Aucune force | Exact |
@@ -840,8 +840,12 @@ Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pou
 | Bobine à noyau ouverte à plus de 500 A | Étincelle, courant dans l'anneau voisin | 10 J mesurés |
 | Première fermeture, avec et sans noyau | Le noyau retient plus le courant | Manque au premier pas plus que doublé |
 | Une batterie, puis quatre en série, contact qui s'ouvre | Arc seulement au-dessus de 13 V | Exact |
-| Aimant rapide sur une plaque de cuivre | Reitz, 1970 | Traînée 20 % jusqu'à `w`, du simple au double à `3 w` ; portance 10 % |
+| Aimant rapide sur une plaque de cuivre | Reitz, 1970 | Traînée 20 % à `0,1 w`, 10 % à `w`, 25 % à `3 w` ; portance 10 % ; chaleur égale au travail à 2 % |
 | Aimant et plaque libres | Ils finissent ensemble, quantité de mouvement gardée | `1e-6` |
+| Plaque isolée quand un courant voisin s'arrête | Charge qui y tourne : `∫ J dt = −σ ΔA` | 5 % (mesuré : 0,1 %) |
+| Trois corps libres, un aimant entre deux plaques ou l'inverse | Somme des forces nulle, ils finissent ensemble | `1e-9` N |
+| Boule d'acier sur un aimant | Tenue par un seul point, sans traverser | Plus de 7 fois son poids au lieu de 5,9 ; 0,5 mm |
+| Barre rouillée de 10 µm sur une batterie de 12 V | Aucun courant ; il passe à 0,3 µm | Exact |
 | Tige d'acier trempé de 30 cm, aimant retiré | Elle reste aimantée ; un cube non | 0,09 T et 0,007 T mesurés |
 | Aimant dans un tube de cuivre | Vitesse limite calculée, 0,043 m/s | 0,047 m/s ; chaleur à 1,3 % du travail du poids |
 | Roue de Faraday, deux orientations | Tourne après 0,75 s et 2 s | Plus de 3 rad/s (mesuré : 4,7) |

@@ -206,14 +206,25 @@ pub fn swept(
     if given.len() != speeds.len() {
         return Err(ElectricError::InvalidInput("une vitesse par maille"));
     }
+    consistent(given, precision, |fields| {
+        let more = own(fields)?;
+        Ok(speeds.iter().zip(more).map(|(v, b)| v.cross(b)).collect())
+    })
+}
+
+/// Champ (V/m, un par maille) qui se compte lui-même : `e = given + own(e)`, `own` étant linéaire,
+/// à `precision` près. Pour des courants dont le champ agit sur eux-mêmes.
+pub fn consistent(
+    given: &[DVec3],
+    precision: f64,
+    own: impl Fn(&[DVec3]) -> Result<Vec<DVec3>, ElectricError>,
+) -> Result<Vec<DVec3>, ElectricError> {
     let flat = |x: &[DVec3]| x.iter().flat_map(|v| v.to_array()).collect::<Vec<f64>>();
     let vectors = |x: &[f64]| x.chunks(3).map(DVec3::from_slice).collect::<Vec<DVec3>>();
     let apply = |x: &[f64]| -> Result<Vec<f64>, ElectricError> {
         let fields = vectors(x);
         let more = own(&fields)?;
-        let left: Vec<DVec3> = (fields.iter().zip(speeds).zip(more))
-            .map(|((e, v), b)| *e - v.cross(b))
-            .collect();
+        let left: Vec<DVec3> = (fields.iter().zip(more)).map(|(e, own)| *e - own).collect();
         Ok(flat(&left))
     };
     Ok(vectors(&gmres(apply, &flat(given), precision)?))

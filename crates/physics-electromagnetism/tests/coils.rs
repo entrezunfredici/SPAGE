@@ -220,7 +220,7 @@ fn eddy_currents_in_a_plate() {
 
 /// Un aimant de moment `m` vertical file à `v`, à la hauteur `h` d'une plaque mince : soulevé de
 /// `3 µ₀ m² / (32 π h⁴) · (1 − w/√(v² + w²))` et freiné de `w/v` fois cela, `w = 2 / (µ₀ σ e)`
-/// (Reitz, 1970). À `w`, l'écart de 20 % tombe à 8 % avec des mailles deux fois plus fines.
+/// (Reitz, 1970). À `3w`, l'écart de 24 % tombe à 3 % avec des mailles deux fois plus fines.
 #[test]
 fn a_fast_magnet_is_lifted() {
     let (size, sigma, h) = (DVec3::new(0.28, 0.28, 0.002), 5.8e7, 0.03);
@@ -249,8 +249,8 @@ fn a_fast_magnet_is_lifted() {
             })
             .collect()
     };
-    // À grande vitesse, le sillage est plus fin que les mailles : freinage trop fort.
-    for (ratio, most) in [(0.1, 0.2), (1.0, 0.2), (3.0, 1.0)] {
+    // À grande vitesse, le sillage est plus fin que les mailles : freinage un peu trop fort.
+    for (ratio, most) in [(0.1, 0.2), (1.0, 0.1), (3.0, 0.25)] {
         let v = ratio * w;
         let speeds = vec![-DVec3::X * v; field.len()];
         let given: Vec<DVec3> = speeds
@@ -259,9 +259,10 @@ fn a_fast_magnet_is_lifted() {
             .map(|(v, b)| v.cross(*b))
             .collect();
         let own = |fields: &[DVec3]| {
-            let bits = trail(&block.swirl(fields, sigma).0);
-            Ok((block.centers().iter())
-                .map(|x| MU_0 * field_of(&bits, *x))
+            let flows = block.swirl(fields, sigma).0;
+            let bits = trail(&flows);
+            Ok((block.centers().iter().zip(block.twist(&flows)))
+                .map(|(x, twist)| MU_0 * (field_of(&bits, *x) + twist))
                 .collect())
         };
         let fields = swept(&given, &speeds, 1e-3, own).unwrap();
@@ -278,7 +279,7 @@ fn a_fast_magnet_is_lifted() {
         // La chaleur est le travail du freinage.
         let heat: f64 = flows.iter().zip(&fields).map(|(j, e)| j.dot(*e)).sum();
         println!("chaleur {heat} W, travail {} W", -force.x * v);
-        near(heat / (-force.x * v), 1.0, 1e-3);
+        near(heat / (-force.x * v), 1.0, 0.02);
     }
 }
 

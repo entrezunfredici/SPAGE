@@ -836,7 +836,7 @@ pub fn valve_engine() -> Gadget {
         let (middle, half, lifted) = if side > 0.0 {
             (80.0_f64, 75.0_f64, outlet)
         } else {
-            (240.0, 63.0, inlet)
+            (246.0, 69.0, inlet)
         };
         let (sin, cos) = middle.to_radians().sin_cos();
         let cam = [OFF * sin, SIDE * side, SHAFT + OFF * cos];

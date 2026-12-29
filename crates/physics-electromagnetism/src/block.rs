@@ -389,6 +389,53 @@ impl Block {
         &self.centers
     }
 
+    /// Champ (A/m) que chaque maille ajoute en son centre quand les courants `flows` (A·m) varient
+    /// d'une maille à l'autre, et que des bouts de courant ponctuels oublient :
+    /// `c g² rot J / 4π` dans un volume, `c g e rot J / 4π` dans une plaque d'une seule couche,
+    /// `g` étant le côté des mailles et `e` l'épaisseur.
+    ///
+    /// `c` est l'écart entre l'intégrale et la somme sur un réseau cubique ou carré de `x²/r³` :
+    /// un tiers de 2,837, ou la moitié de 3,900 (constantes d'Epstein de ces réseaux).
+    pub fn twist(&self, flows: &[DVec3]) -> Vec<DVec3> {
+        let mut found = vec![DVec3::ZERO; self.centers.len()];
+        if flows.len() != found.len() {
+            return found;
+        }
+        let density = |cell: usize| flows[cell] / self.sizes[cell].element_product();
+        // Pente de la densité selon chaque axe, moyenne des deux côtés.
+        let mut slopes = vec![[(DVec3::ZERO, 0.0); 3]; found.len()];
+        let mut layered = [false; 3];
+        for &(a, b, _) in &self.between {
+            let gap = self.centers[b] - self.centers[a];
+            let axis = usize::from(gap.y.abs() > gap.x.abs().max(gap.z.abs()))
+                + 2 * usize::from(gap.z.abs() > gap.x.abs().max(gap.y.abs()));
+            layered[axis] = true;
+            let slope = (density(b) - density(a)) / gap[axis];
+            for cell in [a, b] {
+                slopes[cell][axis].0 += slope;
+                slopes[cell][axis].1 += 1.0;
+            }
+        }
+        let axes = layered.iter().filter(|x| **x).count();
+        if axes < 2 {
+            return found;
+        }
+        for ((found, slopes), size) in found.iter_mut().zip(&slopes).zip(&self.sizes) {
+            let [x, y, z] = slopes.map(|(sum, count)| sum / f64::max(count, 1.0));
+            let turn = DVec3::new(y.z - z.y, z.x - x.z, x.y - y.x);
+            *found = match layered.iter().position(|x| !x) {
+                Some(thin) => {
+                    let mut only = DVec3::ZERO;
+                    only[thin] = turn[thin];
+                    let side = (size.element_product() / size[thin]).sqrt();
+                    0.5 * 3.900 * side * size[thin] * only
+                }
+                None => 2.837 / 3.0 * size.element_product().cbrt().powi(2) * turn,
+            } / (4.0 * std::f64::consts::PI);
+        }
+        found
+    }
+
     /// Côtés de chaque maille, en m.
     pub fn sizes(&self) -> &[DVec3] {
         &self.sizes

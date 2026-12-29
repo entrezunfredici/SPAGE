@@ -1492,6 +1492,9 @@ dependencies = [
 [[package]]
 name = "physics-electromagnetism"
 version = "0.1.0"
+dependencies = [
+ "engine-core",
+]
 
 [[package]]
 name = "physics-fluids"

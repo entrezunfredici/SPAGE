@@ -43,7 +43,7 @@ const USAGE: &str = "\
 Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition
                 | feu | petrole | explosion | machine | pile | sodium
                 | rouille | melange | piston | vapeur | moteur | mecanismes
-                | circuit] [options]
+                | circuit | aimant | bobine | roue] [options]
 
 La fenêtre s'ouvre sur le choix du mode : jeu ou laboratoire.
 
@@ -88,7 +88,8 @@ Commandes dans la fenêtre :
   0 et suivantes  scènes fonte, ebullition, feu, petrole et explosion
                   (toutes sont aussi dans le menu, ligne SCENE, avec
                   machine, pile, sodium, rouille, melange, piston,
-                  vapeur, moteur, mecanismes et circuit)
+                  vapeur, moteur, mecanismes, circuit, aimant,
+                  bobine et roue)
   flèches         scène etats : température (gauche, droite), pression (haut, bas) ;
                   fonte et ebullition : chaleur du fond (haut, bas) ;
                   machine : cycle (gauche, droite), source chaude (haut, bas) ;
@@ -221,6 +222,18 @@ fn main() -> ExitCode {
             }
             "circuit" => {
                 kind = Kind::Circuit;
+                true
+            }
+            "aimant" => {
+                kind = Kind::Magnets;
+                true
+            }
+            "bobine" => {
+                kind = Kind::Coil;
+                true
+            }
+            "roue" => {
+                kind = Kind::Wheel;
                 true
             }
             "--screenshot" => {

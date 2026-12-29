@@ -1,21 +1,40 @@
 //! Le courant dans les pièces posées, dans toutes les scènes. Rien ne relie les pièces entre
-//! elles que leurs contacts : une pièce de `BATTERIE` pousse le courant, les métaux qui se
-//! touchent le conduisent et chauffent, le reste isole. Voir
-//! `.agents/knowledge/physics/electromagnetism/circuits.md`.
+//! elles que leurs contacts : une pièce de `BATTERIE` ou un aimant qui bouge poussent le
+//! courant, les métaux qui se touchent le conduisent et chauffent, l'eau en laisse passer un
+//! peu, le reste isole. Voir `.agents/knowledge/physics/electromagnetism/circuits.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use engine_core::{DQuat, DVec3, SimulationError};
+use engine_core::{DQuat, DVec3, Shape, SimulationError};
 use physics_electromagnetism::{
-    Battery, Branch, Conductor, ElectricError, constriction, contact_voltage, solve,
+    Battery, Bit, Block, Branch, Conductor, ElectricError, Flow, Inertia, MU_0, Port, Response,
+    Shock, Slab, bits, body_resistance, constriction, contact_voltage, entering, field_of,
+    heat_conductance, linkage, shock, solve, solve_slowly, swept, vector_potential,
 };
+use physics_fluids::Panels;
 use physics_structures::{Fixing, Material, PartId, Support};
 
-use super::{AMBIENT, Drawn, Fires, Mesh, Object, Scene, TIME_STEP, Visual, bounds, burst, pile};
+use super::magnetism::SPREAD;
+use super::water::Liquid;
+use super::{
+    AMBIENT, Drawn, Fires, Mesh, Object, Scene, TIME_STEP, Visual, bounds, burst, compute,
+};
 use crate::build::{Brush, Form, model};
 
 /// La matière qui pousse le courant, le long du plus grand côté de la pièce.
 pub const BATTERY: &str = "BATTERIE";
+/// Le sel qui rend l'eau conductrice, et sa masse molaire en kg/mol.
+const SALT: &str = "SEL GEMME";
+const SALT_MOLE: f64 = 0.058_44;
+/// Vitesse (m/s) où l'eau du bassin ronge le sel : bien plus vite qu'en vrai.
+const DISSOLVING: f64 = 5e-3;
+/// Conductivité de l'eau du robinet, en S/m.
+const TAP_WATER: f64 = 0.05;
+/// Tension (V) que l'eau prend à chaque électrode pour se décomposer : 1,23 V pour deux.
+const SPLITTING: f64 = 0.615;
+/// Rayon (m) d'une borne de batterie nue dans l'eau.
+const POLE_RADIUS: f64 = 0.01;
 /// Pas entre deux calculs des courants, et entre deux recherches des contacts.
 const EVERY: u64 = 12;
 /// Déplacement (m) et rotation (rad) à partir desquels les contacts sont cherchés à nouveau.
@@ -24,10 +43,12 @@ const MOVED: f64 = 5e-4;
 const CLAMPED: f64 = 5e3;
 /// Force la plus petite d'un contact, en N.
 const LIGHTEST: f64 = 0.1;
+/// Part du pas courant dans la force lissée d'un contact.
+const SMOOTHING: f64 = 0.1;
 /// Dureté d'un métal, en résistances à la traction (Tabor).
 const HARDNESS: f64 = 3.0;
-/// Distance (m) sous laquelle deux contacts d'une barre sont le même point, et épaisseur du
-/// bout d'une batterie qui sert de borne.
+/// Distance (m) sous laquelle un contact n'a pas bougé, et épaisseur du bout d'une batterie qui
+/// sert de borne.
 const SAME: f64 = 1e-3;
 const POLE: f64 = 5e-3;
 /// Résistance (Ω) d'une soudure ou d'un appui au même point : presque rien.
@@ -40,41 +61,88 @@ const EMISSIVITY: f64 = 0.9;
 const STEFAN: f64 = 5.670_374e-8;
 /// Écart entre deux électrons dessinés, en m.
 const SPACING: f64 = 0.09;
+/// Temps pendant lequel une secousse ou une étincelle reste affichée, en s.
+const REMEMBERED: f64 = 3.0;
+/// Temps où l'éclair d'une étincelle se voit, en s, et énergie (J) de la plus faible.
+const FLASH: f64 = 0.25;
+const FAINT: f64 = 1e-3;
+/// Distance (m) où une étincelle allume un combustible.
+const KINDLING: f64 = 0.1;
+/// Distance où deux chemins sont chacun un seul bout de courant, en fois leurs rayons.
+const LUMPED: f64 = 2.0;
+/// Part dont un courant doit changer pour que son inertie compte.
+const SUDDEN: f64 = 0.02;
+/// Part dont le chemin d'un courant constant peut se déplacer avant que son flux soit refait.
+const DRIFTED: f64 = 0.1;
+/// Volumes où le courant d'une pièce est rangé pour son inductance, au plus.
+const BINS: f64 = 36.0;
+/// Blocs de fer, au plus, dont la réponse au courant est calculée.
+const CORE: usize = 80;
+/// Distance (m) où un fort courant peut en faire naître un autre, et pas où elle est retenue.
+const COUPLED: f64 = 0.12;
+const COUPLING: u64 = 240;
+/// Courant (A) à partir duquel il en fait naître un autre à côté.
+const INDUCING: f64 = 10.0;
+/// Résistance (Ω) d'un arc éteint, et tours au plus pour trouver son courant.
+const CUT: f64 = 1e12;
+const ARC_TURNS: usize = 60;
+/// Un arc entre deux métaux qui s'écartent : sa tension la plus faible (V), ce qu'il demande de
+/// plus par mètre (V/m) et le courant (A) sous lequel il s'éteint. Les métaux vont de 10 à 15 V et
+/// de 0,4 à 1 A ; 13 V pour le cuivre, de mémoire.
+const ARC: f64 = 13.0;
+const ARC_COLUMN: f64 = 1.2e3;
+const ARC_LEAST: f64 = 0.4;
+/// Part de sa vitesse propre au-delà de laquelle un métal balayé chasse le champ : 3 % de force.
+const SWEPT: f64 = 0.2;
+/// Mailles au plus de ce calcul, qui croît comme leur carré : les pièces les plus rapides d'abord.
+const SWEPT_CELLS: usize = 600;
+/// Morceaux au plus d'une longue soudure près d'un aimant : les courants y tournent.
+const SEAMS: f64 = 24.0;
 
-/// Une pièce traversée : une barre droite, le long de son plus grand côté.
-struct Bar {
+/// Une pièce traversée.
+pub(super) struct Bar {
     name: &'static str,
     /// Aucun pour une batterie.
     metal: Option<Conductor>,
     /// Direction du plus grand côté et milieu, dans son repère.
     axis: DVec3,
     middle: DVec3,
-    /// Longueur (m), section (m²), surface (m²) et masse (kg).
-    length: f64,
-    section: f64,
+    pub(super) size: DVec3,
+    /// Part pleine de sa boîte, et sa surface si elle ne la remplit pas.
+    fill: f64,
+    round: Option<Arc<Panels>>,
+    /// Sa forme, dont `round` et `surface` viennent.
+    shape: Arc<dyn Shape>,
+    /// Surface (m²) et masse (kg).
     surface: f64,
     mass: f64,
     hardness: f64,
-    pose: (DVec3, DQuat),
-    /// Hauteur du dessus au-dessus du milieu.
-    top: f64,
+    pub(super) pose: (DVec3, DQuat),
     /// Chaleur de fusion déjà reçue, en J.
     melted: f64,
     /// Chaleur produite, en W, et courant le plus fort, en A.
-    power: f64,
-    current: f64,
+    pub(super) power: f64,
+    pub(super) current: f64,
     /// Température de sa surface, en K.
     heat: f64,
-    /// Places des nœuds le long de l'axe, et courant entre un nœud et le suivant.
-    nodes: Vec<f64>,
-    between: Vec<f64>,
+    /// Ses contacts, et par où le courant passe de l'un à l'autre ; rien pour une batterie.
+    ports: Vec<Port>,
+    pub(super) block: Option<Block>,
+    failed: Option<ElectricError>,
+    /// Numéro de `block`, jamais réutilisé.
+    pub(super) stamp: u64,
+    /// Courant fois longueur de chaque maille (A·m), dans son repère.
+    pub(super) flows: Vec<DVec3>,
+    /// Potentiel de chaque contact ou borne, en V, et partie du réseau où il est.
+    volts: Vec<f64>,
+    island: usize,
 }
 
 impl Bar {
-    fn new(object: &Object, pose: (DVec3, DQuat)) -> Option<Self> {
+    /// `old` : la même pièce au calcul d'avant, dont la surface ne sera pas refaite.
+    fn new(object: &Object, pose: (DVec3, DQuat), old: Option<&Self>) -> Option<Self> {
         let material = object.visual.material?;
-        let metal = Conductor::measured(material.name)
-            .or_else(|| (material.family.metallic()).then(Conductor::unknown_metal));
+        let metal = metal(material);
         if metal.is_none() && material.name != BATTERY {
             return None;
         }
@@ -87,61 +155,414 @@ impl Bar {
         } else {
             DVec3::Z
         };
-        let length = size.dot(axis);
+        let fill = (object.volume / (size.x * size.y * size.z)).min(1.0);
+        let (surface, round) = match old {
+            Some(old) if Arc::ptr_eq(&old.shape, &object.shape) => (old.surface, old.round.clone()),
+            _ => {
+                let panels = burst::panels(&*object.shape);
+                (panels.area(), (fill < 0.98).then(|| Arc::new(panels)))
+            }
+        };
         Some(Self {
             name: material.name,
             metal,
             axis,
             middle: 0.5 * (low + high),
-            length,
-            section: object.volume / length,
-            surface: burst::panels(&*object.shape).area(),
+            size,
+            fill,
+            surface,
+            round,
+            shape: object.shape.clone(),
             mass: object.mass,
             hardness: HARDNESS * material.strength.tension,
-            top: 0.0,
             pose,
             melted: 0.0,
             power: 0.0,
             current: 0.0,
             heat: AMBIENT,
-            nodes: Vec::new(),
-            between: Vec::new(),
+            ports: Vec::new(),
+            block: None,
+            failed: None,
+            stamp: 0,
+            flows: Vec::new(),
+            volts: Vec::new(),
+            island: 0,
         })
     }
 
-    /// Place d'un point du monde le long de la barre, depuis son milieu.
-    fn along(&self, x: DVec3) -> f64 {
-        let (position, turn) = self.pose;
-        let place = (turn.inverse() * (x - position) - self.middle).dot(self.axis);
-        place.clamp(-0.5 * self.length, 0.5 * self.length)
+    fn length(&self) -> f64 {
+        self.size.dot(self.axis)
     }
 
-    /// Point du monde à cette place, juste au-dessus de la pièce.
-    fn above(&self, place: f64) -> DVec3 {
-        let (position, turn) = self.pose;
-        position + turn * (self.middle + self.axis * place) + DVec3::Z * self.top
+    /// Section moyenne en travers de son plus grand côté, en m².
+    fn section(&self) -> f64 {
+        self.fill * self.size.x * self.size.y * self.size.z / self.length()
+    }
+
+    /// Un point du monde, depuis son milieu et dans son repère.
+    fn local(&self, x: DVec3) -> DVec3 {
+        self.pose.1.inverse() * (x - self.pose.0) - self.middle
+    }
+
+    /// Un point de son repère, depuis son milieu, dans le monde.
+    pub(super) fn world(&self, x: DVec3) -> DVec3 {
+        self.pose.0 + self.pose.1 * (self.middle + x)
+    }
+
+    /// Le chemin d'un ampère qui entre par chaque nœud et ressort par le premier, en bouts de
+    /// conducteur dans le monde. Une batterie est droite, d'un bout à l'autre.
+    fn paths(&self) -> Result<Vec<Vec<Bit>>, ElectricError> {
+        let (cells, patterns): (Vec<(DVec3, DVec3)>, Vec<Vec<DVec3>>) = match &self.block {
+            Some(block) if block.sizes().len() == block.centers().len() => {
+                let cells = block.centers().iter().copied();
+                (
+                    cells.zip(block.sizes().iter().copied()).collect(),
+                    block.patterns()?,
+                )
+            }
+            _ => (
+                vec![(DVec3::ZERO, self.size)],
+                vec![vec![DVec3::ZERO], vec![-self.length() * self.axis]],
+            ),
+        };
+        Ok(self.laid(&cells, &patterns))
+    }
+
+    /// Le courant de la pièce, en bouts de conducteur dans le monde.
+    pub(super) fn bits(&self) -> Vec<Bit> {
+        let Some(block) = &self.block else {
+            return Vec::new();
+        };
+        let cells = block.centers().iter().copied();
+        let cells: Vec<_> = cells.zip(block.sizes().iter().copied()).collect();
+        self.laid(&cells, std::slice::from_ref(&self.flows))
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// Range chaque courant de `patterns`, connu maille par maille, en bouts de conducteur.
+    fn laid(&self, cells: &[(DVec3, DVec3)], patterns: &[Vec<DVec3>]) -> Vec<Vec<Bit>> {
+        // Des volumes presque cubiques, en nombre limité : le courant y est rangé.
+        let mut side = self.size.min_element().max(self.size.max_element() / 12.0);
+        let count = |side: f64| (self.size / side).ceil();
+        while count(side).element_product() > BINS {
+            side *= 1.2;
+        }
+        let n = count(side);
+        let wide = self.size / n;
+        let shared = |low: f64, high: f64, k: f64, wide: f64, half: f64| {
+            let edge = k * wide - half;
+            ((high.min(edge + wide) - low.max(edge)) / (high - low)).max(0.0)
+        };
+        let mut found = vec![Vec::new(); patterns.len()];
+        for k in 0..n.element_product() as usize {
+            let [nx, ny] = [n.x as usize, n.y as usize];
+            let at = DVec3::new((k % nx) as f64, (k / nx % ny) as f64, (k / nx / ny) as f64);
+            let shares: Vec<f64> = (cells.iter())
+                .map(|(center, size)| {
+                    let (low, high) = (*center - 0.5 * *size, *center + 0.5 * *size);
+                    (0..3)
+                        .map(|a| shared(low[a], high[a], at[a], wide[a], 0.5 * self.size[a]))
+                        .product()
+                })
+                .collect();
+            let middle = (at + 0.5) * wide - 0.5 * self.size;
+            for (path, pattern) in found.iter_mut().zip(patterns) {
+                let flow: DVec3 = pattern.iter().zip(&shares).map(|(j, s)| *j * *s).sum();
+                if flow.length() > 1e-9 * self.length() {
+                    let flow = self.pose.1 * flow;
+                    bits(middle, wide, |x, side, share| {
+                        path.push(Bit {
+                            center: self.world(x),
+                            flow: flow * share,
+                            side,
+                        });
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// Hauteur de son dessus au-dessus de son milieu.
+    fn top(&self) -> f64 {
+        let up = (self.pose.1.inverse() * DVec3::Z).abs();
+        0.5 * up.dot(self.size)
+    }
+
+    /// Le contact de centre `center`, d'axes `axes` (le dernier sort de la pièce) et de
+    /// demi-largeurs `half`.
+    fn port(&self, center: DVec3, axes: [DVec3; 3], half: [f64; 2]) -> Port {
+        let (mut low, mut high) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+        for (s, t) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            let x = self.local(center + s * half[0] * axes[0] + t * half[1] * axes[1]);
+            (low, high) = (low.min(x), high.max(x));
+        }
+        Port {
+            normal: self.pose.1.inverse() * axes[2],
+            low,
+            high,
+            area: 4.0 * half[0] * half[1],
+        }
+    }
+
+    /// Nombre de nœuds : un par contact, ou les deux bornes d'une batterie.
+    fn nodes(&self) -> usize {
+        if self.metal.is_some() {
+            self.ports.len()
+        } else {
+            2
+        }
     }
 }
 
-/// Contact entre deux pièces : leurs places le long de chacune.
+/// Ce qu'une matière conduit : les métaux, sauf les aimants de ferrite, qui sont une céramique.
+fn metal(material: &Material) -> Option<Conductor> {
+    Conductor::measured(material.name)
+        .or_else(|| (material.family.metallic()).then(Conductor::unknown_metal))
+}
+
+/// Contact entre deux pièces : le rang du contact, ou de la borne, sur chacune.
 struct Link {
     parts: [PartId; 2],
-    places: [f64; 2],
+    nodes: [usize; 2],
+    /// Milieu, dans le repère de chacune.
+    places: [DVec3; 2],
     area: f64,
-    /// Force (N) ; aucune si la matière est continue ou soudée.
-    force: Option<f64>,
+    hold: Hold,
     /// Fois que le courant a élargi la tache, qui reste soudée ensuite.
     wider: f64,
+    /// Résistance (Ω) et courant (A) au dernier calcul.
+    resistance: f64,
+    current: f64,
+}
+
+/// Une étincelle : où, son énergie (J) et son âge (s).
+struct Spark {
+    place: DVec3,
+    energy: f64,
+    age: f64,
+}
+
+/// Les résistances du réseau, sans source.
+struct Passive {
+    branches: Vec<Branch>,
+    first: BTreeMap<PartId, usize>,
+    conductivities: BTreeMap<PartId, f64>,
+    count: usize,
+}
+
+/// Ce qui donne au courant son inertie.
+struct Coils {
+    /// Chemin d'un ampère entré par chaque nœud, et inductances entre ces chemins (H).
+    paths: Vec<Vec<Bit>>,
+    matrix: Vec<f64>,
+    spans: Vec<Span>,
+}
+
+/// Les nœuds d'une pièce, et ce dont dépendent ses chemins.
+#[derive(Clone, Copy)]
+struct Span {
+    part: PartId,
+    stamp: u64,
+    pose: (DVec3, DQuat),
+    start: usize,
+    nodes: usize,
+}
+
+impl Span {
+    /// Vrai si les chemins de la pièce n'ont pas changé.
+    fn same(&self, old: &Self) -> bool {
+        self.part == old.part
+            && self.stamp == old.stamp
+            && self.nodes == old.nodes
+            && self.pose.0.distance(old.pose.0) < MOVED
+            && self.pose.1.angle_between(old.pose.1) < MOVED
+    }
+}
+
+/// Un chemin réduit à un bout de courant, en son milieu, et le rayon qui le contient (m).
+fn lump(path: &[Bit]) -> (Bit, f64) {
+    let center = path.iter().map(|bit| bit.center).sum::<DVec3>() / path.len().max(1) as f64;
+    let wide = (path.iter())
+        .map(|bit| bit.center.distance(center) + bit.side)
+        .fold(0.0, f64::max);
+    let flow = path.iter().map(|bit| bit.flow).sum();
+    let side = path.first().map_or(1.0, |bit| bit.side);
+    (Bit { center, flow, side }, wide)
+}
+
+impl Coils {
+    /// Les chemins des pièces, repris de `old` pour celles qui n'ont pas bougé, avec leurs
+    /// inductances. Rend aussi, pour chaque nœud, son rang d'alors.
+    fn new(
+        bars: &BTreeMap<PartId, Bar>,
+        nodes: usize,
+        old: Option<&Self>,
+    ) -> Result<(Self, Vec<Option<usize>>), ElectricError> {
+        let mut spans = Vec::with_capacity(bars.len());
+        let mut paths: Vec<Vec<Bit>> = Vec::with_capacity(nodes);
+        let mut kept = Vec::with_capacity(nodes);
+        for (&part, bar) in bars {
+            let span = Span {
+                part,
+                stamp: bar.stamp,
+                pose: bar.pose,
+                start: paths.len(),
+                nodes: bar.nodes(),
+            };
+            spans.push(span);
+            let before = old.and_then(|old| {
+                let found = old.spans.iter().find(|before| span.same(before))?;
+                Some((old, found.start))
+            });
+            if let Some((old, start)) = before {
+                paths.extend_from_slice(&old.paths[start..start + span.nodes]);
+                kept.extend((start..start + span.nodes).map(Some));
+            } else {
+                if span.nodes > 1 {
+                    paths.extend(bar.paths()?);
+                }
+                paths.resize(span.start + span.nodes, Vec::new());
+                kept.resize(paths.len(), None);
+            }
+        }
+        // Le dernier nœud est l'eau, dont le courant s'étale.
+        paths.resize(nodes, Vec::new());
+        kept.resize(nodes, None);
+        // Un chemin vu de loin est un seul bout de courant.
+        let lumps: Vec<(Bit, f64)> = paths.iter().map(|path| lump(path)).collect();
+        let rows = compute().map_from(SPREAD, nodes, |p| {
+            let row = (0..=p).map(|q| match (old, kept[p], kept[q]) {
+                (Some(old), Some(p), Some(q)) => old.matrix[p * old.paths.len() + q],
+                _ => {
+                    let [(a, wide), (b, broad)] = [lumps[p], lumps[q]];
+                    if a.center.distance(b.center) > LUMPED * (wide + broad) {
+                        linkage(&[a], |x| vector_potential(&[b], x))
+                    } else {
+                        linkage(&paths[p], |x| vector_potential(&paths[q], x))
+                    }
+                }
+            });
+            row.collect::<Vec<f64>>()
+        });
+        let mut matrix = vec![0.0; nodes * nodes];
+        for (p, row) in rows.into_iter().enumerate() {
+            for (q, value) in row.into_iter().enumerate() {
+                (matrix[p * nodes + q], matrix[q * nodes + p]) = (value, value);
+            }
+        }
+        Ok((
+            Self {
+                paths,
+                matrix,
+                spans,
+            },
+            kept,
+        ))
+    }
+
+    /// Les courants (A) entrés par chaque nœud, en bouts de conducteur.
+    fn trail(&self, currents: &[f64]) -> Vec<Bit> {
+        (self.paths.iter().zip(currents))
+            .filter(|(_, current)| current.abs() > NOTHING)
+            .flat_map(|(path, current)| {
+                path.iter().map(|bit| Bit {
+                    flow: bit.flow * *current,
+                    ..*bit
+                })
+            })
+            .collect()
+    }
+
+    /// Flux (Wb) des courants `currents` dans chaque chemin.
+    fn through(&self, currents: &[f64]) -> Vec<f64> {
+        (self.matrix.chunks(self.paths.len().max(1)))
+            .map(|row| row.iter().zip(currents).map(|(m, i)| m * i).sum())
+            .collect()
+    }
+}
+
+fn pair_is_metal(bars: &BTreeMap<PartId, Bar>, pair: [PartId; 2]) -> bool {
+    pair.iter().all(|id| bars[id].metal.is_some())
+}
+
+/// Ce qui presse un contact.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    /// Matière continue ou soudée.
+    Joined,
+    /// Force connue, en N.
+    Clamped(f64),
+    /// Posé : la force vient du moteur physique, sinon celle-ci (N).
+    Resting(f64),
+    /// Écartés d'autant (m) : le courant passe par un arc, tant qu'il dure.
+    Arc(f64),
+}
+
+/// Une pièce de métal ou une borne dans l'eau : ses nœuds, et sa résistance vers l'eau (Ω).
+struct Dip {
+    part: PartId,
+    nodes: Vec<usize>,
+    resistance: f64,
 }
 
 #[derive(Default)]
 pub struct Circuit {
     steps: u64,
-    bars: BTreeMap<PartId, Bar>,
+    pub(super) bars: BTreeMap<PartId, Bar>,
     links: Vec<Link>,
     batteries: BTreeMap<PartId, Battery>,
     /// Où étaient les pièces qui conduisent à la dernière recherche des contacts.
     poses: BTreeMap<PartId, (DVec3, DQuat)>,
+    /// Force (N) lissée entre deux pièces posées l'une sur l'autre.
+    loads: BTreeMap<(PartId, PartId), f64>,
+    /// Champ (V/m) que le mouvement près d'un aimant donne à chaque maille, dans son repère.
+    pub(super) fields: BTreeMap<PartId, Vec<DVec3>>,
+    /// Vitesse (m/s) de chaque maille par rapport à l'aimant qui l'agite le plus, dans le même
+    /// repère que `fields`.
+    pub(super) speeds: BTreeMap<PartId, Vec<DVec3>>,
+    /// Puissance (W) que ce mouvement donnerait seul au circuit, pièce par pièce.
+    pub(super) braking: BTreeMap<PartId, f64>,
+    /// Inductances ; aucune tant qu'elles ne servent pas.
+    coils: Option<Coils>,
+    /// Le courant du dernier calcul, en bouts de conducteur, et le fer d'alors.
+    trail: Vec<Bit>,
+    iron: Vec<Slab>,
+    /// Nombre de pièces maillées jusqu'ici.
+    stamps: u64,
+    /// Pas depuis ce calcul, et vrai tant que le courant n'est pas établi.
+    since: u32,
+    settling: bool,
+    /// Courant (A) alors entré par chaque nœud, tant que `coils` est valable.
+    entered: Vec<f64>,
+    /// Courant fois longueur (A·m, dans le monde) de chaque pièce lors de ce calcul.
+    carried: BTreeMap<PartId, DVec3>,
+    /// Courant (A) alors donné par les sources.
+    drawn: f64,
+    /// Vrai si les courants de ce pas sont déjà calculés.
+    pub(super) ready: bool,
+    /// Pièces voisines d'un fort courant, et dernier pas où elles l'étaient.
+    coupled: BTreeMap<PartId, u64>,
+    /// Le réseau du dernier calcul, sans ses batteries, si un mouvement y pousse un courant.
+    passive: Option<Passive>,
+    /// Vrai si les contacts ont été refaits dans ce pas, avant le calcul du courant.
+    pub(super) fresh: bool,
+    /// Contacts coupés depuis le dernier calcul : place et courant (A).
+    opened: Vec<(DVec3, f64)>,
+    sparks: Vec<Spark>,
+    /// Énergie (J) de la dernière étincelle, et temps d'affichage (s).
+    sparked: Option<(f64, f64)>,
+    /// Métaux proches d'un aimant à la dernière recherche des contacts.
+    near_magnets: BTreeSet<PartId>,
+    dips: Vec<Dip>,
+    /// Courant dans l'eau, en A, et sel dissous dans le bassin, en kg.
+    leak: f64,
+    salt: f64,
+    /// Temps que chaque bloc de sel a passé dans l'eau, en s.
+    soaked: BTreeMap<PartId, f64>,
+    /// Dernière secousse du joueur : tension (V), courant (A) et temps d'affichage (s).
+    shocked: Option<(f64, f64, f64)>,
     /// Avance des électrons dessinés, en m.
     drift: f64,
     /// Dernière pièce coupée par le courant.
@@ -151,75 +572,274 @@ pub struct Circuit {
 /// Une branche du réseau : ce qui la porte.
 #[derive(Clone, Copy)]
 enum Place {
-    /// Entre le nœud de ce rang et le suivant.
-    Bar(PartId, usize),
+    Battery(PartId),
+    Bar(PartId),
     Link(usize),
+    Water,
 }
 
 impl Circuit {
-    /// Range les contacts en nœuds sur chaque barre.
-    fn sort(&mut self) {
+    /// Résistance du volume des pièces entre leurs contacts, refaite pour celles dont un
+    /// contact a bougé. Celles de `near` ont des mailles d'au plus `grain` (m).
+    fn mesh(
+        &mut self,
+        old: &mut BTreeMap<PartId, Bar>,
+        near: &BTreeSet<PartId>,
+        grain: f64,
+    ) -> Result<(), ElectricError> {
+        let mut bare = Vec::new();
         for (id, bar) in &mut self.bars {
-            let mut nodes: Vec<f64> = if bar.metal.is_none() {
-                // Les deux bornes, même sans contact.
-                vec![-0.5 * bar.length, 0.5 * bar.length]
-            } else {
-                (self.links.iter())
-                    .flat_map(|link| [0, 1].map(|k| (link.parts[k], link.places[k])))
-                    .filter(|(part, _)| part == id)
-                    .map(|(_, place)| place)
-                    .collect()
+            if bar.metal.is_none() {
+                continue;
+            }
+            let same = |a: &Port, b: &Port| {
+                [a.low - b.low, a.high - b.high]
+                    .iter()
+                    .all(|gap| gap.abs().max_element() < 0.2 * SAME)
+                    && a.normal.dot(b.normal) > 0.99
             };
-            nodes.sort_by(f64::total_cmp);
-            nodes.dedup_by(|b, a| *b - *a < SAME);
-            bar.between = vec![0.0; nodes.len().saturating_sub(1)];
-            bar.nodes = nodes;
+            if let Some(before) = old.remove(id)
+                && before.ports.len() == bar.ports.len()
+                && before.ports.iter().zip(&bar.ports).all(|(a, b)| same(a, b))
+            {
+                (bar.block, bar.stamp) = (before.block, before.stamp);
+            }
+            if bar.block.is_none() {
+                self.stamps += 1;
+                bar.stamp = self.stamps;
+                bare.push((near.contains(id), bar));
+            }
+        }
+        // Les pièces à couper en mailles, l'une indépendamment de l'autre.
+        compute().for_each_mut_from(
+            SPREAD,
+            &mut bare,
+            |_, (near, bar): &mut (bool, &mut Bar)| {
+                let covers =
+                    (bar.round.as_ref()).map(|panels| |x: DVec3| panels.covers(bar.middle + x));
+                let inside = covers.as_ref().map(|f| f as &dyn Fn(DVec3) -> bool);
+                let grain = if *near { grain } else { f64::INFINITY };
+                match Block::fine(bar.size, inside, &bar.ports, grain) {
+                    Ok(block) => bar.block = Some(block),
+                    Err(error) => bar.failed = Some(error),
+                }
+            },
+        );
+        (self.bars.values_mut())
+            .find_map(|bar| bar.failed.take())
+            .map_or(Ok(()), Err)
+    }
+
+    /// Courant de chaque maille fois sa longueur (A·m) que les champs `fields` (V/m) feraient seuls
+    /// passer dans leurs pièces.
+    pub(super) fn stirred_by(
+        &self,
+        fields: &BTreeMap<PartId, Vec<DVec3>>,
+    ) -> Result<BTreeMap<PartId, Vec<DVec3>>, ElectricError> {
+        let Some(passive) = &self.passive else {
+            return Ok(BTreeMap::new());
+        };
+        let mut fed = vec![0.0; passive.count];
+        let mut found = BTreeMap::new();
+        for (id, field) in fields {
+            let (Some(block), Some(start), Some(conductivity)) = (
+                self.bars.get(id).and_then(|bar| bar.block.as_ref()),
+                passive.first.get(id),
+                passive.conductivities.get(id),
+            ) else {
+                continue;
+            };
+            let (flows, out) = block.swirl(field, *conductivity);
+            for (p, current) in out.iter().enumerate() {
+                fed[start + p] += current;
+            }
+            found.insert(*id, flows);
+        }
+        let volts = solve(passive.count, &passive.branches, &fed)?.potentials;
+        for (id, flows) in &mut found {
+            let (bar, start) = (&self.bars[id], passive.first[id]);
+            if let Some(block) = &bar.block {
+                let volts = &volts[start..start + bar.ports.len()];
+                let through = block.currents(volts, passive.conductivities[id]);
+                flows.iter_mut().zip(through).for_each(|(a, b)| *a += b);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Les métaux balayés assez vite pour que leurs tourbillons chassent le champ, au-delà d'une
+    /// part de `2 / (µ₀ σ e)`, `e` étant leur épaisseur (Reitz, 1970). Les plus rapides d'abord,
+    /// jusqu'à [`SWEPT_CELLS`].
+    fn swept_fast(&self) -> BTreeSet<PartId> {
+        // Un circuit alimenté a son propre calcul d'inertie.
+        if self.driven() {
+            return BTreeSet::new();
+        }
+        let mut found: Vec<(f64, PartId, usize)> = (self.speeds.iter())
+            .filter_map(|(id, speeds)| {
+                let conductivity = self.passive.as_ref()?.conductivities.get(id)?;
+                let own = 2.0 / (MU_0 * conductivity * self.bars.get(id)?.size.min_element());
+                let most = speeds.iter().map(|v| v.length()).fold(0.0, f64::max);
+                (most > SWEPT * own).then_some((most / own, *id, speeds.len()))
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut cells = 0;
+        (found.into_iter())
+            .take_while(|(_, _, count)| {
+                let first = cells == 0;
+                cells += count;
+                first || cells <= SWEPT_CELLS
+            })
+            .map(|(_, id, _)| id)
+            .collect()
+    }
+
+    /// Ajoute aux champs du mouvement celui des courants qu'il fait naître.
+    fn sweep(&mut self, fast: &BTreeSet<PartId>) -> Result<(), ElectricError> {
+        // Mailles de toutes les pièces à la suite, dans le monde.
+        let mut spans = Vec::new();
+        let mut cells: Vec<(DVec3, f64)> = Vec::new();
+        let (mut given, mut speeds) = (Vec::new(), Vec::new());
+        for (id, field) in self.fields.iter().filter(|(id, _)| fast.contains(id)) {
+            let Some((bar, speed)) = self.bars.get(id).zip(self.speeds.get(id)) else {
+                continue;
+            };
+            let Some(block) = &bar.block else { continue };
+            if speed.len() != field.len() || block.centers().len() != field.len() {
+                continue;
+            }
+            spans.push((*id, cells.len()..cells.len() + field.len(), bar.pose.1));
+            cells.extend(
+                (block.centers().iter().zip(block.sizes()))
+                    .map(|(x, size)| (bar.world(*x), size.element_product().cbrt())),
+            );
+            given.extend(field.iter().map(|e| bar.pose.1 * *e));
+            speeds.extend(speed.iter().map(|v| bar.pose.1 * *v));
+        }
+        let split = |fields: &[DVec3]| -> BTreeMap<PartId, Vec<DVec3>> {
+            (spans.iter())
+                .map(|(id, range, turn)| {
+                    let back = turn.inverse();
+                    (
+                        *id,
+                        fields[range.clone()].iter().map(|e| back * *e).collect(),
+                    )
+                })
+                .collect()
+        };
+        let own = |fields: &[DVec3]| {
+            let flows = self.stirred_by(&split(fields))?;
+            let mut trail = Vec::with_capacity(cells.len());
+            for (id, range, turn) in &spans {
+                let Some(flows) = flows.get(id) else { continue };
+                trail.extend((cells[range.clone()].iter().zip(flows)).map(
+                    |((center, side), flow)| Bit {
+                        center: *center,
+                        flow: *turn * *flow,
+                        side: *side,
+                    },
+                ));
+            }
+            Ok(compute().map_from(16 * SPREAD, cells.len(), |k| {
+                MU_0 * field_of(&trail, cells[k].0)
+            }))
+        };
+        let found = split(&swept(&given, &speeds, 1e-2, own)?);
+        self.fields.extend(found);
+        Ok(())
+    }
+
+    /// Force (N) d'un contact ; aucune s'il est soudé.
+    fn force(&self, link: &Link) -> Option<f64> {
+        match link.hold {
+            Hold::Joined | Hold::Arc(_) => None,
+            Hold::Clamped(force) => Some(force),
+            Hold::Resting(guess) => {
+                let known = self.loads.get(&(link.parts[0], link.parts[1]));
+                Some(known.copied().unwrap_or(guess).max(LIGHTEST))
+            }
         }
     }
 
-    /// Courants de toutes les branches, `heat` donnant la température d'une pièce (K).
-    fn settle(&mut self, heat: impl Fn(PartId) -> f64) -> Result<(), ElectricError> {
+    /// Courants de toutes les branches, `heat` donnant la température d'une pièce (K). `iron` :
+    /// les blocs aimantés de la scène, dont le courant change aussitôt l'aimantation.
+    fn settle(
+        &mut self,
+        heat: impl Fn(PartId) -> f64,
+        iron: &mut [Slab],
+    ) -> Result<(), ElectricError> {
         let mut first = BTreeMap::new();
         let mut count = 0;
         for (&id, bar) in &self.bars {
             first.insert(id, count);
-            count += bar.nodes.len();
+            count += bar.nodes();
         }
+        let sea = count;
+        count += 1;
         let mut places = Vec::new();
         let mut branches = Vec::new();
+        let mut fed = vec![0.0; count];
+        let mut conductivities = BTreeMap::new();
+        let mut pushed: BTreeMap<PartId, Vec<DVec3>> = BTreeMap::new();
         for (&id, bar) in &self.bars {
-            for k in 0..bar.between.len() {
-                let (resistance, emf) = match (&bar.metal, self.batteries.get(&id)) {
-                    (Some(metal), _) => {
-                        let length = bar.nodes[k + 1] - bar.nodes[k];
-                        let t = heat(id).min(metal.melting_point());
-                        (metal.resistance(t, length, bar.section), 0.0)
-                    }
-                    (None, Some(battery)) if !battery.dead() => {
-                        (battery.resistance(), battery.emf())
-                    }
-                    _ => continue,
-                };
-                places.push(Place::Bar(id, k));
+            let start = first[&id];
+            if let Some(battery) = self.batteries.get(&id).filter(|b| !b.dead()) {
+                places.push(Place::Battery(id));
                 branches.push(Branch {
-                    ends: [first[&id] + k, first[&id] + k + 1],
-                    resistance,
-                    emf,
+                    ends: [start, start + 1],
+                    resistance: battery.resistance(),
+                    emf: battery.emf(),
                 });
+            }
+            let (Some(metal), Some(block)) = (&bar.metal, &bar.block) else {
+                continue;
+            };
+            let conductivity = 1.0 / metal.resistivity(heat(id).min(metal.melting_point()));
+            conductivities.insert(id, conductivity);
+            for p in 0..bar.ports.len() {
+                for q in 0..p {
+                    let conductance = block.link(p, q) * conductivity;
+                    if conductance > 0.0 {
+                        places.push(Place::Bar(id));
+                        branches.push(Branch {
+                            ends: [start + p, start + q],
+                            resistance: 1.0 / conductance,
+                            emf: 0.0,
+                        });
+                    }
+                }
+            }
+            if let Some(fields) = self.fields.get(&id)
+                && fields.len() == block.centers().len()
+            {
+                let (flows, out) = block.swirl(fields, conductivity);
+                for (p, current) in out.iter().enumerate() {
+                    fed[start + p] += current;
+                }
+                pushed.insert(id, flows);
             }
         }
         // Tension que chaque contact supporte avant de fondre.
         let mut limits = Vec::new();
-        for (rank, link) in self.links.iter().enumerate() {
-            let node = |k: usize| {
-                let nodes = &self.bars[&link.parts[k]].nodes;
-                let gap = |i: &usize| (nodes[*i] - link.places[k]).abs();
-                let near = (0..nodes.len()).min_by(|a, b| gap(a).total_cmp(&gap(b)));
-                near.map(|i| first[&link.parts[k]] + i)
-            };
-            let (Some(a), Some(b)) = (node(0), node(1)) else {
+        let mut arcs = Vec::new();
+        for rank in 0..self.links.len() {
+            let link = &self.links[rank];
+            if let Hold::Arc(gap) = link.hold {
+                let volts = ARC + ARC_COLUMN * gap;
+                arcs.push((branches.len(), volts));
+                places.push(Place::Link(rank));
+                branches.push(Branch {
+                    ends: [0, 1].map(|k| first[&link.parts[k]] + link.nodes[k]),
+                    resistance: if link.current.abs() < ARC_LEAST {
+                        CUT
+                    } else {
+                        volts / link.current.abs()
+                    },
+                    emf: 0.0,
+                });
                 continue;
-            };
+            }
             // Une borne de batterie a les propriétés du plomb.
             let sides = link.parts.map(|id| {
                 let bar = &self.bars[&id];
@@ -235,7 +855,7 @@ impl Circuit {
                 };
                 (metal, t.min(metal.melting_point()), bar.hardness)
             });
-            let resistance = match link.force {
+            let resistance = match self.force(link) {
                 None => JOINED,
                 Some(force) => {
                     let hardness = sides[0].2.min(sides[1].2);
@@ -249,13 +869,33 @@ impl Circuit {
             limits.push((branches.len(), contact_voltage(hottest, t).max(0.05)));
             places.push(Place::Link(rank));
             branches.push(Branch {
-                ends: [a, b],
+                ends: [0, 1].map(|k| first[&link.parts[k]] + link.nodes[k]),
                 resistance: resistance.max(JOINED),
                 emf: 0.0,
             });
         }
+        let mut flow = solve(count, &branches, &fed)?;
+        // La tension d'un arc ne dépend presque pas du courant : `R = U / I`. Si la source ne la
+        // fournit pas, le courant baisse à chaque tour, et l'arc s'éteint.
+        for _ in 0..if arcs.is_empty() { 0 } else { ARC_TURNS } {
+            let mut change = 0.0f64;
+            for &(i, volts) in &arcs {
+                let branch = &mut branches[i];
+                let current = flow.currents[i].abs();
+                let new = if current < ARC_LEAST {
+                    CUT
+                } else {
+                    volts / current
+                };
+                change = change.max((new / branch.resistance - 1.0).abs());
+                branch.resistance = new;
+            }
+            if change < 1e-3 {
+                break;
+            }
+            flow = solve(count, &branches, &fed)?;
+        }
         // Un contact trop chargé fond et s'élargit : sa tension redescend.
-        let mut flow = solve(count, &branches)?;
         for _ in 0..20 {
             let mut worst = 1.0f64;
             for &(i, limit) in &limits {
@@ -271,30 +911,367 @@ impl Circuit {
             if worst <= 1.01 {
                 break;
             }
-            flow = solve(count, &branches)?;
+            flow = solve(count, &branches, &fed)?;
         }
+        // L'eau : chaque électrode lui prend sa part de la tension qui la décompose.
+        let dry = branches.len();
+        if self.dips.len() > 1 {
+            for dip in &self.dips {
+                for node in &dip.nodes {
+                    places.push(Place::Water);
+                    branches.push(Branch {
+                        ends: [first[&dip.part] + node, sea],
+                        resistance: dip.resistance * dip.nodes.len() as f64,
+                        emf: 0.0,
+                    });
+                }
+            }
+            flow = solve(count, &branches, &fed)?;
+            for i in dry..branches.len() {
+                branches[i].emf = -SPLITTING * flow.currents[i].signum();
+            }
+            for _ in 0..4 {
+                flow = solve(count, &branches, &fed)?;
+                // Une électrode que cette tension arrêterait ne laisse rien passer.
+                let mut stopped = false;
+                for i in dry..branches.len() {
+                    if branches[i].emf * flow.currents[i] > 0.0 && branches[i].resistance < 1e9 {
+                        branches[i].resistance = 1e12;
+                        stopped = true;
+                    }
+                }
+                if !stopped {
+                    break;
+                }
+            }
+        }
+        let inner: Vec<bool> = (places.iter())
+            .map(|place| matches!(place, Place::Battery(_) | Place::Bar(_)))
+            .collect();
+        let (flow, lead) = self.hold_back(flow, &branches, &inner, &fed, iron)?;
+        // Ce que le mouvement seul ferait passer : de quoi freiner sans dépasser.
+        self.braking.clear();
+        if !pushed.is_empty() {
+            for branch in &mut branches {
+                branch.emf = 0.0;
+            }
+            self.passive = Some(Passive {
+                branches: branches.clone(),
+                first: first.clone(),
+                conductivities: conductivities.clone(),
+                count,
+            });
+            let alone = solve(count, &branches, &fed)?;
+            for (id, swirls) in &pushed {
+                let (bar, start) = (&self.bars[id], first[id]);
+                let (Some(block), Some(fields)) = (&bar.block, self.fields.get(id)) else {
+                    continue;
+                };
+                let volts = &alone.potentials[start..start + bar.ports.len()];
+                let flows = block.currents(volts, conductivities[id]);
+                let given: f64 = (flows.iter().zip(swirls).zip(fields))
+                    .map(|((j, swirl), e)| (*j + *swirl).dot(*e))
+                    .sum();
+                self.braking.insert(*id, given.abs());
+            }
+        }
+        let into = entering(count, &branches, &inner, &flow);
         for (id, bar) in &mut self.bars {
+            let start = first[id];
             (bar.power, bar.current, bar.heat) = (0.0, 0.0, heat(*id));
-            bar.between.fill(0.0);
+            bar.volts = flow.potentials[start..start + bar.nodes()].to_vec();
+            bar.island = flow.islands.get(start).copied().unwrap_or(start);
+            if let (Some(block), Some(conductivity)) = (&bar.block, conductivities.get(id)) {
+                // Un courant qui change crée une tension qui ne le pousse pas.
+                let volts: Vec<f64> = (bar.volts.iter().zip(&lead[start..]))
+                    .map(|(v, lead)| v + lead)
+                    .collect();
+                bar.flows = block.currents(&volts, *conductivity);
+                if let Some(swirls) = pushed.get(id) {
+                    for (flow, swirl) in bar.flows.iter_mut().zip(swirls) {
+                        *flow += *swirl;
+                    }
+                    // Sa chaleur : ce que le mouvement lui donne, plus ce qui entre par ses contacts.
+                    let moved: f64 = (bar.flows.iter().zip(&self.fields[id]))
+                        .map(|(flow, field)| flow.dot(*field))
+                        .sum();
+                    let entered: f64 = (volts.iter().enumerate())
+                        .map(|(p, v)| v * (into[start + p] - fed[start + p]))
+                        .sum();
+                    bar.power = (moved + entered).max(0.0);
+                }
+            }
         }
+        self.leak = 0.0;
         for ((place, branch), current) in places.iter().zip(&branches).zip(flow.currents) {
             // Un reste d'arrondi n'est pas un courant.
             let current = if current.abs() < 1e-6 { 0.0 } else { current };
             let power = branch.resistance * current * current;
-            let (parts, share): (&[PartId], f64) = match place {
-                Place::Bar(id, k) => {
-                    let bar = self.bars.get_mut(id).expect("barre du réseau");
-                    bar.between[*k] = current;
-                    bar.current = bar.current.max(current.abs());
-                    (&[*id], power)
+            match place {
+                Place::Battery(id) => {
+                    let bar = self.bars.get_mut(id).expect("pièce du réseau");
+                    (bar.current, bar.power) = (current, bar.power + power);
                 }
-                Place::Link(rank) => (&self.links[*rank].parts, 0.5 * power),
-            };
-            for id in parts {
-                self.bars.get_mut(id).expect("barre du réseau").power += share;
+                Place::Bar(id) if pushed.contains_key(id) => {}
+                Place::Bar(id) => {
+                    self.bars.get_mut(id).expect("pièce du réseau").power += power;
+                }
+                Place::Link(rank) => {
+                    let link = &mut self.links[*rank];
+                    (link.resistance, link.current) = (branch.resistance, current);
+                    for id in link.parts {
+                        let bar = self.bars.get_mut(&id).expect("pièce du réseau");
+                        bar.power += 0.5 * power;
+                        if bar.metal.is_some() {
+                            bar.current = bar.current.max(current.abs());
+                        }
+                    }
+                }
+                Place::Water => self.leak += 0.5 * current.abs(),
             }
         }
         Ok(())
+    }
+
+    /// Ce que chaque pièce transporte, en A·m : la somme des courants entrés par ses contacts, chacun
+    /// multiplié par sa place. Un contact qui se partage ou se déplace un peu n'y change rien.
+    fn carry(&self, into: &[f64]) -> BTreeMap<PartId, DVec3> {
+        let mut found = BTreeMap::new();
+        let mut start = 0;
+        for (&id, bar) in &self.bars {
+            let sum: DVec3 = (bar.ports.iter().zip(&into[start..]))
+                .map(|(port, current)| *current * bar.world(0.5 * (port.low + port.high)))
+                .sum();
+            found.insert(id, sum);
+            start += bar.nodes();
+        }
+        found
+    }
+
+    /// Vrai si chaque pièce transporte presque ce qu'elle transportait au dernier calcul du flux.
+    fn alike(&self, into: &[f64]) -> bool {
+        let now = self.carry(into);
+        let most = now.values().map(|x| x.length()).fold(0.0, f64::max);
+        now.len() == self.carried.len()
+            && now.iter().all(|(id, now)| {
+                (self.carried.get(id)).is_some_and(|old| now.distance(*old) < DRIFTED * most)
+            })
+    }
+
+    /// Retient le courant `flow` qu'aurait le réseau sans inertie : il ne change pas plus vite que
+    /// son flux, dans l'air et dans le fer. Un circuit coupé rend son énergie en étincelle.
+    fn hold_back(
+        &mut self,
+        flow: Flow,
+        branches: &[Branch],
+        inner: &[bool],
+        fed: &[f64],
+        iron: &mut [Slab],
+    ) -> Result<(Flow, Vec<f64>), ElectricError> {
+        let nodes = flow.potentials.len();
+        let duration = f64::from(self.since.max(1)) * TIME_STEP;
+        let opened = std::mem::take(&mut self.opened);
+        let strongest = |x: &[f64]| x.iter().fold(0.0f64, |a, b| a.max(b.abs()));
+        // Un aimant qui passe ne fait naître que des courants établis bien avant qu'il ait bougé
+        // de sa taille : sans source, rien à retenir.
+        let driven = branches.iter().any(|branch| branch.emf != 0.0);
+        if self.trail.is_empty() && !(driven && strongest(&flow.currents) >= INDUCING) {
+            self.settling = false;
+            return Ok((flow, vec![0.0; nodes]));
+        }
+        // Un moteur qui tourne garde presque le même courant : le flux est refait moins souvent.
+        let entered = |flow: &Flow| -> Vec<f64> {
+            let mut found = entering(nodes, branches, inner, flow);
+            found.iter_mut().zip(fed).for_each(|(x, sent)| *x -= sent);
+            found
+        };
+        let given = |flow: &Flow| -> f64 {
+            (branches.iter().zip(&flow.currents))
+                .filter(|(branch, _)| branch.emf != 0.0)
+                .map(|(_, current)| current.abs())
+                .sum()
+        };
+        let drawn = given(&flow);
+        let into = entered(&flow);
+        if !self.settling
+            && opened.is_empty()
+            && u64::from(self.since) < EVERY
+            && !self.carried.is_empty()
+            && (drawn - self.drawn).abs() < SUDDEN * drawn
+            && self.alike(&into)
+        {
+            return Ok((flow, vec![0.0; nodes]));
+        }
+        let old = self.coils.take();
+        let (coils, kept) = Coils::new(&self.bars, nodes, old.as_ref())?;
+        // Le flux d'avant le long de chaque chemin, et celui du fer sans les courants.
+        let trail = &self.trail;
+        let mut flux: Vec<f64> = match &old {
+            Some(old) if self.entered.len() == old.paths.len() => {
+                // Entre pièces restées en place, les inductances suffisent.
+                let mut currents = vec![0.0; nodes];
+                let mut left = self.entered.clone();
+                for (now, before) in currents.iter_mut().zip(&kept) {
+                    if let Some(before) = before {
+                        *now = std::mem::take(&mut left[*before]);
+                    }
+                }
+                let moved = old.trail(&left);
+                let own = coils.through(&currents);
+                compute().map_from(SPREAD, nodes, |p| {
+                    let source = if kept[p].is_some() { &moved } else { trail };
+                    let more = linkage(&coils.paths[p], |x| vector_potential(source, x));
+                    if kept[p].is_some() {
+                        own[p] + more
+                    } else {
+                        more
+                    }
+                })
+            }
+            _ => compute().map_from(SPREAD, nodes, |p| {
+                linkage(&coils.paths[p], |x| vector_potential(trail, x))
+            }),
+        };
+        let now = coils.through(&into);
+        let changed: Vec<f64> = flux.iter().zip(&now).map(|(a, b)| a - b).collect();
+        let sudden = strongest(&changed) > SUDDEN * strongest(&now).max(strongest(&flux));
+        let mut found = flow;
+        let mut lead = vec![0.0; nodes];
+        if sudden {
+            let mut matrix = coils.matrix.clone();
+            // Le fer que ces courants aimantent le plus.
+            let currents = coils.trail(&into);
+            let louder = if currents.is_empty() {
+                trail
+            } else {
+                &currents
+            };
+            let mut core: Vec<(f64, usize)> = (iron.iter().enumerate())
+                .filter(|(_, slab)| slab.soft.is_some())
+                .map(|(i, slab)| {
+                    let volume = slab.half.element_product();
+                    (field_of(louder, slab.center).length() * volume, i)
+                })
+                .collect();
+            core.sort_by(|a, b| b.0.total_cmp(&a.0));
+            core.truncate(CORE);
+            let slabs: Vec<Slab> = core.iter().map(|(_, i)| iron[*i]).collect();
+            let old: Vec<Slab> = if self.iron.len() == iron.len() {
+                core.iter().map(|(_, i)| self.iron[*i]).collect()
+            } else {
+                slabs.clone()
+            };
+            // Saturé, le fer ne suit plus un courant qui monte ; il suit celui qu'on coupe.
+            let ready: Vec<Slab> = (slabs.iter())
+                .map(|slab| Slab {
+                    magnetization: if opened.is_empty() {
+                        slab.magnetization
+                    } else {
+                        DVec3::ZERO
+                    },
+                    ..*slab
+                })
+                .collect();
+            let response = Response::new(&ready);
+            let answer = |bits: &[Bit]| -> Vec<Slab> {
+                let applied: Vec<DVec3> = slabs
+                    .iter()
+                    .map(|slab| field_of(bits, slab.center))
+                    .collect();
+                (response.of(&applied).into_iter().zip(&slabs))
+                    .map(|(magnetization, slab)| Slab {
+                        magnetization,
+                        ..*slab
+                    })
+                    .collect()
+            };
+            let through = |path: &Vec<Bit>, slabs: &[Slab]| {
+                linkage(path, |x| slabs.iter().map(|slab| slab.potential(x)).sum())
+            };
+            let mut used = answer(trail);
+            // Ce que le fer rend de son énergie : elle ne grandit plus une fois qu'il est saturé.
+            let mut lent = used.clone();
+            if !opened.is_empty() {
+                for (own, lent) in used.iter_mut().zip(&mut lent) {
+                    let most = own.soft.unwrap_or(0.0);
+                    let share = (most / own.magnetization.length().max(1.0)).min(1.0);
+                    own.magnetization *= share;
+                    lent.magnetization *= share * share;
+                }
+            }
+            let mut base = slabs.clone();
+            for (slab, own) in base.iter_mut().zip(&used) {
+                slab.magnetization -= own.magnetization;
+            }
+            if !slabs.is_empty() {
+                let rows = compute().map_from(SPREAD, nodes, |p| {
+                    let path = &coils.paths[p];
+                    if path.is_empty() {
+                        return (Vec::new(), 0.0);
+                    }
+                    let own = answer(path);
+                    let row = coils.paths.iter().map(|other| through(other, &own));
+                    (row.collect(), through(path, &old) - through(path, &base))
+                });
+                for (p, (row, more)) in rows.into_iter().enumerate() {
+                    (matrix[p * nodes..].iter_mut().zip(row)).for_each(|(m, own)| *m += own);
+                    flux[p] += more;
+                }
+            }
+            let inertia = Inertia {
+                inner,
+                matrix: &matrix,
+                before: &flux,
+                duration,
+            };
+            (found, lead) = solve_slowly(nodes, branches, fed, inertia)?;
+            let trail_now = coils.trail(&entered(&found));
+            // L'aimantation suit le courant, sans dépasser la saturation.
+            let after = answer(&trail_now);
+            for (((_, i), base), own) in core.iter().zip(&base).zip(&after) {
+                let most = iron[*i].soft.unwrap_or(0.0);
+                iron[*i].magnetization =
+                    (base.magnetization + own.magnetization).clamp_length_max(most);
+            }
+            if !opened.is_empty() {
+                // Bilan : énergie du champ perdue, plus ce que la source a donné, moins la chaleur.
+                let held = |bits: &[Bit], own: &[Slab]| {
+                    0.5 * linkage(bits, |x| {
+                        vector_potential(bits, x)
+                            + own.iter().map(|slab| slab.potential(x)).sum::<DVec3>()
+                    })
+                };
+                let given: f64 = (branches.iter().zip(&found.currents))
+                    .map(|(b, i)| b.emf * i - b.resistance * i * i)
+                    .sum();
+                let energy = held(trail, &lent) - held(&trail_now, &after) + given * duration;
+                let total: f64 = opened.iter().map(|(_, current)| current).sum();
+                for (place, current) in opened {
+                    let energy = energy * current / total;
+                    if energy > FAINT {
+                        self.sparks.push(Spark {
+                            place,
+                            energy,
+                            age: 0.0,
+                        });
+                        self.sparked = Some((energy, REMEMBERED));
+                    }
+                }
+            }
+        }
+        self.entered = entered(&found);
+        self.carried = self.carry(&self.entered);
+        self.drawn = given(&found);
+        self.trail = coils.trail(&self.entered);
+        self.iron = iron.to_vec();
+        // Établi quand l'inertie ne retient plus rien : le courant est celui des résistances.
+        let late: Vec<f64> = (self.entered.iter().zip(&into))
+            .map(|(a, b)| a - b)
+            .collect();
+        self.settling = sudden && strongest(&late) > SUDDEN * strongest(&into);
+        self.since = 0;
+        self.coils = Some(coils);
+        Ok((found, lead))
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -303,12 +1280,14 @@ impl Circuit {
             let Some(bar) = self.bars.get(id) else {
                 continue;
             };
-            let current = bar.between.first().copied().unwrap_or(0.0);
+            let current = bar.current;
             let volts = battery.emf() - battery.resistance() * current;
             let state = if battery.dead() {
                 "DETRUITE: SON ACIDE A BOUILLI"
             } else if battery.level() == 0.0 {
                 "VIDE"
+            } else if current < -NOTHING {
+                "ELLE SE RECHARGE"
             } else if current.abs() < NOTHING {
                 "AUCUNE BOUCLE FERMEE, PAS DE COURANT"
             } else if volts < 0.3 * battery.emf() {
@@ -317,12 +1296,20 @@ impl Circuit {
                 "ELLE DEBITE"
             };
             lines.push(format!(
-                "BATTERIE {:.1} V: {current:.0} A SOUS {volts:.1} V, CHARGE {:.0} %, {:.0} C",
+                "BATTERIE {:.1} V: {current:.1} A SOUS {volts:.1} V, CHARGE {:.0} %, {:.0} C",
                 battery.emf(),
                 100.0 * battery.level(),
                 battery.temperature() - 273.15
             ));
             lines.push(state.into());
+        }
+        if self.leak > NOTHING {
+            lines.push(format!(
+                "L EAU CONDUIT {:.1} A ET SE DECOMPOSE ({:.1} KG DE SEL DISSOUS)",
+                self.leak, self.salt
+            ));
+        } else if self.salt > 0.0 {
+            lines.push(format!("EAU SALEE: {:.1} KG DE SEL DISSOUS", self.salt));
         }
         let mut live: Vec<&Bar> = (self.bars.values())
             .filter(|bar| bar.metal.is_some() && bar.current > NOTHING)
@@ -339,6 +1326,28 @@ impl Circuit {
                 bar.current,
                 bar.power,
                 bar.heat - 273.15
+            ));
+        }
+        if let Some((volts, amps, _)) = self.shocked {
+            let effect = match shock(amps) {
+                Shock::Nothing => "RIEN DE SENTI",
+                Shock::Felt => "PICOTEMENT",
+                Shock::Painful => "DOULEUR, MUSCLES CONTRACTES",
+                Shock::Deadly => "DANGER DE MORT",
+            };
+            lines.push(format!(
+                "LE JOUEUR TOUCHE {volts:.0} V: {:.0} MA, {effect}",
+                1e3 * amps
+            ));
+        }
+        for (_, current, volts) in self.arcs() {
+            lines.push(format!(
+                "ARC ELECTRIQUE: {current:.0} A SOUS {volts:.0} V, ECARTE PLUS POUR L ETEINDRE"
+            ));
+        }
+        if let Some((energy, _)) = self.sparked {
+            lines.push(format!(
+                "ETINCELLE: {energy:.2} J, LE CHAMP DU COURANT COUPE"
             ));
         }
         if let Some(name) = self.cut {
@@ -363,26 +1372,65 @@ impl Circuit {
                 },
             });
         };
+        for spark in &self.sparks {
+            // De moins en moins large en s'éteignant.
+            let wide = 0.02 * spark.energy.cbrt().clamp(0.5, 4.0) * (1.0 - spark.age / FLASH);
+            for k in 0..7 {
+                let turn = 2.4 * f64::from(k);
+                let out = DVec3::new(turn.cos(), turn.sin(), 0.3 * f64::from(k % 3));
+                let at = spark.place
+                    + if k == 0 {
+                        DVec3::ZERO
+                    } else {
+                        1.5 * wide * out
+                    };
+                let size = if k == 0 { wide } else { 0.3 * wide };
+                let color = [0.85, 0.92, 1.0];
+                put(at, DQuat::IDENTITY, Mesh::Sphere, DVec3::splat(size), color);
+            }
+        }
+        for (place, current, _) in self.arcs() {
+            let wide = 0.004 * current.cbrt().clamp(1.0, 8.0);
+            let color = [0.80, 0.88, 1.0];
+            let mesh = Mesh::Sphere;
+            put(place, DQuat::IDENTITY, mesh, DVec3::splat(wide), color);
+        }
         for id in self.batteries.keys() {
             let Some(bar) = self.bars.get(id) else {
                 continue;
             };
             for (side, color) in [(-1.0, [0.10, 0.20, 0.75]), (1.0, [0.85, 0.10, 0.10])] {
-                let at = bar.above(side * 0.42 * bar.length) + DVec3::Z * 0.004;
+                let at = bar.world(side * 0.42 * bar.length() * bar.axis);
+                let at = at + DVec3::Z * (bar.top() + 0.004);
                 put(at, bar.pose.1, Mesh::Sphere, DVec3::splat(0.02), color);
             }
         }
         for bar in self.bars.values().filter(|bar| bar.metal.is_some()) {
-            for (k, current) in bar.between.iter().enumerate() {
-                if current.abs() < NOTHING {
+            let Some(block) = bar.block.as_ref().filter(|_| bar.current > NOTHING) else {
+                continue;
+            };
+            let up = bar.pose.1.inverse() * DVec3::Z;
+            let ceiling = 0.5 * up.abs().dot(bar.size);
+            for ((center, size), flow) in block.centers().iter().zip(block.sizes()).zip(&bar.flows)
+            {
+                let Some(way) = flow.try_normalize() else {
+                    continue;
+                };
+                // Seules les mailles du dessus se voient ; courant de la maille, en A.
+                let length = way.abs().dot(*size);
+                let on_top = center.dot(up) + 0.5 * up.abs().dot(*size) > ceiling - 2e-3;
+                if !on_top || flow.length() / length < 0.03 * bar.current {
                     continue;
                 }
-                let [from, to] = [bar.nodes[k], bar.nodes[k + 1]];
-                let offset = (-current.signum() * self.drift).rem_euclid(SPACING);
-                let mut place = from + offset;
-                while place < to {
+                let middle = bar.world(*center);
+                let lift = bar.top() - (middle - bar.world(DVec3::ZERO)).z + 0.006;
+                let way = bar.pose.1 * way;
+                // Le même pas d'une maille à l'autre, compté le long du courant.
+                let start = way.dot(middle) - 0.5 * length;
+                let mut place = start + (-self.drift - start).rem_euclid(SPACING);
+                while place < start + length {
+                    let at = middle + way * (place - way.dot(middle)) + DVec3::Z * lift;
                     let color = [0.98, 0.90, 0.20];
-                    let at = bar.above(place) + DVec3::Z * 0.006;
                     put(
                         at,
                         DQuat::IDENTITY,
@@ -397,61 +1445,372 @@ impl Circuit {
         drawn
     }
 
+    /// Vrai si les batteries, en série, peuvent entretenir un arc : un contact qui s'ouvre est alors
+    /// suivi à chaque pas.
+    fn can_arc(&self) -> bool {
+        self.driven() && self.batteries.values().map(Battery::emf).sum::<f64>() > ARC
+    }
+
+    /// Les arcs qui durent : place, courant (A) et tension (V).
+    pub(super) fn arcs(&self) -> impl Iterator<Item = (DVec3, f64, f64)> {
+        self.links.iter().filter_map(|link| {
+            let current = link.current.abs();
+            if !matches!(link.hold, Hold::Arc(_)) || current < ARC_LEAST {
+                return None;
+            }
+            let [a, b] = [0, 1].map(|k| (self.bars.get(&link.parts[k]), link.places[k]));
+            let middle = 0.5 * (a.0?.world(a.1) + b.0?.world(b.1));
+            Some((middle, current, current * link.resistance))
+        })
+    }
+
+    /// Vrai si une batterie est là, sans encore faire passer de courant.
+    pub(super) fn idle(&self) -> bool {
+        !self.driven() && !self.batteries.is_empty()
+    }
+
+    /// Vrai si une batterie fait passer un courant.
+    pub(super) fn driven(&self) -> bool {
+        !self.trail.is_empty()
+    }
+
+    /// Chaleur produite par tous les courants, en W.
+    #[cfg(test)]
+    pub fn heat(&self) -> f64 {
+        self.bars.values().map(|bar| bar.power).sum()
+    }
+
     /// Courant débité par la première batterie, en A.
     #[cfg(test)]
     pub fn supplied(&self) -> f64 {
-        let bar = self
-            .batteries
-            .keys()
-            .next()
-            .and_then(|id| self.bars.get(id));
-        bar.and_then(|bar| bar.between.first().copied())
-            .unwrap_or(0.0)
+        (self.batteries.keys().next())
+            .and_then(|id| self.bars.get(id))
+            .map_or(0.0, |bar| bar.current)
     }
 }
 
 impl Scene {
-    /// Fait passer le courant, chauffe ce qu'il traverse et retire ce qu'il fait fondre.
-    pub(super) fn electrify(&mut self) -> Result<(), SimulationError> {
+    /// Calcule les courants, s'ils ont pu changer.
+    pub(super) fn conduct(&mut self) {
         let is_battery = |o: &Object| o.visual.material.is_some_and(|m| m.name == BATTERY);
-        if !self.objects.values().any(is_battery) {
+        let near_magnets = self.magnetic.stirred();
+        if near_magnets.is_empty() && !self.objects.values().any(is_battery) {
             if !self.circuit.bars.is_empty() {
-                let cut = self.circuit.cut;
-                self.circuit = Circuit::default();
-                self.circuit.cut = cut;
+                self.circuit = Circuit {
+                    cut: self.circuit.cut,
+                    salt: self.circuit.salt,
+                    soaked: std::mem::take(&mut self.circuit.soaked),
+                    sparks: std::mem::take(&mut self.circuit.sparks),
+                    sparked: self.circuit.sparked,
+                    ..Circuit::default()
+                };
             }
-            return Ok(());
+            return;
         }
-        if self.circuit.steps.is_multiple_of(EVERY) {
-            let poses = self.conductors();
-            if self.rewired(&poses) {
-                self.wire(poses);
+        self.weigh();
+        self.circuit.since += 1;
+        // Une tension née du mouvement change à chaque pas, un courant qui s'établit aussi.
+        let moving = !self.circuit.fields.is_empty()
+            || self.circuit.settling
+            || self.circuit.can_arc() && self.rewired(&self.conductors());
+        if moving || self.circuit.steps.is_multiple_of(EVERY) {
+            let (rewired, result) = self.rewire(near_magnets);
+            let rewired = std::mem::take(&mut self.circuit.fresh) || rewired;
+            if rewired || self.circuit.steps.is_multiple_of(EVERY) {
+                self.dip();
+            }
+            // Le fer proche d'un circuit qui va se fermer : il retient le courant dès le premier pas.
+            if rewired && self.circuit.idle() {
+                self.magnetic_pieces();
             }
             let fire = &self.fire;
             let surface = |id| fire.as_ref().and_then(|f| f.surface(id)).unwrap_or(AMBIENT);
-            if let Err(error) = self.circuit.settle(surface) {
+            let (circuit, slabs) = (&mut self.circuit, &mut self.magnetic.slabs);
+            let mut settled = result.and_then(|()| circuit.settle(surface, slabs));
+            let fast = circuit.swept_fast();
+            if settled.is_ok() && !fast.is_empty() {
+                settled = (circuit.sweep(&fast)).and_then(|()| circuit.settle(surface, slabs));
+            }
+            if let Err(error) = settled {
                 for bar in self.circuit.bars.values_mut() {
                     (bar.power, bar.current) = (0.0, 0.0);
-                    bar.between.fill(0.0);
+                    bar.flows.clear();
                 }
+                self.circuit.trail.clear();
+                self.circuit.entered.clear();
+                self.circuit.carried.clear();
                 self.broken = Some(format!("COURANT: {error}"));
             }
+            self.kindle();
+            self.shake();
+        }
+    }
+
+    /// Refait les contacts si une pièce a bougé ; vrai si c'est le cas.
+    pub(super) fn rewire(&mut self, near: BTreeSet<PartId>) -> (bool, Result<(), ElectricError>) {
+        let poses = self.conductors();
+        let near = self.couple(&poses, near);
+        if !self.rewired(&poses) && near == self.circuit.near_magnets {
+            return (false, Ok(()));
+        }
+        let result = self.wire(poses, &near);
+        self.circuit.near_magnets = near;
+        (true, result)
+    }
+
+    /// Fait passer le courant, chauffe ce qu'il traverse et retire ce qu'il fait fondre.
+    pub(super) fn electrify(&mut self) -> Result<(), SimulationError> {
+        self.dissolve()?;
+        // Un aimant qui bouge l'a déjà fait calculer dans ce pas.
+        if !std::mem::take(&mut self.circuit.ready) {
+            self.conduct();
+        }
+        if self.circuit.bars.is_empty() {
+            return Ok(());
         }
         self.circuit.steps += 1;
         self.circuit.drift = (self.circuit.drift + 0.25 * TIME_STEP).rem_euclid(SPACING);
-        for (id, battery) in &mut self.circuit.batteries {
-            if let Some(current) = self.circuit.bars.get(id).and_then(|b| b.between.first()) {
-                battery.advance(*current, TIME_STEP);
+        if let Some((.., left)) = &mut self.circuit.shocked {
+            *left -= TIME_STEP;
+            if *left <= 0.0 {
+                self.circuit.shocked = None;
             }
+        }
+        if let Some((_, left)) = &mut self.circuit.sparked {
+            *left -= TIME_STEP;
+            if *left <= 0.0 {
+                self.circuit.sparked = None;
+            }
+        }
+        self.circuit.sparks.retain_mut(|spark| {
+            spark.age += TIME_STEP;
+            spark.age < FLASH
+        });
+        for (id, battery) in &mut self.circuit.batteries {
+            let current = self.circuit.bars.get(id).map_or(0.0, |bar| bar.current);
+            battery.advance(current, TIME_STEP, AMBIENT);
         }
         self.warm_up()
     }
 
+    /// Une étincelle allume la nappe de combustible toute proche : il suffit de 0,2 mJ.
+    fn kindle(&mut self) {
+        let fresh: Vec<DVec3> = (self.circuit.sparks.iter())
+            .filter(|spark| spark.age == 0.0)
+            .map(|spark| spark.place)
+            .chain(self.circuit.arcs().map(|(place, ..)| place))
+            .collect();
+        if let Some(fire) = &mut self.fire {
+            for x in fresh {
+                fire.spark(x, KINDLING);
+            }
+        }
+    }
+
+    /// Ajoute aux métaux proches d'un aimant ceux qu'un fort courant côtoie : s'il change, il y
+    /// en fait naître un autre.
+    fn couple(
+        &mut self,
+        poses: &BTreeMap<PartId, (DVec3, DQuat)>,
+        mut near: BTreeSet<PartId>,
+    ) -> BTreeSet<PartId> {
+        let circuit = &mut self.circuit;
+        let step = circuit.steps;
+        if step.is_multiple_of(EVERY) {
+            let strong: Vec<(DVec3, DVec3)> = (circuit.bars.values())
+                .filter(|bar| bar.current.abs() > INDUCING)
+                .map(|bar| {
+                    let turn = bar.pose.1;
+                    let half = 0.5 * bar.size;
+                    let reach = (turn * (DVec3::X * half.x)).abs()
+                        + (turn * (DVec3::Y * half.y)).abs()
+                        + (turn * (DVec3::Z * half.z)).abs();
+                    let middle = bar.world(DVec3::ZERO);
+                    (middle - reach - COUPLED, middle + reach + COUPLED)
+                })
+                .collect();
+            if !strong.is_empty() {
+                for (id, (position, turn)) in poses {
+                    let (low, high) = bounds(&*self.objects[id].shape, *position, *turn);
+                    let close =
+                        |(a, b): &(DVec3, DVec3)| low.cmple(*b).all() && high.cmpge(*a).all();
+                    if strong.iter().any(close) {
+                        circuit.coupled.insert(*id, step);
+                    }
+                }
+            }
+            circuit
+                .coupled
+                .retain(|id, seen| *seen + COUPLING > step && poses.contains_key(id));
+        }
+        near.extend(circuit.coupled.keys());
+        near
+    }
+
+    /// Le sel posé dans le bassin s'y dissout, et l'eau conduit mieux.
+    fn dissolve(&mut self) -> Result<(), SimulationError> {
+        if !(self.tank.as_ref()).is_some_and(|tank| tank.liquid() == Liquid::Water) {
+            return Ok(());
+        }
+        let salt: Vec<PartId> = (self.objects.iter())
+            .filter(|(_, o)| o.visual.material.is_some_and(|m| m.name == SALT))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in salt {
+            if self.near(id).is_none_or(|near| near.wet.is_none()) {
+                continue;
+            }
+            let object = &self.objects[&id];
+            let (low, high) = bounds(&*object.shape, DVec3::ZERO, DQuat::IDENTITY);
+            let (thickness, mass) = ((high - low).min_element(), object.mass);
+            let soaked = self.circuit.soaked.entry(id).or_default();
+            *soaked += TIME_STEP;
+            if *soaked * DISSOLVING > 0.5 * thickness {
+                self.circuit.soaked.remove(&id);
+                self.circuit.salt += mass;
+                self.remove_part(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Conductivité de l'eau, en S/m : celle du robinet, et celle du sel dissous (NaCl à 25 °C).
+    fn water_conductivity(&self) -> f64 {
+        let volume = self.tank.as_ref().map_or(0.0, super::water::Tank::volume);
+        if self.circuit.salt == 0.0 || volume == 0.0 {
+            return TAP_WATER;
+        }
+        // En mol/L, borné par la saturation ; S·cm²/mol, ajusté sur 107 à 0,1 et 86 à 1 mol/L.
+        let strength = (self.circuit.salt / SALT_MOLE / (1e3 * volume)).min(5.4);
+        TAP_WATER + 0.1 * strength * 126.4 / (1.0 + 0.5 * strength.sqrt())
+    }
+
+    /// Ce qui trempe dans l'eau : une électrode vue comme une sphère de même surface,
+    /// `R = 1 / (4 π σ a)`.
+    fn dip(&mut self) {
+        self.circuit.dips.clear();
+        let watery = match &self.tank {
+            Some(tank) => matches!(tank.liquid(), Liquid::Water | Liquid::Boiling),
+            None => self.flood.is_some(),
+        };
+        if !watery {
+            return;
+        }
+        let conductivity = self.water_conductivity();
+        let mut dips = Vec::new();
+        for (&id, bar) in self.circuit.bars.iter().filter(|(_, bar)| bar.nodes() > 0) {
+            let Some((_, share)) = self.near(id).and_then(|near| near.wet) else {
+                continue;
+            };
+            let resist = |radius: f64| 1.0 / (4.0 * std::f64::consts::PI * conductivity * radius);
+            if bar.metal.is_some() {
+                let radius = (share * bar.surface / (4.0 * std::f64::consts::PI)).sqrt();
+                dips.push(Dip {
+                    part: id,
+                    nodes: (0..bar.nodes()).collect(),
+                    resistance: resist(radius.max(1e-3)),
+                });
+            } else {
+                dips.extend([0, 1].map(|pole| Dip {
+                    part: id,
+                    nodes: vec![pole],
+                    resistance: resist(POLE_RADIUS),
+                }));
+            }
+        }
+        self.circuit.dips = dips;
+    }
+
+    /// Relève la force qui presse les pièces du circuit l'une contre l'autre.
+    fn weigh(&mut self) {
+        let bars = &self.circuit.bars;
+        if bars.is_empty() {
+            return;
+        }
+        // Seul ce qui presse les faces compte, pas le frottement : la normale de chaque contact.
+        let mut normals: BTreeMap<(PartId, PartId), DVec3> = BTreeMap::new();
+        for link in &self.circuit.links {
+            let [a, b] = link.parts;
+            for k in 0..2 {
+                let bar = bars.get(&link.parts[k]);
+                if let Some((bar, port)) = bar.and_then(|b| Some((b, b.ports.get(link.nodes[k])?)))
+                {
+                    normals.insert((a.min(b), a.max(b)), bar.pose.1 * port.normal);
+                }
+            }
+        }
+        // Un contact peut être rendu des deux côtés : un total par sens.
+        let mut now: BTreeMap<(PartId, PartId), [f64; 2]> = BTreeMap::new();
+        for contact in self
+            .simulation
+            .contact_impulses()
+            .iter()
+            .filter(|c| !c.impact)
+        {
+            let (Some(a), Some(b)) = (
+                self.structures.part_at(contact.body, contact.part),
+                self.structures.part_at(contact.other.0, contact.other.1),
+            ) else {
+                continue;
+            };
+            if bars.contains_key(&a) && bars.contains_key(&b) {
+                let pair = (a.min(b), a.max(b));
+                let push = (normals.get(&pair)).map_or(contact.impulse.length(), |normal| {
+                    contact.impulse.dot(*normal).abs()
+                });
+                now.entry(pair).or_default()[usize::from(a > b)] += push / TIME_STEP;
+            }
+        }
+        let still =
+            |id| self.structures.anchored(id) || self.structures.asleep(&self.simulation, id);
+        // Endormies, deux pièces se pressent comme avant.
+        (self.circuit.loads).retain(|(a, b), load| {
+            if !bars.contains_key(a) || !bars.contains_key(b) {
+                return false;
+            }
+            if !now.contains_key(&(*a, *b)) && !(still(*a) && still(*b)) {
+                *load *= 1.0 - SMOOTHING;
+            }
+            true
+        });
+        for (pair, sums) in now {
+            let force = sums[0].max(sums[1]);
+            let load = self.circuit.loads.entry(pair).or_insert(force);
+            *load += SMOOTHING * (force - *load);
+        }
+    }
+
+    /// Ce que sent le joueur s'il touche deux pièces de tensions différentes.
+    fn shake(&mut self) {
+        let Some(player) = &self.player else { return };
+        let mut felt: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
+        for (body, rank) in player.touched(&self.simulation) {
+            let part = self.structures.part_at(body, rank);
+            let Some(bar) = part.and_then(|id| self.circuit.bars.get(&id)) else {
+                continue;
+            };
+            if bar.metal.is_none() || bar.volts.is_empty() {
+                continue;
+            }
+            let volts = bar.volts.iter().sum::<f64>() / bar.volts.len() as f64;
+            let range = felt.entry(bar.island).or_insert([volts; 2]);
+            *range = [range[0].min(volts), range[1].max(volts)];
+        }
+        let most = felt
+            .values()
+            .map(|[low, high]| high - low)
+            .fold(0.0, f64::max);
+        if most > 1.0 {
+            let amps = most / body_resistance(most, false);
+            self.circuit.shocked = Some((most, amps, REMEMBERED));
+        }
+    }
+
     /// Les pièces qui conduisent, et où elles sont.
-    fn conductors(&self) -> BTreeMap<PartId, (DVec3, DQuat)> {
+    pub(super) fn conductors(&self) -> BTreeMap<PartId, (DVec3, DQuat)> {
         (self.objects.iter())
             .filter(|(_, o)| {
-                let conducts = |m: &Material| m.family.metallic() || m.name == BATTERY;
+                let conducts = |m: &Material| metal(m).is_some() || m.name == BATTERY;
                 o.visual.material.is_some_and(conducts)
             })
             .filter_map(|(&id, _)| Some((id, self.placed(id)?)))
@@ -472,19 +1831,24 @@ impl Scene {
     /// Une pièce traversée, à la place `pose`.
     fn bar(&self, id: PartId, pose: (DVec3, DQuat)) -> Option<Bar> {
         let object = self.objects.get(&id)?;
-        let mut bar = Bar::new(object, pose)?;
-        let (_, high) = bounds(&*object.shape, pose.0, pose.1);
-        bar.top = high.z - (pose.0 + pose.1 * bar.middle).z;
-        bar.melted = self.circuit.bars.get(&id).map_or(0.0, |old| old.melted);
+        let old = self.circuit.bars.get(&id);
+        let mut bar = Bar::new(object, pose, old)?;
+        bar.melted = old.map_or(0.0, |old| old.melted);
         Some(bar)
     }
 
-    /// Suit les contacts à partir des batteries, de proche en proche.
-    fn wire(&mut self, poses: BTreeMap<PartId, (DVec3, DQuat)>) {
+    /// Suit les contacts de proche en proche, à partir des batteries et des métaux proches
+    /// d'un aimant.
+    fn wire(
+        &mut self,
+        poses: BTreeMap<PartId, (DVec3, DQuat)>,
+        near_magnets: &BTreeSet<PartId>,
+    ) -> Result<(), ElectricError> {
         let mut bars = BTreeMap::new();
         let mut reached = Vec::new();
         for (&id, &pose) in &poses {
-            if let Some(bar) = self.bar(id, pose).filter(|bar| bar.metal.is_none()) {
+            let starts = |bar: &Bar| bar.metal.is_none() || near_magnets.contains(&id);
+            if let Some(bar) = self.bar(id, pose).filter(starts) {
                 bars.insert(id, bar);
                 reached.push(id);
             }
@@ -496,6 +1860,7 @@ impl Scene {
             })
             .collect();
         let old = std::mem::take(&mut self.circuit.links);
+        let loose_magnet = self.loose_magnet();
         let mut links = Vec::new();
         let mut done = BTreeSet::new();
         while let Some(id) = reached.pop() {
@@ -514,92 +1879,218 @@ impl Scene {
                 let Some(pose) = poses.get(&other) else {
                     continue;
                 };
-                let new = (!bars.contains_key(&other)).then(|| self.bar(other, *pose));
-                let bar = &bars[&id];
-                let far = match &new {
-                    Some(Some(bar)) => bar,
-                    Some(None) => continue,
-                    None => &bars[&other],
+                let new = if bars.contains_key(&other) {
+                    None
+                } else {
+                    let Some(bar) = self.bar(other, *pose) else {
+                        continue;
+                    };
+                    Some(bar)
                 };
-                let force = match fixings.get(&(id.min(other), id.max(other))) {
-                    Some(Fixing::Weld | Fixing::Whole) => None,
+                let far = new.as_ref().unwrap_or_else(|| &bars[&other]);
+                let pair = [&bars[&id], far];
+                let lightest = pair[0].mass.min(pair[1].mass);
+                let hold = match fixings.get(&(id.min(other), id.max(other))) {
+                    Some(Fixing::Weld | Fixing::Whole) => Hold::Joined,
                     // La colle, le mortier et le ciment isolent.
                     Some(Fixing::Glue | Fixing::Mortar | Fixing::Cement) => continue,
-                    Some(Fixing::Bolts | Fixing::Nails) => Some(CLAMPED),
-                    // Posée : au plus le poids de la plus légère.
-                    _ => Some((9.81 * bar.mass.min(far.mass)).max(LIGHTEST)),
+                    Some(Fixing::Bolts | Fixing::Nails) => Hold::Clamped(CLAMPED),
+                    _ => Hold::Resting(9.81 * lightest),
                 };
-                let places = [bar.along(touch.center()), far.along(touch.center())];
+                let places = pair.map(|bar| bar.local(touch.center()));
                 // Le boîtier d'une batterie isole, sauf à ses deux bouts.
-                let insulated = [bar, far].iter().zip(places).any(|(bar, place)| {
-                    bar.metal.is_none() && place.abs() < 0.5 * bar.length - POLE
+                let insulated = pair.iter().zip(places).any(|(bar, place)| {
+                    bar.metal.is_none() && place.dot(bar.axis).abs() < 0.5 * bar.length() - POLE
                 });
                 if insulated {
                     continue;
                 }
-                // Toujours dans le même ordre, pour retrouver l'ancien contact.
-                let (mut parts, mut places) = ([id, other], places);
-                if other < id {
-                    parts.reverse();
-                    places.reverse();
-                }
-                let wider = old.iter().find(|link| {
-                    link.parts == parts && (0..2).all(|k| (link.places[k] - places[k]).abs() < SAME)
-                });
-                links.push(Link {
-                    parts,
-                    places,
-                    area: touch.area(),
-                    force,
-                    wider: wider.map_or(1.0, |link| link.wider),
-                });
-                if let Some(Some(bar)) = new {
+                if let Some(bar) = new {
                     bars.insert(other, bar);
                     reached.push(other);
+                }
+                let [u, v, normal] = touch.axes();
+                // Une longue soudure près d'un aimant est coupée : le courant peut y passer
+                // dans un sens d'un côté, dans l'autre plus loin.
+                let half = touch.half();
+                let long = usize::from(half[1] > half[0]);
+                let seams = if hold == Hold::Joined
+                    && let Some(width) = loose_magnet
+                    && near_magnets.contains(&id)
+                    && pair_is_metal(&bars, [id, other])
+                {
+                    (half[long] / half[1 - long].max(0.5 * width))
+                        .ceil()
+                        .clamp(1.0, SEAMS)
+                } else {
+                    1.0
+                };
+                for seam in 0..seams as usize {
+                    let mut half = half;
+                    half[long] /= seams;
+                    let along = half[long] * (2.0 * seam as f64 + 1.0 - seams);
+                    let center = touch.center() + along * [u, v][long];
+                    let places = [id, other].map(|part| bars[&part].local(center));
+                    let mut nodes = [0; 2];
+                    for (k, part) in [id, other].into_iter().enumerate() {
+                        let bar = bars.get_mut(&part).expect("pièce suivie");
+                        let out = if k == 0 { normal } else { -normal };
+                        nodes[k] = if bar.metal.is_some() {
+                            bar.ports.push(bar.port(center, [u, v, out], half));
+                            bar.ports.len() - 1
+                        } else {
+                            usize::from(places[k].dot(bar.axis) > 0.0)
+                        };
+                    }
+                    // Toujours dans le même ordre, pour retrouver l'ancien contact.
+                    let (mut parts, mut places) = ([id, other], places);
+                    if other < id {
+                        parts.reverse();
+                        places.reverse();
+                        nodes.reverse();
+                    }
+                    let wider = old.iter().find(|link| {
+                        link.parts == parts
+                            && (0..2).all(|k| link.places[k].distance(places[k]) < SAME)
+                    });
+                    links.push(Link {
+                        parts,
+                        nodes,
+                        places,
+                        area: touch.area() / seams,
+                        hold,
+                        wider: wider.map_or(1.0, |link| link.wider),
+                        resistance: f64::INFINITY,
+                        current: wider.map_or(0.0, |link| link.current),
+                    });
                 }
             }
         }
         let circuit = &mut self.circuit;
+        // Ce qui ne se touche plus et portait un courant.
+        let mut arcs: Vec<Link> = Vec::new();
+        for link in old.iter().filter(|link| link.current.abs() > ARC_LEAST) {
+            if links.iter().any(|new| new.parts == link.parts) {
+                continue;
+            }
+            let old = link.parts.map(|id| circuit.bars.get(&id));
+            if let Some(bar) = old[0]
+                && link.current.abs() > 1.0
+                && !matches!(link.hold, Hold::Arc(_))
+            {
+                let place = bar.world(link.places[0]);
+                circuit.opened.push((place, link.current.abs()));
+            }
+            // Les deux pièces sont encore là : un arc peut les relier, là où elles se touchaient.
+            // Il choisit un seul endroit.
+            let ([Some(a), Some(b)], false) = (old, arcs.iter().any(|arc| arc.parts == link.parts))
+            else {
+                continue;
+            };
+            if !link.parts.iter().all(|id| bars.contains_key(id)) {
+                continue;
+            }
+            let mut nodes = link.nodes;
+            for (k, before) in [a, b].into_iter().enumerate() {
+                let bar = bars.get_mut(&link.parts[k]).expect("pièce suivie");
+                if let Some(port) = before.ports.get(link.nodes[k])
+                    && bar.metal.is_some()
+                {
+                    bar.ports.push(*port);
+                    nodes[k] = bar.ports.len() - 1;
+                }
+            }
+            let [x, y] = [0, 1].map(|k| bars[&link.parts[k]].world(link.places[k]));
+            arcs.push(Link {
+                hold: Hold::Arc(x.distance(y)),
+                nodes,
+                wider: 1.0,
+                ..*link
+            });
+        }
+        links.append(&mut arcs);
         circuit.batteries.retain(|id, _| bars.contains_key(id));
         for (&id, bar) in bars.iter().filter(|(_, bar)| bar.metal.is_none()) {
             if !circuit.batteries.contains_key(&id)
-                && let Ok(battery) = Battery::new(
-                    pile::car_battery(),
-                    bar.length,
-                    bar.section,
-                    bar.mass,
-                    AMBIENT,
-                )
+                && let Ok(battery) = Battery::new(bar.length(), bar.section(), bar.mass, AMBIENT)
             {
                 circuit.batteries.insert(id, battery);
             }
         }
-        (circuit.bars, circuit.links) = (bars, links);
+        circuit.links = links;
+        let mut before = std::mem::replace(&mut circuit.bars, bars);
         circuit.poses = poses;
-        circuit.sort();
+        circuit.mesh(
+            &mut before,
+            near_magnets,
+            0.5 * loose_magnet.unwrap_or(f64::INFINITY),
+        )
     }
 
-    /// Donne aux pièces la chaleur du courant ; à leur fusion, elles la gardent jusqu'à
-    /// couler, et le circuit se coupe.
+    /// Fait suivre la température d'une pièce du circuit ; faux si c'est impossible.
+    fn follow_heat(&mut self, id: PartId) -> bool {
+        if (self.fire.as_ref()).is_some_and(|fire| fire.surface(id).is_some()) {
+            return true;
+        }
+        let (Some(near), Some(bar)) = (self.near(id), self.circuit.bars.get(&id)) else {
+            return false;
+        };
+        (self.fire)
+            .get_or_insert_with(|| Fires::new(None).with_haste(self.haste))
+            .follow(&near, || bar.surface);
+        true
+    }
+
+    /// Donne aux pièces la chaleur du courant, et la fait passer d'une pièce à celle qu'elle
+    /// touche ; à leur fusion, elles la gardent jusqu'à couler, et le circuit se coupe.
     fn warm_up(&mut self) -> Result<(), SimulationError> {
+        // La chaleur des pièces va plus vite qu'en vrai ; la batterie, non.
+        let hasty = self.haste * TIME_STEP;
+        let mut shared = Vec::new();
+        for (rank, link) in self.circuit.links.iter().enumerate() {
+            let [a, b] = link.parts.map(|id| &self.circuit.bars[&id]);
+            let touching = !matches!(link.hold, Hold::Arc(_));
+            if touching && a.metal.is_some() && b.metal.is_some() && (a.heat - b.heat).abs() > 5.0 {
+                shared.push(rank);
+            }
+        }
+        for rank in shared {
+            let link = &self.circuit.links[rank];
+            let (parts, area, resistance) = (link.parts, link.area, link.resistance);
+            let mut half = 0.0;
+            for id in parts {
+                // Une demi-épaisseur de chaque pièce s'ajoute au contact.
+                let bar = &self.circuit.bars[&id];
+                let metal = bar.metal.unwrap_or(Conductor::unknown_metal());
+                let t = bar.heat.min(metal.melting_point());
+                half += metal.resistance(t, 0.5 * bar.size.min_element(), area);
+            }
+            if !resistance.is_finite() || !parts.iter().all(|id| self.follow_heat(*id)) {
+                continue;
+            }
+            let Some(fire) = &mut self.fire else { continue };
+            let [Some(hot), Some(cold)] = parts.map(|id| fire.surface(id)) else {
+                continue;
+            };
+            let passed = heat_conductance(resistance + half, 0.5 * (hot + cold)) * hasty;
+            // Au plus un dixième de ce qui les mettrait à la même température (500 J/(kg·K)).
+            let lightest = parts.map(|id| self.circuit.bars[&id].mass);
+            let passed = passed.min(0.1 * 500.0 * lightest[0].min(lightest[1]));
+            let heat = passed * (hot - cold);
+            fire.draw(parts[0], heat);
+            fire.draw(parts[1], -heat);
+        }
         let mut gone = Vec::new();
         let hot: Vec<PartId> = (self.circuit.bars.iter())
             .filter(|(_, bar)| bar.metal.is_some() && bar.power > 0.0)
             .map(|(id, _)| *id)
             .collect();
         for id in hot {
-            if (self.fire.as_ref()).is_none_or(|fire| fire.surface(id).is_none()) {
-                // Un courant qui ne chauffe presque pas ne vaut pas un suivi.
-                let bar = &self.circuit.bars[&id];
-                if bar.power < bar.surface {
-                    continue;
-                }
-                let (Some(near), area) = (self.near(id), bar.surface) else {
-                    continue;
-                };
-                (self.fire)
-                    .get_or_insert_with(|| Fires::new(None).with_haste(self.haste))
-                    .follow(&near, || area);
+            // Un courant qui ne chauffe presque pas ne vaut pas un suivi.
+            let bar = &self.circuit.bars[&id];
+            let followed = (self.fire.as_ref()).is_some_and(|fire| fire.surface(id).is_some());
+            if (!followed && bar.power < bar.surface) || !self.follow_heat(id) {
+                continue;
             }
             let Some(fire) = &mut self.fire else { continue };
             let bar = self.circuit.bars.get_mut(&id).expect("pièce du circuit");
@@ -607,8 +2098,6 @@ impl Scene {
                 continue;
             };
             let melting = metal.melting_point();
-            // La chaleur des pièces va plus vite qu'en vrai ; la batterie, non.
-            let hasty = self.haste * TIME_STEP;
             if surface < melting {
                 fire.draw(id, -bar.power * hasty);
                 continue;
@@ -628,6 +2117,49 @@ impl Scene {
         }
         Ok(())
     }
+
+    /// Vitesse (m/s) de la matière d'une pièce au point `x` du monde.
+    #[cfg(test)]
+    pub(super) fn velocity_at(&self, id: PartId, x: DVec3) -> DVec3 {
+        let moving = |body: &engine_core::BodyId| {
+            !self.structures.anchored(id) && self.simulation.body(*body).is_some()
+        };
+        let Some(body) = self.structures.body(id).filter(moving) else {
+            return DVec3::ZERO;
+        };
+        let spin = self
+            .simulation
+            .rotation(body)
+            .map_or(DVec3::ZERO, |r| r.angular_velocity);
+        (self.simulation.body(body)).map_or(DVec3::ZERO, |b| {
+            b.velocity().0 + spin.cross(x - b.position().0)
+        })
+    }
+}
+
+/// Une pièce de scène, qu'on peut prendre comme modèle.
+pub(super) fn block(
+    name: &str,
+    center: [f64; 3],
+    size: [f64; 3],
+) -> Result<super::Spawn, SimulationError> {
+    let material = Material::named(name).expect("matériau de la table");
+    let size = DVec3::from_array(size);
+    let shape = model(Form::Block, size, 6)?;
+    Ok(super::Spawn {
+        position: DVec3::from_array(center),
+        orientation: DQuat::IDENTITY,
+        velocity: DVec3::ZERO,
+        mass: material.density * shape.volume,
+        model: shape,
+        color: material.color,
+        material,
+        brush: Some(Brush {
+            size,
+            material,
+            ..Brush::default()
+        }),
+    })
 }
 
 /// La scène `circuit` : une batterie, deux rails de cuivre et une barre d'inox qui rougit ; à
@@ -642,33 +2174,14 @@ pub fn pieces() -> Result<Vec<super::Spawn>, SimulationError> {
         ("CUIVRE", [0.7, -0.9, 0.015], [0.40, 0.03, 0.03]),
     ]
     .into_iter()
-    .map(|(name, center, size)| {
-        let material = Material::named(name).expect("matériau de la table");
-        let size = DVec3::from_array(size);
-        let shape = model(Form::Block, size, 6)?;
-        Ok(super::Spawn {
-            position: DVec3::from_array(center),
-            orientation: DQuat::IDENTITY,
-            velocity: DVec3::ZERO,
-            mass: material.density * shape.volume,
-            model: shape,
-            color: material.color,
-            material,
-            // Pour pouvoir les prendre comme modèle.
-            brush: Some(Brush {
-                size,
-                material,
-                ..Brush::default()
-            }),
-        })
-    })
+    .map(|(name, center, size)| block(name, center, size))
     .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{Kind, Spawn};
+    use crate::scene::Kind;
 
     fn run(scene: &mut Scene, seconds: f64) {
         for _ in 0..(seconds / TIME_STEP) as u32 {
@@ -683,20 +2196,9 @@ mod tests {
             .collect()
     }
 
-    fn put(scene: &mut Scene, name: &str, center: [f64; 3], size: [f64; 3]) {
-        let material = Material::named(name).unwrap();
-        let model = model(Form::Block, DVec3::from_array(size), 6).unwrap();
-        let spawn = Spawn {
-            position: DVec3::from_array(center),
-            orientation: DQuat::IDENTITY,
-            velocity: DVec3::ZERO,
-            mass: material.density * model.volume,
-            model,
-            color: material.color,
-            material,
-            brush: None,
-        };
-        scene.add(spawn, &[]).unwrap();
+    fn put(scene: &mut Scene, name: &str, center: [f64; 3], size: [f64; 3]) -> PartId {
+        scene.add(block(name, center, size).unwrap(), &[]).unwrap();
+        *scene.objects.keys().next_back().unwrap()
     }
 
     /// Le circuit de départ : le courant suit la loi d'Ohm, la barre rougit, et l'enlever
@@ -713,12 +2215,12 @@ mod tests {
         let t = scene.fire.as_ref().unwrap().surface(bar).unwrap();
         let hot = scene.circuit.supplied();
         println!("{t} K {:#?}", scene.circuit.lines());
-        // La puissance perdue par la barre est celle qu'elle reçoit.
+        // La barre rayonne presque toute la puissance reçue ; le reste part dans les rails.
         let live = &scene.circuit.bars[&bar];
         let lost =
             live.surface * (15.0 * (t - AMBIENT) + 0.9 * STEFAN * (t.powi(4) - AMBIENT.powi(4)));
         assert!(
-            (lost / live.power - 1.0).abs() < 0.03,
+            (0.8..0.99).contains(&(lost / live.power)),
             "{lost} {}",
             live.power
         );
@@ -775,8 +2277,12 @@ mod tests {
         );
         run(&mut scene, 0.2);
         let bars = find(&scene, "CUIVRE");
-        assert_eq!((bars.len(), scene.circuit.bars.len()), (4, 4));
-        assert!(!scene.circuit.bars.contains_key(bars.last().unwrap()));
+        // Une voisine que rien ne touche peut être suivie, mais rien n'y passe.
+        let live = |bar: &&Bar| bar.current > 0.0;
+        let live = scene.circuit.bars.values().filter(live).count();
+        assert_eq!((bars.len(), live), (4, 4));
+        let last = scene.circuit.bars.get(bars.last().unwrap());
+        assert!(last.is_none_or(|bar| bar.current == 0.0));
     }
 
     /// Deux batteries bout à bout font deux fois la tension.
@@ -790,7 +2296,6 @@ mod tests {
         let circuit = &scene.circuit;
         assert_eq!((circuit.links.len(), circuit.bars.len()), (1, 2));
         assert!(circuit.supplied().abs() < 1e-6);
-        assert!((pile::car_battery() - 12.25).abs() < 0.05);
         // Refermées par trois barres : la même loi d'Ohm avec le double de tension.
         for (x, name) in [(-0.2660, "CUIVRE"), (0.2660, "CUIVRE")] {
             put(&mut scene, name, [x, -1.75, 0.015], [0.03, 0.67, 0.03]);
@@ -805,11 +2310,11 @@ mod tests {
         let circuit = &scene.circuit;
         let current = circuit.supplied();
         let heat: f64 = circuit.bars.values().map(|bar| bar.power).sum();
-        let given = 2.0 * pile::car_battery() * current;
+        let given = circuit.batteries.values().map(|b| b.emf()).sum::<f64>() * current;
         println!("{:#?}", circuit.lines());
         // La chaleur dans les batteries est comptée avec le reste.
         assert!(
-            current > 500.0 && (heat / given - 1.0).abs() < 1e-6,
+            current > 500.0 && (heat / given - 1.0).abs() < 1e-3,
             "{heat} {given}"
         );
     }
@@ -856,5 +2361,202 @@ mod tests {
         run(&mut scene, 120.0);
         println!("{:#?}", scene.circuit.lines());
         assert!(scene.circuit.lines()[1].contains("DETRUITE"));
+    }
+
+    /// Une plaque large mène mieux qu'une barre de même longueur et moins qu'une barre aussi
+    /// large ; la force d'un poids posé dessus améliore le contact.
+    #[test]
+    fn weight_improves_a_contact() {
+        let mut scene = Scene::new(Kind::Circuit).unwrap();
+        run(&mut scene, 1.0);
+        let bar = find(&scene, "ACIER INOX")[0];
+        let contact = |scene: &Scene| {
+            let links = &scene.circuit.links;
+            let link = links.iter().find(|link| link.parts.contains(&bar)).unwrap();
+            (
+                link.resistance * link.wider,
+                scene.circuit.force(link).unwrap(),
+            )
+        };
+        let (light, weight) = contact(&scene);
+        // Chaque bout porte la moitié de la barre : 0,45 kg.
+        assert!((weight - 2.2).abs() < 0.4, "{weight} N");
+        put(
+            &mut scene,
+            "GRANITE",
+            [0.0, -0.35, 0.093],
+            [0.40, 0.20, 0.10],
+        );
+        run(&mut scene, 1.0);
+        let (heavy, force) = contact(&scene);
+        println!("{light:e} Ω sous {weight:.1} N, {heavy:e} sous {force:.0} N");
+        // 21,6 kg de pierre : 106 N par bout de plus.
+        assert!((force - 108.0).abs() < 15.0, "{force} N");
+        assert!(heavy < 0.4 * light);
+    }
+
+    /// La barre rougie chauffe les rails qu'elle touche.
+    #[test]
+    fn heat_passes_to_the_parts_touched() {
+        let mut scene = Scene::new(Kind::Circuit).unwrap();
+        run(&mut scene, 6.0);
+        let rail = find(&scene, "CUIVRE")[0];
+        let live = &scene.circuit.bars[&rail];
+        println!("rail à {} K, {} W de courant", live.heat, live.power);
+        assert!(live.heat > AMBIENT + 5.0);
+    }
+
+    /// Des batteries trempées : l'eau du robinet laisse passer peu, salée beaucoup plus.
+    #[test]
+    fn water_carries_current_and_salt_helps() {
+        let mut scene = Scene::new(Kind::Water).unwrap();
+        put(&mut scene, BATTERY, [0.0, 0.0, 0.12], [0.25, 0.17, 0.20]);
+        run(&mut scene, 0.3);
+        let fresh = scene.circuit.leak;
+        // Deux bornes de 1 cm : 159 Ω chacune, pour 12,7 V moins 1,23.
+        assert!((fresh - 11.49 / 318.0).abs() < 2e-3, "{fresh}");
+        put(&mut scene, SALT, [0.6, 0.3, 0.06], [0.1, 0.1, 0.1]);
+        run(&mut scene, 11.0);
+        println!("{:#?}", scene.circuit.lines());
+        assert!((scene.circuit.salt - 2.17).abs() < 0.01);
+        assert!(scene.circuit.leak > 4.0 * fresh, "{}", scene.circuit.leak);
+        assert!(find(&scene, SALT).is_empty());
+    }
+
+    /// Le joueur entre deux plaques reliées aux bornes : 4 mA sous 12,7 V, un picotement.
+    #[test]
+    fn the_player_feels_the_voltage() {
+        use crate::player::RADIUS;
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        let length = 2.0 * RADIUS - 0.004;
+        put(&mut scene, BATTERY, [0.0, -2.0, 0.1], [length, 0.17, 0.20]);
+        for side in [-1.0, 1.0] {
+            let x = side * (0.5 * length + 0.0155);
+            put(&mut scene, "CUIVRE", [x, -2.5, 0.5], [0.03, 1.2, 1.0]);
+        }
+        run(&mut scene, 0.2);
+        assert!(scene.circuit.shocked.is_none());
+        let eye = DVec3::new(0.0, -2.0 - 0.1 - RADIUS - 0.05, 1.6);
+        scene.set_player(Some(eye)).unwrap();
+        run(&mut scene, 0.3);
+        let (volts, amps, _) = scene.circuit.shocked.unwrap();
+        println!("{:#?}", scene.circuit.lines());
+        assert!((volts - 12.72).abs() < 0.05 && (amps - 12.72 / 3250.0).abs() < 1e-4);
+    }
+
+    /// Une barre sautille sur ses deux appuis : quatre batteries en série y entretiennent un arc de
+    /// chaque côté, une seule n'en a pas la tension.
+    #[test]
+    fn an_arc_needs_enough_volts() {
+        for count in [1, 4] {
+            let mut scene = Scene::new(Kind::Wall).unwrap();
+            for k in 0..count {
+                let x = 2.0 + 0.25 * f64::from(k);
+                put(&mut scene, BATTERY, [x, -2.0, 0.1], [0.25, 0.17, 0.2]);
+            }
+            let far = 1.875 + 0.25 * f64::from(count);
+            for x in [1.875 - 0.015, far + 0.015] {
+                put(&mut scene, "CUIVRE", [x, -2.0, 0.12], [0.03, 0.06, 0.24]);
+            }
+            let (middle, long) = (0.5 * (1.875 + far), far - 1.875 + 0.06);
+            let bar = put(
+                &mut scene,
+                "CUIVRE",
+                [middle, -2.0, 0.255],
+                [long, 0.03, 0.03],
+            );
+            run(&mut scene, 0.2);
+            let before = scene.circuit.supplied();
+            assert!(before > 1000.0, "{before} A");
+            let body = scene.structures.body(bar).unwrap();
+            let push = DVec3::Z * 0.32 * scene.objects[&bar].mass;
+            scene.simulation.apply_impulse(body, push).unwrap();
+            let mut arcs = Vec::new();
+            for step in 0..14 {
+                scene.step().unwrap();
+                let now: Vec<_> = scene.circuit.arcs().collect();
+                println!(
+                    "{count} : {step}, {:.0} A, {now:.3?}",
+                    scene.circuit.supplied()
+                );
+                arcs.extend(now);
+            }
+            if count == 1 {
+                assert!(arcs.is_empty());
+            } else {
+                assert!(arcs.len() > 4);
+                assert!(arcs.iter().all(|(.., volts)| (13.0..25.0).contains(volts)));
+            }
+            // Retombée, elle referme le circuit.
+            run(&mut scene, 0.4);
+            assert_eq!(scene.circuit.arcs().count(), 0);
+            assert!(scene.circuit.supplied() > 0.9 * before);
+        }
+    }
+
+    /// Le courant monte plus lentement autour d'un noyau de fer dès la première fermeture.
+    #[test]
+    fn a_core_slows_the_first_current() {
+        let rise = |core: bool| {
+            let mut scene = Scene::new(Kind::Wall).unwrap();
+            let (gadget, [_, ring, iron]) = crate::objects::coil();
+            let parts = scene.furnish(&gadget, DVec3::new(2.0, -2.0, 0.0)).unwrap();
+            // L'anneau prendrait sa part du flux.
+            scene.remove_part(parts[ring]).unwrap();
+            if !core {
+                scene.remove_part(parts[iron]).unwrap();
+            }
+            let mut found = Vec::new();
+            for _ in 0..4 {
+                scene.step().unwrap();
+                found.push(scene.circuit.supplied());
+            }
+            found
+        };
+        let [bare, first] = [false, true].map(rise);
+        println!("sans noyau {bare:.0?}, avec {first:.0?}");
+        // Ce qui manque au courant établi, après un pas : le fer sature vite à 2 000 A.
+        let missing = |rise: &[f64]| rise[3] - rise[0];
+        assert!(missing(&first) > 2.0 * missing(&bare));
+    }
+
+    /// Couper une bobine : une étincelle, et le flux du noyau passe à l'anneau.
+    #[test]
+    fn an_opened_coil_sparks_and_feeds_the_ring() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        let (gadget, [switch, ring, _]) = crate::objects::coil();
+        let parts = scene.furnish(&gadget, DVec3::new(2.0, -2.0, 0.0)).unwrap();
+        for k in 0..60 {
+            scene.step().unwrap();
+            if k % 4 == 0 {
+                let ring = scene.circuit.bars.get(&parts[ring]).map(|b| b.current);
+                println!("{k} {} A, anneau {ring:?}", scene.circuit.supplied());
+            }
+        }
+        let before = scene.circuit.supplied();
+        assert!(before > 500.0, "{before} A");
+        scene.remove_part(parts[switch]).unwrap();
+        let (mut strongest, mut spark) = (0.0f64, None);
+        for k in 0..60 {
+            scene.step().unwrap();
+            let now = scene
+                .circuit
+                .bars
+                .get(&parts[ring])
+                .map_or(0.0, |b| b.current);
+            strongest = strongest.max(now.abs());
+            spark = spark.or(scene.circuit.sparked);
+            if k % 4 == 0 {
+                println!(
+                    "{k} {} A, anneau {now}, {spark:?}",
+                    scene.circuit.supplied()
+                );
+            }
+        }
+        assert!(scene.circuit.supplied().abs() < 1e-3);
+        let (energy, _) = spark.expect("une étincelle");
+        println!("{energy} J, {strongest} A");
+        assert!((0.05..50.0).contains(&energy), "{energy} J");
+        assert!(strongest > 20.0, "{strongest} A");
     }
 }

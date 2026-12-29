@@ -48,7 +48,16 @@ pub(super) fn rest(
     let mut constraints = Vec::new();
     let mut owners: Vec<Key> = Vec::new();
     let mut fast = Vec::new();
-    let pairs = candidates(items, solids, &boxes);
+    let mut pairs = candidates(items, solids, &boxes);
+    // Les paires certainement plus écartées que la marge calculée plus bas.
+    pairs.retain(|&(first, second)| {
+        let (p, q) = (items[first], items[second]);
+        let gain = gained[p.body].max(gained[q.body]);
+        let slack = 1e-9 * geometry::scale(p.size, q.size);
+        let margin = (RESTING * gain + spin[p.body] + spin[q.body]) * time_step + slack;
+        let (on_a, on_b) = at_start(items, solids, (first, second));
+        !gaps.ways().apart(on_a, on_b, margin)
+    });
     gaps.prepare(pairs.iter().map(|&pair| at_start(items, solids, pair)));
     for &(first, second) in &pairs {
         let (p, q) = (items[first], items[second]);
@@ -59,6 +68,7 @@ pub(super) fn rest(
         let (on_a, on_b) = (p.at(a.start, a.orientation), q.at(b.start, b.orientation));
         let Some(found) = gaps
             .gap(on_a, on_b)
+            .map(|gap| passing(gap, (&p, &q), solids, time_step))
             .and_then(|gap| manifold(gap, on_a, on_b, margin))
         else {
             continue;

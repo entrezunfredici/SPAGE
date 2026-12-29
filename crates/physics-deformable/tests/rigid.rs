@@ -474,10 +474,12 @@ fn uniform(seed: &mut u64) -> f64 {
 /// échouer le point fixe (`couplage rigide`) ou Newton (`pas de temps`). Le pas est
 /// maintenant refait en demi-pas. Cas tirés d'un balayage de 60 lancers (graine fixe) :
 /// à l'origine, 6 de ceux-ci échouaient aux pas 2, 6, 14, 21, 36 et 37.
+/// Depuis que le frottement est résolu avec le recul du corps (29 décembre 2026), seul le
+/// cas 19 demande encore des demi-pas.
 #[test]
 fn a_brutal_impact_is_subdivided_instead_of_failing() {
     // (indice du cas dans le balayage, pas jusqu'auquel on simule).
-    let wanted = [(0, 12), (22, 16), (42, 24), (33, 31), (20, 47)];
+    let wanted = [(0, 12), (22, 16), (42, 24), (33, 31), (20, 47), (19, 19)];
     let mut seed = 12345u64;
     let mut subdivided = 0;
     for case in 0..=42 {
@@ -706,14 +708,11 @@ fn a_fast_spinning_box_hitting_a_block_conserves_both_momenta() {
 /// le couplage d'un contact aussi raide échouait (`NotConverged("couplage
 /// rigide")` vers le 60e pas, 1 à 53 s par pas, mesuré le 23 décembre 2026) tant
 /// que les systèmes de Newton étaient résolus par gradient conjugué. Avec la
-/// factorisation directe, chaque pas aboutit et le bloc se pose. Long (~8 s).
+/// factorisation directe, chaque pas aboutit et le bloc se pose. Long (~10 à 20 s).
 ///
-/// Limite connue : posé, le bloc **glisse** le long de la barre malgré `μ = 0,5`
-/// pour une pente de quelques millièmes, de plus en plus vite (`4e-4 → 9e-3 m/s`
-/// entre les pas 40 et 120, mesuré le 24 décembre 2026, avec le point fixe
-/// d'Anderson comme avec le pas de Newton). Le frottement des sommets tenus, borné
-/// après le pas, ne retient pas un contact aussi raide. Seul l'appui vertical est
-/// donc exigé ici ; la vitesse le long de la barre est seulement bornée.
+/// Le frottement est résolu avec le recul du bloc (29 décembre 2026) : résolu contre un bloc
+/// de vitesse donnée, il faisait échouer le choc, et le bloc posé glissait de plus en plus
+/// vite (`9e-3 m/s` au pas 120) malgré `μ = 0,5`.
 #[test]
 #[ignore = "long : ~8 s en release"]
 fn a_steel_block_dropped_on_a_steel_bar_comes_to_rest_on_it() {
@@ -757,10 +756,10 @@ fn a_steel_block_dropped_on_a_steel_bar_comes_to_rest_on_it() {
     assert!(touched);
     let block = &bodies[0];
     // Posé : immobile verticalement, sa face basse sur le dessus de la barre
-    // fléchie (sous sa hauteur de repos, de moins d'un centimètre). Glissement :
-    // voir plus haut.
+    // fléchie (sous sa hauteur de repos, de moins d'un centimètre), et il n'a pas glissé.
     assert!(block.velocity.z.abs() <= 1e-3, "{}", block.velocity);
-    assert!(block.velocity.length() <= 3e-2, "{}", block.velocity);
+    assert!(block.velocity.length() <= 3e-3, "{}", block.velocity);
+    assert!((block.center.x - 1.5).abs() <= 1e-3, "{}", block.center);
     let bottom = block.center.z - side / 2.0;
     let top = state
         .positions

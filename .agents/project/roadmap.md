@@ -54,6 +54,9 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | C1 Oxydoréduction (fait en local, [ADR 0042](../design/adr/0042-redox-from-formation-energies.md)) | Ions et métaux, couples, piles et recharge, lithium et sodium dans l'eau, scènes `pile` et `sodium` | Table de potentiels, loi de Nernst intégrée, mesures publiées |
 | C2 Mélanges, corrosion, batteries (fait en local, [ADR 0043](../design/adr/0043-mixtures-corrosion-and-alkali-blasts.md)) | Équilibre dans l'eau, rouille, batteries et leur emballement, poudres de métal, souffle du sodium et du lithium, scènes `rouille` et `melange` | pKa et solubilités des manuels, normes ISO, essais publiés |
 | E1 Circuits (fait en local, [ADR 0047](../design/adr/0047-current-through-touching-parts.md)) | Courant par les contacts, échauffement, fusible, batterie, scène `circuit` | Lois de Kirchhoff et d'Ohm, tables de résistivité |
+| E2 Magnétisme (fait en local, [ADR 0048](../design/adr/0048-magnetism-without-special-parts.md)) | Aimants, fer attiré, force sur un conducteur, courant né du mouvement, scène `aimant` | Formules exactes, bilans de force |
+| E3 Bobines et freinage (fait en local, [ADR 0049](../design/adr/0049-coils-eddies-and-wheel.md)) | Self, transformateur, étincelle, courants de Foucault, roue qui tourne, scènes `bobine` et `roue` | Self d'une barre, chute dans un tube, bilans d'énergie |
+| E4 Arcs, mémoire du fer, freinage rapide (fait en local, [ADR 0050](../design/adr/0050-arcs-memory-and-fast-braking.md)) | Arc qui dure, acier qui reste aimanté, freinage réduit et portance à grande vitesse, calculs accélérés | Formule de Reitz, quantité de mouvement, longue tige et cube |
 
 ## Matière transformable
 
@@ -89,7 +92,7 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | Ondes ([ADR 0025](../design/adr/0025-scalar-waves.md)) | Propagation scalaire commune au son, à la lumière et aux vagues longues : solveur fait, couplage et affichage à décider |
 | Lumière ([ADR 0027](../design/adr/0027-geometrical-optics.md)) | Solveur de rayons et mode photo du bac à sable faits, sur carte graphique ; lumière en direct débruitée en option ; remplacer le rendu actuel : à décider après essai |
 | Son ([ADR 0028](../design/adr/0028-impact-sound.md)) | Chocs, cassures, glissements, appuis qui étouffent, échos et murs qui assourdissent calculés dans le bac à sable ; longue réverbération à décider |
-| Électromagnétisme | Après E1 : champ magnétique des courants et des aimants, force sur un conducteur, moteur et générateur, allumage ; attendu par le moteur à combustion interne |
+| Électromagnétisme | Après E4 : vitesse des grands tas, courants de Foucault nés d'un courant variable ; allumage du moteur à combustion interne, réservé au responsable |
 | Relativité | Modèles relativistes spécialisés, après le jalon G1 |
 | Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |
 | Rendu avancé | Matériaux, éclairage, lancer de rayons |

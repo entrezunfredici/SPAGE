@@ -166,6 +166,8 @@ fn modulus(name: &str) -> (f64, f64, bool) {
         "BRONZE HUILE" => guess(60.0, 0.25),
         "PTFE" => guess(0.5, 0.46),
         "BATTERIE" => guess(1.5, 0.4),
+        "AIMANT NEODYME" => guess(160.0, 0.24),
+        "AIMANT FERRITE" => guess(180.0, 0.28),
         _ => guess(50.0, 0.3),
     }
 }

@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use glam::{DMat3, DQuat, DVec3};
 
-use crate::geometry::{self, Bounds, Piece};
+use crate::geometry::{self, Bounds, Gap, Piece};
 use crate::manifold::manifold;
-use crate::memo::Gaps;
+use crate::memo::{Gaps, Ways};
 use crate::rotation::{Spin, world_inverse};
 use crate::solver::{
     Constraint, ITERATIONS, Solid, Tolerance, iterate, iterate_from, iterate_useful, rebound,
@@ -346,6 +346,9 @@ pub(crate) struct Effort {
     /// Passages au plus d'un groupe de chocs élastiques en fin de pas (`settle`) ;
     /// jamais moins que `iterations`.
     pub(crate) elastic: usize,
+    /// Un recouvrement qu'aucune translation ne défait est défait en tournant aussi un peu
+    /// les corps, si l'appelant relit leur orientation.
+    pub(crate) turning: bool,
 }
 
 impl Default for Effort {
@@ -356,6 +359,7 @@ impl Default for Effort {
             slop: 1e-9,
             economical: false,
             elastic: ITERATIONS,
+            turning: false,
         }
     }
 }
@@ -456,6 +460,41 @@ pub(crate) fn solve(
         report.unconverged_steps += 1;
     }
     Cache { resting, jammed }
+}
+
+/// Écart à fermer entre deux pièces encore séparées, pour un mouvement prévu sur `h`.
+///
+/// La direction la plus courte au début du pas peut être de biais entre deux arêtes qui vont
+/// passer l'une à côté de l'autre : fermer l'écart selon elle arrêterait un corps que rien ne
+/// touche. La direction qui sépare les pièces en fin de pas est prise à sa place si elle les
+/// sépare **déjà** : ne pas fermer un écart selon une direction qui sépare suffit à exclure
+/// tout recouvrement, quelle que soit cette direction (à la rotation près, comme avant).
+fn passing(gap: Gap, items: (&Item<'_>, &Item<'_>), solids: &[Solid], h: f64) -> Gap {
+    let (p, q) = items;
+    let (a, b) = (&solids[p.body], &solids[q.body]);
+    // Déjà au contact : aucune autre direction ne les sépare davantage. Cas des appuis.
+    if gap.distance <= 1e-6 * geometry::scale(p.size, q.size) {
+        return gap;
+    }
+    let after = |s: &Solid| {
+        let turn = DQuat::from_scaled_axis(s.angular * h);
+        (s.start + s.velocity * h, (turn * s.orientation).normalize())
+    };
+    let ((end_a, turn_a), (end_b, turn_b)) = (after(a), after(b));
+    let (on_a, on_b) = (p.at(end_a, turn_a), q.at(end_b, turn_b));
+    let left = geometry::along(on_a, on_b, gap.normal);
+    if left >= 0.0 {
+        return gap;
+    }
+    let (from_a, from_b) = (p.at(a.start, a.orientation), q.at(b.start, b.orientation));
+    geometry::gap(on_a, on_b)
+        .filter(|last| last.distance > left)
+        .map(|last| Gap {
+            distance: geometry::along(from_a, from_b, last.normal),
+            normal: last.normal,
+        })
+        .filter(|other| other.distance >= 0.0)
+        .unwrap_or(gap)
 }
 
 #[cfg(test)]

@@ -47,6 +47,10 @@
 | [ADR 0044 — Gaz enfermé dans ce que le joueur construit](design/adr/0044-gas-enclosed-by-parts.md) | Accepté, implémenté |
 | [ADR 0045 — Liaisons mécaniques faites de contacts](design/adr/0045-joints-made-of-contacts.md) | Accepté, implémenté |
 | [ADR 0046 — Inventaire d'objets et volumes qui communiquent](design/adr/0046-object-inventory-and-linked-chambers.md) | Accepté, implémenté |
+| [ADR 0047 — Le courant passe par les pièces qui se touchent](design/adr/0047-current-through-touching-parts.md) | Accepté, implémenté |
+| [ADR 0048 — Le magnétisme agit sur les pièces ordinaires](design/adr/0048-magnetism-without-special-parts.md) | Accepté, implémenté |
+| [ADR 0049 — L'inertie des courants et le freinage magnétique](design/adr/0049-coils-eddies-and-wheel.md) | Accepté, implémenté |
+| [ADR 0050 — Arcs, mémoire du fer et freinage rapide](design/adr/0050-arcs-memory-and-fast-braking.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

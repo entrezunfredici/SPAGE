@@ -135,11 +135,25 @@ pub(super) fn settle(
         pairs.retain(|pair| !known.contains(pair));
         // Les positions de fin ne changent pas pendant ce tour : les écarts sont
         // indépendants.
-        let distances = gaps.compute().map_from(SHARED_GAPS, pairs.len(), |i| {
-            let (p, q) = (items[pairs[i].0], items[pairs[i].1]);
+        let placed = |&(first, second): &(usize, usize)| {
+            let (p, q) = (items[first], items[second]);
             let (a, b) = (at_end[p.body], at_end[q.body]);
-            geometry::gap(p.at(a.0, a.1), q.at(b.0, b.1))
+            (p.at(a.0, a.1), q.at(b.0, b.1))
+        };
+        // Aucun contact n'est retenu au-delà de cet écart : voir `limit` plus bas.
+        pairs.retain(|pair| {
+            let (on_a, on_b) = placed(pair);
+            let touching = 1e-6 * geometry::scale(on_a.size, on_b.size);
+            !gaps.ways().apart(on_a, on_b, touching)
         });
+        let distances = gaps.compute().map_from(SHARED_GAPS, pairs.len(), |i| {
+            let (on_a, on_b) = placed(&pairs[i]);
+            geometry::gap(on_a, on_b)
+        });
+        for (pair, gap) in pairs.iter().zip(&distances) {
+            let (on_a, on_b) = placed(pair);
+            gaps.ways_mut().learn(on_a, on_b, *gap);
+        }
         for (&(first, second), gap) in pairs.iter().zip(distances) {
             let (p, q) = (items[first], items[second]);
             let (a, b) = (p.body, q.body);

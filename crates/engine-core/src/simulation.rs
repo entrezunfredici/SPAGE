@@ -194,6 +194,7 @@ const FAST_SEPARATION: Effort = Effort {
     slop: 5e-4,
     economical: true,
     elastic: 0,
+    turning: false,
 };
 
 /// Recouvrement, relatif à la taille des pièces, au-delà duquel un pas rapide écarte
@@ -714,6 +715,7 @@ impl Simulation {
             slop: slop.max(0.0),
             economical: self.effort.economical,
             elastic: self.effort.elastic,
+            turning: false,
         };
     }
 
@@ -1546,6 +1548,10 @@ impl Simulation {
             // finissant par les rotules (qui sont exactes).
             self.close_pins(&mut solids, next, &owners);
             let rounds = if self.pins.is_empty() { 1 } else { PIN_ROUNDS };
+            let effort = Effort {
+                turning: self.pins.is_empty() && self.hinges.is_empty() && frame.is_none(),
+                ..self.effort
+            };
             // Corps remis à leur pose de départ, faute de pouvoir payer ce que leur
             // séparation soulève : un décor fixe pour les autres.
             let mut undone = vec![false; motions.len()];
@@ -1560,8 +1566,7 @@ impl Simulation {
                 }
                 for round in 0..rounds {
                     let from: Vec<DVec3> = solids.iter().map(|s| s.end).collect();
-                    let clear =
-                        contact::separate(&mut solids, &pulls, self.effort, gaps, &mut pushed);
+                    let clear = contact::separate(&mut solids, &pulls, effort, gaps, &mut pushed);
                     if !clear && first && round + 1 == rounds {
                         report.unconverged_steps += 1;
                     }
@@ -1574,6 +1579,11 @@ impl Simulation {
                 }
                 for (solid, mass) in solids.iter_mut().zip(masses) {
                     solid.inverse_mass = mass;
+                }
+                for (solid, &index) in solids.iter().zip(&owners) {
+                    if let Some(spin) = &mut next[index].spin {
+                        spin.orientation = solid.orientation;
+                    }
                 }
                 first = false;
                 let lifted: Vec<Lifted> = motions

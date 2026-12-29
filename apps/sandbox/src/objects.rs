@@ -4,6 +4,12 @@
 //! format des scénarios ([`Op`]). Rien n'y dit ce qu'il fait : cela vient des lois du moteur,
 //! une fois ses pièces posées. Les objets fournis et ceux du joueur suivent le même chemin.
 
+mod electric;
+
+#[cfg(test)]
+pub(crate) use electric::faraday;
+pub use electric::{coil, tube, wheel};
+
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
@@ -160,6 +166,21 @@ pub fn catalog() -> Vec<Entry> {
         entry("MECANISMES", "12 DENTS EN ENTRAINENT 24", gears().0),
         entry("MECANISMES", "LE POUSSOIR MONTE ET DESCEND", cam().0),
         entry("MECANISMES", "UN PETIT POIDS EN LEVE UN GROS", lever().0),
+        entry(
+            "ELECTRICITE",
+            "RETIRE LA BARRE POSEE DESSUS: ETINCELLE",
+            coil().0,
+        ),
+        entry(
+            "ELECTRICITE",
+            "RETIRE LA LATTE: LE CUIVRE FREINE L AIMANT",
+            tube().0,
+        ),
+        entry(
+            "ELECTRICITE",
+            "LE COURANT FAIT TOURNER LE DISQUE",
+            wheel().0,
+        ),
         entry(
             "MACHINES",
             "CHAUFFE LE FOND AVEC K: L AIR LEVE LE PISTON",
@@ -781,7 +802,7 @@ pub fn valve_engine() -> Gadget {
     // Le piston, la bielle et le vilebrequin, en bas de course : les deux clapets sont fermés.
     let low = SHAFT - CRANK;
     let high = low + ROD;
-    let slider = kit.block("PTFE", [0.0, 0.0, high + 0.21], [0.399, 0.399, 0.2], Free);
+    let slider = kit.block("PTFE", [0.0, 0.0, high + 0.21], [0.398, 0.398, 0.2], Free);
     let cheeks = [-0.075, 0.075].map(|y| {
         kit.block(
             STEEL,
@@ -797,7 +818,7 @@ pub fn valve_engine() -> Gadget {
         Free,
     );
     for z in [low, high] {
-        kit.ream(rod, [0.0, 0.0, z], [0.0805, 0.2], false);
+        kit.ream(rod, [0.0, 0.0, z], [0.081, 0.2], false);
     }
     let mut discs = Vec::new();
     let mut shaft = floor;
@@ -807,7 +828,7 @@ pub fn valve_engine() -> Gadget {
         let post = [0.0, y, 0.5 * (SHAFT - 0.15)];
         let post = kit.block(STEEL, post, [0.4, 0.3, SHAFT - 0.25], To(&[foot]));
         let bearing = kit.block("PTFE", [0.0, y, SHAFT], [0.4, 0.3, 0.4], To(&[post]));
-        kit.ream(bearing, [0.0, y, SHAFT], [0.1005, 0.4], false);
+        kit.ream(bearing, [0.0, y, SHAFT], [0.101, 0.4], false);
         let disc = kit.rod(STEEL, [0.0, 0.075 * side, SHAFT], [0.44, 0.05], Free);
         discs.push(disc);
         let inner = kit.rod(STEEL, [0.0, 0.19 * side, SHAFT], [0.1, 0.18], To(&[disc]));
@@ -815,7 +836,7 @@ pub fn valve_engine() -> Gadget {
         let (middle, half, lifted) = if side > 0.0 {
             (80.0_f64, 75.0_f64, outlet)
         } else {
-            (235.0, 58.0, inlet)
+            (240.0, 63.0, inlet)
         };
         let (sin, cos) = middle.to_radians().sin_cos();
         let cam = [OFF * sin, SIDE * side, SHAFT + OFF * cos];

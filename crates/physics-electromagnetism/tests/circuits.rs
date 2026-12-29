@@ -1,9 +1,15 @@
 //! Réseaux, conducteurs et contacts face à des résultats connus.
 //! Tolérances : `.agents/validation/reference-cases.md`.
 
+use engine_core::DVec3;
 use physics_electromagnetism::{
-    Battery, Branch, Conductor, ElectricError, constriction, contact_voltage, solve,
+    Battery, Block, Branch, Conductor, ElectricError, Flow, Port, Shock, body_resistance,
+    constriction, contact_voltage, heat_conductance, shock,
 };
+
+fn solve(nodes: usize, branches: &[Branch]) -> Result<Flow, ElectricError> {
+    physics_electromagnetism::solve(nodes, branches, &vec![0.0; nodes])
+}
 
 fn branch(a: usize, b: usize, resistance: f64, emf: f64) -> Branch {
     Branch {
@@ -114,6 +120,7 @@ fn an_open_circuit_carries_nothing_and_bad_inputs_are_refused() {
     let flow = solve(3, &[branch(0, 1, 0.01, 12.0), branch(1, 2, 5.0, 0.0)]).unwrap();
     assert!(flow.currents.iter().all(|i| i.abs() < 1e-9));
     near(flow.potentials[1] - flow.potentials[0], 12.0, 1e-9);
+    assert_eq!(flow.islands[0], flow.islands[2]);
     assert_eq!(solve(0, &[]).unwrap().currents, []);
     for bad in [
         branch(0, 0, 1.0, 0.0),
@@ -177,18 +184,129 @@ fn contacts() {
 
 #[test]
 fn a_battery_empties_and_boils() {
-    let mut battery = Battery::new(12.2, 0.25, 0.034, 17.0, 293.0).unwrap();
+    let full = || Battery::new(0.25, 0.034, 17.0, 293.0).unwrap();
+    let mut battery = full();
     near(battery.resistance(), 5e-3, 1e-15);
-    battery.advance(35.0, 3600.0);
+    // 12,7 V pour un acide de densité 1,28 ; 11,8 V à la fin.
+    near(battery.emf(), 12.72, 1e-9);
+    battery.advance(35.0, 3600.0, 293.0);
     near(battery.level(), 0.5, 1e-12);
-    battery.advance(-35.0, 7200.0);
+    near(battery.emf(), 12.24, 1e-9);
+    battery.advance(-35.0, 7200.0, 293.0);
     near(battery.level(), 1.0, 1e-12);
-    battery.advance(70.0, 3601.0);
+    battery.advance(70.0, 3601.0, 293.0);
     assert_eq!(battery.emf(), 0.0);
     // En court-circuit : 30 kW dans 17 kg, 1,6 K par seconde.
-    let mut shorted = Battery::new(12.2, 0.25, 0.034, 17.0, 293.0).unwrap();
-    shorted.advance(2440.0, 1.0);
+    let mut shorted = full();
+    shorted.advance(2440.0, 1.0, 293.0);
     near(shorted.temperature() - 293.0, 1.62, 0.01);
-    shorted.advance(2440.0, 60.0);
+    // Au repos elle refroidit : `exp(−h S t / C)`, soit 0,60 en 4 h.
+    let hot = shorted.temperature() - 293.0;
+    for _ in 0..1440 {
+        shorted.advance(0.0, 10.0, 293.0);
+    }
+    let surface = 2.0 * 0.034 + 4.0 * 0.25 * 0.034f64.sqrt();
+    let wanted = (-10.0 * surface * 14400.0 / (1080.0 * 17.0)).exp();
+    near((shorted.temperature() - 293.0) / hot, wanted, 1e-3);
+    shorted.advance(2440.0, 60.0, 293.0);
     assert!(shorted.dead() && shorted.emf() == 0.0);
+}
+
+/// Un contact qui couvre `low..high` sur la face de normale `normal`.
+fn port(normal: DVec3, low: [f64; 3], high: [f64; 3]) -> Port {
+    let [low, high] = [low, high].map(DVec3::from_array);
+    let size = high - low;
+    let flat = |a: usize| if normal[a] == 0.0 { size[a] } else { 1.0 };
+    Port {
+        normal,
+        low,
+        high,
+        area: flat(0) * flat(1) * flat(2),
+    }
+}
+
+/// Une barre prise par ses bouts : `S / L` exactement, et un courant uniforme.
+#[test]
+fn a_block_between_its_ends_is_a_bar() {
+    let [a, b, c] = [0.5, 0.02, 0.05];
+    let ends = [-1.0, 1.0].map(|s| port(DVec3::X * s, [s * a, -b, -c], [s * a, b, c]));
+    let block = Block::new(DVec3::new(2.0 * a, 2.0 * b, 2.0 * c), None, &ends).unwrap();
+    near(block.link(0, 1), 4.0 * b * c / (2.0 * a), 1e-12);
+    let sum: DVec3 = block.currents(&[1.0, 0.0], 5.0).into_iter().sum();
+    // `I L`, d'un bout à l'autre.
+    near(sum.x, 5.0 * 4.0 * b * c, 1e-12);
+    near(sum.y.hypot(sum.z), 0.0, 1e-12);
+    // Un champ de 3 V/m pousse le même courant que 3 V entre les bouts d'un mètre.
+    let (flows, pushed) = block.swirl(&vec![DVec3::X * 3.0; block.centers().len()], 5.0);
+    near(pushed[1], 3.0 * 5.0 * block.link(0, 1), 1e-12);
+    near(pushed[0] + pushed[1], 0.0, 1e-12);
+    // Bouts reliés, le courant passe en entier ; à vide, la tension qui apparaît l'annule.
+    let closed: DVec3 = flows.iter().sum();
+    near(closed.x, pushed[1], 1e-12);
+    let open: DVec3 = block.currents(&[0.0, 3.0], 5.0).into_iter().sum();
+    near((open + closed).length(), 0.0, 1e-12);
+}
+
+/// Au travers d'une plaque : `S / épaisseur`. Dans une plaque large, entre deux petits contacts
+/// ronds éloignés : `π e / ln(d/a)`, le plan infini, approché par des carrés.
+#[test]
+fn a_plate_is_not_a_bar() {
+    let through =
+        [-1.0, 1.0].map(|s| port(DVec3::Z * s, [-0.1, -0.1, s * 0.01], [0.1, 0.1, s * 0.01]));
+    let block = Block::new(DVec3::new(0.2, 0.2, 0.02), None, &through).unwrap();
+    near(block.link(0, 1), 0.04 / 0.02, 1e-9);
+    let spots = [-1.0, 1.0].map(|s| {
+        let x = s * 0.1;
+        port(
+            DVec3::Z,
+            [x - 0.02, -0.02, 0.0005],
+            [x + 0.02, 0.02, 0.0005],
+        )
+    });
+    let block = Block::new(DVec3::new(1.0, 1.0, 0.001), None, &spots).unwrap();
+    // Un carré de côté `c` vaut un rond de rayon 0,59 c.
+    let wanted = std::f64::consts::PI * 0.001 / (0.2f64 / (0.59 * 0.04)).ln();
+    let got = block.link(0, 1);
+    println!("plaque : {got:e} pour {wanted:e}");
+    near(got / wanted, 1.0, 0.2);
+    // Comptée comme une barre, elle laisserait passer quatre fois trop.
+    assert!(0.001 / 0.2 > 4.0 * got);
+}
+
+/// Chaque contact d'une pièce quelconque : la chaleur est ce que les contacts apportent.
+#[test]
+fn a_block_conserves_current() {
+    let ports = [
+        port(-DVec3::X, [-0.1, -0.05, -0.05], [-0.1, 0.0, 0.05]),
+        port(DVec3::Z, [0.0, -0.02, 0.05], [0.04, 0.02, 0.05]),
+        port(DVec3::Y, [0.05, 0.05, -0.05], [0.1, 0.05, 0.0]),
+    ];
+    let block = Block::new(DVec3::new(0.2, 0.1, 0.1), None, &ports).unwrap();
+    // Un champ uniforme ne pousse pas plus d'un côté qu'il ne tire de l'autre.
+    let e = DVec3::new(0.3, -0.7, 0.2);
+    let (_, pushed) = block.swirl(&vec![e; block.centers().len()], 1.0);
+    near(pushed.iter().sum::<f64>(), 0.0, 1e-12);
+    // Et il équivaut à des contacts aux potentiels `E·x`, à la finesse des mailles près.
+    let v = ports.map(|p| e.dot(0.5 * (p.low + p.high)));
+    for p in 0..3 {
+        let through: f64 = (0..3)
+            .filter(|q| *q != p)
+            .map(|q| block.link(p, q) * (v[p] - v[q]))
+            .sum();
+        near(pushed[p] / through, 1.0, 0.1);
+    }
+}
+
+#[test]
+fn heat_follows_the_current_and_the_body_resists() {
+    // Cuivre à 293 K : 1 m de 1 cm² laisse passer 0,043 W/K, soit 427 W/(m·K), mesuré 400.
+    let r = Conductor::measured("CUIVRE")
+        .unwrap()
+        .resistance(293.0, 1.0, 1e-4);
+    near(heat_conductance(r, 293.0) / 1e-4, 400.0, 30.0);
+    assert_eq!(body_resistance(12.7, false), 3250.0);
+    near(body_resistance(160.0, false), 1612.5, 1e-9);
+    assert_eq!(body_resistance(160.0, true), 1000.0);
+    assert_eq!(shock(12.7 / 3250.0), Shock::Felt);
+    assert_eq!(shock(0.5), Shock::Deadly);
 }

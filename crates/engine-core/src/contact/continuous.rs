@@ -216,6 +216,7 @@ impl Track {
     /// vitesse angulaire constante, exacte, sinon).
     fn turned(&self, time: f64, h: f64) -> DQuat {
         match self.body {
+            Some(_) if time == self.time => self.orientation,
             Some((inverse_inertia, _)) => {
                 let mut spin = Spin {
                     orientation: self.orientation,
@@ -345,6 +346,7 @@ pub(super) fn predict(
     (resting, fast): (&[f64], &[(usize, usize)]),
     pair: (usize, usize),
     now: f64,
+    ways: &Ways,
 ) -> Option<Event> {
     let (p, q) = (items[pair.0], items[pair.1]);
     let (a, b) = (&tracks[p.body], &tracks[q.body]);
@@ -436,6 +438,13 @@ pub(super) fn predict(
         };
         // `at(0.0)`, déjà calculé : `now + 0 · remaining = now`.
         let first = (p.at(from_a, turn_a), q.at(from_b, turn_b));
+        // Selon cette normale, la séparation ne peut pas se fermer d'ici la fin du pas.
+        if ways
+            .of(first.0, first.1)
+            .is_some_and(|way| geometry::along(first.0, first.1, way) > 2.0 * tolerance + rate(way))
+        {
+            return None;
+        }
         let mut gap = geometry::gap(first.0, first.1)?;
         if gap.distance <= tolerance {
             return touch(0.0, gap, first);
@@ -566,6 +575,7 @@ pub(super) fn sweep(
             (&resting, fast),
             pair,
             0.0,
+            gaps.ways(),
         )
     };
     let first: Vec<Event> = gaps
@@ -736,7 +746,15 @@ pub(super) fn sweep(
             let pair = again[i];
             let fast = if pair == event.pair { &[][..] } else { fast };
             let limits = (&resting[..], fast);
-            predict(items, &tracks, (radii, time_step), limits, pair, now)
+            predict(
+                items,
+                &tracks,
+                (radii, time_step),
+                limits,
+                pair,
+                now,
+                gaps.ways(),
+            )
         };
         let found = gaps.compute().map_from(PARALLEL_PAIRS, again.len(), look);
         queue.extend(found.into_iter().flatten().map(Reverse));

@@ -43,7 +43,9 @@ impl Solid {
     /// Résout le frottement des `contacts` à l'état `next` (après résolution sans frottement)
     /// et met ses vitesses à jour sous les impulsions. `None` si le
     /// maillage n'a pas de factorisation directe (l'appelant garde alors la correction par
-    /// sommet). `noise` : vitesse sous laquelle un contact est au repos.
+    /// sommet). `noise` : vitesse sous laquelle un contact est au repos. `recoil(k, l, J)` :
+    /// variation de la vitesse relative du contact `l` par le seul recul du corps rigide qui
+    /// porte `k`, quand le solide y reçoit l'impulsion `J`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve_friction(
         &self,
@@ -54,6 +56,7 @@ impl Solid {
         time_step: f64,
         scheme: Scheme,
         noise: f64,
+        recoil: impl Fn(usize, usize, DVec3) -> DVec3,
     ) -> Result<Option<Friction>, DeformableError> {
         let n = next.positions.len();
         let mut result = Friction {
@@ -100,6 +103,7 @@ impl Solid {
         for l in 0..m {
             for k in 0..m {
                 for e in 0..2 {
+                    let answer = recoil(live[k], live[l], tangents[k][e]);
                     for e2 in 0..2 {
                         let value: f64 = contacts[live[l]]
                             .nodes
@@ -108,7 +112,8 @@ impl Solid {
                                 weight * responses[k][e][node].dot(tangents[l][e2])
                             })
                             .sum();
-                        w[(2 * l + e2) * size + 2 * k + e] = scale * value;
+                        w[(2 * l + e2) * size + 2 * k + e] =
+                            scale * value + answer.dot(tangents[l][e2]);
                     }
                 }
             }

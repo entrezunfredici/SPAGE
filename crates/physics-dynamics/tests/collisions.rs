@@ -965,3 +965,36 @@ fn the_number_of_threads_does_not_change_the_result() {
     }
     assert_eq!(run(Compute::new()), reference);
 }
+
+/// Un cube lancé vers le haut, sous une forte poussée, passe à 1 mm du bord bas d'un mur : rien
+/// ne le touche, rien ne le freine. L'écart le plus court, entre les deux arêtes, est de biais
+/// et l'arrêtait net.
+#[test]
+fn a_cube_passes_beside_an_edge_without_slowing_down() {
+    let block = |half: DVec3| Collider::new(Arc::new(Cuboid::new(half).unwrap()), 0.0).unwrap();
+    let play = |wall: bool, fast: bool, z: f64| {
+        let body = particle(DVec3::Z * z, DVec3::Z, 70.0);
+        let push = UniformGravity::new(Acceleration(DVec3::Z * 160.0)).unwrap();
+        let mut simulation =
+            Simulation::new(body, vec![Box::new(push)], Time(1.0 / 120.0)).unwrap();
+        let id = simulation.bodies().next().unwrap();
+        (simulation.set_collider(id, block(DVec3::splat(0.1)))).unwrap();
+        if wall {
+            let edge = Position(DVec3::new(0.201, 0.0, 1.75));
+            (simulation.add_static(edge, block(DVec3::new(0.1, 0.1, 0.5)))).unwrap();
+        }
+        if fast {
+            simulation.use_fast_contacts(1, 31.0);
+        }
+        advance(&mut simulation, 6);
+        position(&simulation, id)
+    };
+    for k in 0..80 {
+        let (fast, z) = (k % 2 == 1, 1.05 + 0.0025 * f64::from(k / 2));
+        let (free, beside) = (play(false, fast, z), play(true, fast, z));
+        assert!(
+            (free - beside).length() < 1e-9,
+            "{fast} {z} : {free} {beside}"
+        );
+    }
+}

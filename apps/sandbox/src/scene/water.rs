@@ -663,7 +663,6 @@ impl Tank {
     }
 
     /// Volume d'eau, en m³.
-    #[cfg(test)]
     pub fn volume(&self) -> f64 {
         self.floating.flow().volume()
     }

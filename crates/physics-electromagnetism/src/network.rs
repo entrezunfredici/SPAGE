@@ -1,5 +1,7 @@
 //! Courants continus d'un réseau : lois de Kirchhoff et d'Ohm, par les potentiels des nœuds.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::ElectricError;
 
 /// Une branche entre deux nœuds : une résistance, et une source en série s'il y en a une.
@@ -20,14 +22,31 @@ pub struct Flow {
     pub potentials: Vec<f64>,
     /// Courant de chaque branche, en A.
     pub currents: Vec<f64>,
+    /// Nœud de référence de chaque nœud : le même pour deux nœuds reliés.
+    pub islands: Vec<usize>,
 }
 
-/// Potentiels et courants d'un réseau de `nodes` nœuds.
+/// Un nœud éliminé : ses voisins et leurs conductances, leur somme, et le courant reçu.
+struct Removed {
+    node: usize,
+    links: BTreeMap<usize, f64>,
+    total: f64,
+    fed: f64,
+}
+
+/// Potentiels et courants d'un réseau de `nodes` nœuds, dont le nœud `i` reçoit en plus le
+/// courant `fed[i]` (A) ; ces courants sont de somme nulle dans chaque partie reliée.
 ///
-/// À chaque nœud, la somme des courants est nulle : `Σ (Vᵢ − Vⱼ + E)/R = 0`. La matrice est
-/// symétrique et définie positive une fois un potentiel fixé par partie reliée ; elle est
-/// résolue par Cholesky, en `n³/6` opérations.
-pub fn solve(nodes: usize, branches: &[Branch]) -> Result<Flow, ElectricError> {
+/// À chaque nœud, la somme des courants est nulle : `Σ (Vᵢ − Vⱼ + E)/R = 0`. Les nœuds sont
+/// éliminés un à un, le moins relié d'abord : ses voisins, de conductances `gᵢ` et `gⱼ`, gardent
+/// entre eux `gᵢ gⱼ / Σg` (étoile-polygone). Aucune soustraction de conductances : des
+/// résistances très inégales ne font pas perdre de chiffres.
+pub fn solve(nodes: usize, branches: &[Branch], fed: &[f64]) -> Result<Flow, ElectricError> {
+    if fed.len() != nodes || fed.iter().any(|current| !current.is_finite()) {
+        return Err(ElectricError::InvalidInput("un courant fini par nœud"));
+    }
+    let mut fed = fed.to_vec();
+    let mut near: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nodes];
     for branch in branches {
         let [a, b] = branch.ends;
         if a >= nodes || b >= nodes || a == b {
@@ -38,70 +57,42 @@ pub fn solve(nodes: usize, branches: &[Branch]) -> Result<Flow, ElectricError> {
                 "résistance strictement positive et tension finie",
             ));
         }
-    }
-    // Premier nœud de chaque partie reliée : son potentiel est la référence.
-    let mut root: Vec<usize> = (0..nodes).collect();
-    fn find(root: &mut [usize], mut i: usize) -> usize {
-        while root[i] != i {
-            root[i] = root[root[i]];
-            i = root[i];
-        }
-        i
-    }
-    for branch in branches {
-        let [a, b] = branch.ends.map(|end| find(&mut root, end));
-        root[a.max(b)] = a.min(b);
-    }
-    // Rang de chaque nœud dans la matrice ; aucun pour une référence.
-    let mut count = 0;
-    let rank: Vec<Option<usize>> = (0..nodes)
-        .map(|i| {
-            (root[i] != i).then(|| {
-                count += 1;
-                count - 1
-            })
-        })
-        .collect();
-    let n = count;
-    let mut matrix = vec![0.0; n * n];
-    let mut known = vec![0.0; n];
-    for branch in branches {
         let conductance = 1.0 / branch.resistance;
-        let [a, b] = branch.ends.map(|end| rank[end]);
-        for (end, sign) in [(a, -1.0), (b, 1.0)] {
-            if let Some(i) = end {
-                matrix[i * n + i] += conductance;
-                known[i] += sign * conductance * branch.emf;
+        *near[a].entry(b).or_default() += conductance;
+        *near[b].entry(a).or_default() += conductance;
+        fed[a] -= conductance * branch.emf;
+        fed[b] += conductance * branch.emf;
+    }
+    let mut waiting: BTreeSet<(usize, usize)> = (0..nodes).map(|i| (near[i].len(), i)).collect();
+    let mut removed = Vec::with_capacity(nodes);
+    while let Some((_, node)) = waiting.pop_first() {
+        let links = std::mem::take(&mut near[node]);
+        let total: f64 = links.values().sum();
+        for (&i, &g) in &links {
+            waiting.remove(&(near[i].len(), i));
+            near[i].remove(&node);
+            for (&j, &other) in links.iter().filter(|(j, _)| **j != i) {
+                *near[i].entry(j).or_default() += g * other / total;
             }
+            fed[i] += fed[node] * g / total;
+            waiting.insert((near[i].len(), i));
         }
-        if let (Some(i), Some(j)) = (a, b) {
-            matrix[i * n + j] -= conductance;
-            matrix[j * n + i] -= conductance;
+        removed.push(Removed {
+            node,
+            links,
+            total,
+            fed: fed[node],
+        });
+    }
+    let mut potentials = vec![0.0; nodes];
+    let mut islands: Vec<usize> = (0..nodes).collect();
+    for step in removed.iter().rev() {
+        if let Some(&i) = step.links.keys().next() {
+            islands[step.node] = islands[i];
+            let pulled: f64 = step.links.iter().map(|(&i, g)| g * potentials[i]).sum();
+            potentials[step.node] = (step.fed + pulled) / step.total;
         }
     }
-    // Cholesky, dans le triangle bas.
-    for j in 0..n {
-        let full = matrix[j * n + j];
-        let pivot = full - (0..j).map(|k| matrix[j * n + k].powi(2)).sum::<f64>();
-        if pivot <= 1e-14 * full {
-            return Err(ElectricError::Singular);
-        }
-        let pivot = pivot.sqrt();
-        matrix[j * n + j] = pivot;
-        for i in j + 1..n {
-            let sum: f64 = (0..j).map(|k| matrix[i * n + k] * matrix[j * n + k]).sum();
-            matrix[i * n + j] = (matrix[i * n + j] - sum) / pivot;
-        }
-    }
-    for i in 0..n {
-        let sum: f64 = (0..i).map(|k| matrix[i * n + k] * known[k]).sum();
-        known[i] = (known[i] - sum) / matrix[i * n + i];
-    }
-    for i in (0..n).rev() {
-        let sum: f64 = (i + 1..n).map(|k| matrix[k * n + i] * known[k]).sum();
-        known[i] = (known[i] - sum) / matrix[i * n + i];
-    }
-    let potentials: Vec<f64> = rank.iter().map(|r| r.map_or(0.0, |i| known[i])).collect();
     let currents = (branches.iter())
         .map(|branch| {
             let [a, b] = branch.ends.map(|end| potentials[end]);
@@ -111,5 +102,6 @@ pub fn solve(nodes: usize, branches: &[Branch]) -> Result<Flow, ElectricError> {
     Ok(Flow {
         potentials,
         currents,
+        islands,
     })
 }

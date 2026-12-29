@@ -438,6 +438,8 @@ fn building(storeys: i32) -> Scene {
 fn a_bounded_elastic_effort_keeps_heaps_alike() {
     let play = |shift: f64, bounded: bool| {
         let mut scene = heap(100, shift);
+        // Cette borne n'agit que dans le calcul ordinaire.
+        scene.simulation.stop_fast_contacts();
         scene.simulation.stop_elastic_effort();
         if bounded {
             scene.simulation.set_elastic_effort(ELASTIC_ECO);

@@ -16,6 +16,7 @@ pub mod flood;
 mod load;
 mod machine;
 mod magnet;
+mod magnetism;
 mod noise;
 mod pile;
 mod states;
@@ -162,10 +163,16 @@ pub enum Kind {
     Mechanisms,
     /// Une batterie et des barres de métal qui se touchent.
     Circuit,
+    /// Aimants, fer, et une barre poussée par son courant.
+    Magnets,
+    /// Une bobine qu'on coupe, et un aimant dans un tube de cuivre.
+    Coil,
+    /// Un disque de cuivre que son courant fait tourner devant un aimant.
+    Wheel,
 }
 
 impl Kind {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::Wall,
         Self::Tower,
         Self::Shapes,
@@ -190,6 +197,9 @@ impl Kind {
         Self::Engine,
         Self::Mechanisms,
         Self::Circuit,
+        Self::Magnets,
+        Self::Coil,
+        Self::Wheel,
     ];
 
     pub fn name(self) -> &'static str {
@@ -199,6 +209,9 @@ impl Kind {
             Self::Engine => "moteur",
             Self::Mechanisms => "mecanismes",
             Self::Circuit => "circuit",
+            Self::Magnets => "aimant",
+            Self::Coil => "bobine",
+            Self::Wheel => "roue",
             Self::Wall => "mur",
             Self::Tower => "tour",
             Self::Shapes => "formes",
@@ -521,6 +534,8 @@ pub struct Scene {
     haste: f64,
     /// Précision maximale : aucun contact rapide.
     exact: bool,
+    /// Un gaz est enfermé quelque part : une machine peut tourner.
+    enclosed: bool,
     /// Morceaux que la casse a donnés depuis le début de la scène.
     rubble: usize,
     /// Enregistrement en cours, pour la relecture.
@@ -551,6 +566,8 @@ pub struct Scene {
     chambers: chamber::Chambers,
     /// Le courant dans les métaux, dès qu'une batterie est posée.
     circuit: circuit::Circuit,
+    /// Les aimants et ce qu'ils attirent.
+    magnetic: magnetism::Magnetic,
     /// Les trous percés, les moteurs et la machine à vapeur.
     drives: drive::Drives,
     /// Les explosions en cours : la dernière souffle encore, les autres se dessinent.
@@ -776,6 +793,8 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
         | Kind::Steam
         | Kind::Engine
         | Kind::Mechanisms
+        | Kind::Coil
+        | Kind::Wheel
         | Kind::States
         | Kind::Machine
         | Kind::Cell
@@ -920,6 +939,7 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
             }
         }
         Kind::Circuit => spawns.extend(circuit::pieces()?),
+        Kind::Magnets => spawns.extend(magnetism::pieces()?),
         Kind::Boiling => {
             spawns.push(cube(DVec3::new(-0.5, 0.2, 0.85), 0.35, BRICK)?);
             let at = DVec3::new(0.6, -0.2, 0.9);
@@ -1002,6 +1022,9 @@ const LIGHT: f64 = 20.0;
 const HEAP: usize = 25;
 /// Rapport de masses au plus pour les contacts rapides hors d'un tas de gravats.
 const EVEN: f64 = 30.0;
+/// Les mêmes limites quand un gaz est enfermé. Dans la machine à soupapes, 8 corps bougent et
+/// l'arbre pèse 55 fois un poussoir ; au-delà de 60, un empilement s'écroulerait.
+const MACHINE: (usize, f64) = (4, 60.0);
 /// Morceaux qu'un objet peut donner en mode éco, dans une scène chargée.
 const FRAGMENTS: u32 = 16;
 
@@ -1042,6 +1065,7 @@ impl Scene {
             eco: false,
             haste: fire::HASTE,
             exact: false,
+            enclosed: false,
             rubble: 0,
             tape: None,
             kind,
@@ -1068,6 +1092,7 @@ impl Scene {
             hose: None,
             chambers: chamber::Chambers::default(),
             circuit: circuit::Circuit::default(),
+            magnetic: magnetism::Magnetic::default(),
             drives: drive::Drives::default(),
             bursts: Vec::new(),
             fuse: (kind == Kind::Blast).then_some(FUSE),
@@ -1095,6 +1120,11 @@ impl Scene {
         }
         match kind {
             Kind::Engine => drop(scene.furnish(&objects::engine(), DVec3::ZERO)?),
+            Kind::Wheel => drop(scene.furnish(&objects::wheel().0, DVec3::ZERO)?),
+            Kind::Coil => {
+                scene.furnish(&objects::coil().0, DVec3::ZERO)?;
+                scene.furnish(&objects::tube().0, DVec3::new(0.6, 0.0, 0.0))?;
+            }
             Kind::Mechanisms => {
                 for (gadget, x) in [
                     (objects::gears().0, -1.9),
@@ -2135,7 +2165,12 @@ impl Scene {
         self.blow()?;
         self.pour();
         self.confine();
+        if self.enclosed != self.chambers.any() {
+            self.enclosed = !self.enclosed;
+            self.quicken();
+        }
         self.spin_up();
+        self.attract()?;
         let motions = self.motions();
         let before = self.simulation.step();
         let coarse = (self.eco && self.crowded()).then_some(FRAGMENTS);
@@ -2411,18 +2446,20 @@ impl Scene {
     /// Contacts rapides quand beaucoup de corps bougent, sauf à la précision maximale
     /// ([`Simulation::use_fast_contacts`]). Tant que peu de choses sont cassées, un
     /// empilement de masses trop différentes garde le calcul ordinaire : il finirait par
-    /// s'écrouler. Un tas de gravats n'a pas cette stabilité à perdre.
+    /// s'écrouler. Un tas de gravats n'a pas cette stabilité à perdre. Une machine à gaz a peu
+    /// de corps, mais des paliers et des guides toujours chargés, que le calcul ordinaire met
+    /// deux fois plus longtemps à résoudre.
     fn quicken(&mut self) {
         if self.exact {
             self.simulation.stop_fast_contacts();
             return;
         }
-        let ratio = if self.rubble < HEAP {
-            EVEN
-        } else {
-            f64::INFINITY
+        let (from, ratio) = match self.enclosed {
+            _ if self.rubble >= HEAP => (HEAP, f64::INFINITY),
+            true => MACHINE,
+            false => (HEAP, EVEN),
         };
-        self.simulation.use_fast_contacts(HEAP, ratio);
+        self.simulation.use_fast_contacts(from, ratio);
     }
 
     /// Beaucoup de pièces bougent.
@@ -2648,6 +2685,8 @@ impl Scene {
         }
         notes.extend(self.circuit.lines());
         extras.extend(self.circuit.drawn());
+        notes.extend(self.magnetic_lines());
+        extras.extend(self.magnetic.drawn());
         notes.extend(self.drive_lines());
         notes.extend(self.chambers.lines());
         extras.extend(self.chambers.drawn());

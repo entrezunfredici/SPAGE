@@ -229,6 +229,8 @@ pub const MATERIALS: &[Material] = &[
     m("MARBRE", Family::Stone, 2600.0, [3.2, 64.4, 5.4], false, [0.86, 0.86, 0.88]),
     m("ARDOISE", Family::Stone, 2750.0, [3.5, 95.0, 3.2], false, [0.28, 0.32, 0.38]),
     m("BETON", Family::Stone, 2700.0, [2.8, 43.0, 2.8], true, [0.62, 0.62, 0.60]),
+    // Une céramique, comme la brique, mais aimantée.
+    m("AIMANT FERRITE", Family::Stone, 4900.0, [34.0, 700.0, 34.0], true, [0.22, 0.22, 0.24]),
     m("BRIQUE", Family::Stone, 1900.0, [2.8, 80.0, 2.8], true, [0.70, 0.30, 0.22]),
     m("ACIER", Family::Alloy, 7800.0, [400.0, 400.0, 300.0], false, [0.45, 0.50, 0.58]),
     m("ACIER INOX", Family::Alloy, 7860.0, [620.0, 620.0, 465.0], false, [0.68, 0.70, 0.74]),
@@ -241,6 +243,8 @@ pub const MATERIALS: &[Material] = &[
     m("CUPRONICKEL", Family::Alloy, 8940.0, [350.0, 350.0, 210.0], false, [0.72, 0.66, 0.58]),
     m("ALU 6061", Family::Alloy, 2700.0, [300.0, 300.0, 195.0], false, [0.74, 0.76, 0.80]),
     m("ALU 2014", Family::Alloy, 2800.0, [483.0, 483.0, 313.9], false, [0.70, 0.74, 0.80]),
+    // Aimants frittés, milieu des valeurs publiées .
+    m("AIMANT NEODYME", Family::Alloy, 7500.0, [80.0, 1000.0, 80.0], true, [0.74, 0.74, 0.76]),
     m("ALLIAGE TITANE", Family::Alloy, 4500.0, [900.0, 900.0, 540.0], true, [0.56, 0.56, 0.60]),
     m("LITHIUM", Family::Metal, 534.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("BERYLLIUM", Family::Metal, 1850.0, [448.0, 448.0, 268.8], false, [0.60, 0.62, 0.66]),

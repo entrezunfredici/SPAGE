@@ -26,3 +26,7 @@ La scène `pile` dessine un circuit, mais aucune pièce posée ne conduit. Le re
 - Coût nul sans batterie.
 - Des pièces de quelques centimètres ont des résistances de l'ordre du milliohm : les courants se comptent en centaines d'ampères, comme dans un démarreur.
 - Suite : champ magnétique des courants et des aimants, force sur un conducteur, puis moteur et générateur qui en découlent.
+
+## Complément du 29 décembre 2026
+
+Les pièces sont calculées dans leur volume, l'eau conduit, la chaleur passe par les contacts et le joueur peut être électrisé. Le courant agit aussi par sa force, et la crate dépend d'`engine-core` ([ADR 0048](0048-magnetism-without-special-parts.md)).

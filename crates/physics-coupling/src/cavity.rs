@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use engine_core::{DMat3, DQuat, DVec3};
+use engine_core::{Compute, DMat3, DQuat, DVec3};
 use physics_fluids::Panels;
 
 /// Demi-côté de la grille, en mailles autour du départ.
@@ -19,6 +19,8 @@ const SPAN: i32 = 72;
 const MOST: usize = 60_000;
 /// Côté d'une case de recherche des corps, en mailles.
 const BIN: i32 = 6;
+/// Mailles du bord mesurées ensemble ; le résultat ne dépend pas du nombre de fils.
+const BLOCK: usize = 128;
 /// Décalage de la grille, en mailles : une face posée juste entre deux mailles serait
 /// comptée au hasard des arrondis.
 const SHIFT: DVec3 = DVec3::new(0.377, 0.291, 0.433);
@@ -131,9 +133,11 @@ impl Cavity {
     /// Vrai si une maille est dans la colonne de `x`, entre les hauteurs `low` et `high` (m).
     pub fn crosses(&self, x: DVec3, [low, high]: [f64; 2]) -> bool {
         let near = |a: f64, b: f64| (a - b).abs() <= 0.5 * self.side;
-        (self.cells.iter()).any(|c| {
-            near(c.x, x.x) && near(c.y, x.y) && c.z >= low - self.side && c.z <= high + self.side
-        })
+        // Rangées de bas en haut.
+        let first = self.cells.partition_point(|c| c.z < low - self.side);
+        (self.cells[first..].iter())
+            .take_while(|c| c.z <= high + self.side)
+            .any(|c| near(c.x, x.x) && near(c.y, x.y))
     }
 }
 
@@ -172,6 +176,7 @@ pub struct Enclosure<'a> {
     bins: HashMap<Cell, Vec<usize>>,
     low: DVec3,
     high: DVec3,
+    compute: Compute,
 }
 
 impl<'a> Enclosure<'a> {
@@ -201,7 +206,14 @@ impl<'a> Enclosure<'a> {
             bins,
             low,
             high,
+            compute: Compute::serial(),
         }
+    }
+
+    /// Mesure sur plusieurs fils : même résultat.
+    pub fn with_compute(mut self, compute: Compute) -> Self {
+        self.compute = compute;
+        self
     }
 
     fn center(&self, cell: Cell) -> DVec3 {
@@ -215,34 +227,40 @@ impl<'a> Enclosure<'a> {
     /// Corps proches de `x`, à deux mailles et demie au plus.
     fn gaps(&self, x: DVec3, out: &mut Vec<Gap>) {
         out.clear();
-        if let Some(z) = self.ground {
-            out.push(Gap {
-                distance: x.z - z,
-                normal: DVec3::Z,
-                wall: None,
-            });
-        }
+        out.extend(self.within(x, 2.5));
+    }
+
+    /// Corps dont la boîte est à `reach` mailles de `x` au plus, et le sol.
+    fn within(&self, x: DVec3, reach: f64) -> impl Iterator<Item = Gap> {
+        let ground = self.ground.map(|z| Gap {
+            distance: x.z - z,
+            normal: DVec3::Z,
+            wall: None,
+        });
+        let far = (reach * self.side).powi(2);
         let bin = whole(x / (self.side * f64::from(BIN)));
-        for &rank in self.bins.get(&bin).into_iter().flatten() {
+        let around = self.bins.get(&bin).into_iter().flatten();
+        let near = around.filter_map(move |&rank| {
             let wall = &self.walls[rank];
-            let near = x.clamp(wall.low, wall.high);
-            if near.distance_squared(x) > 6.25 * self.side * self.side {
-                continue;
+            if x.clamp(wall.low, wall.high).distance_squared(x) > far {
+                return None;
             }
             let back = wall.orientation.inverse();
             let local = back * (x - wall.position);
             let (distance, normal) = wall.panels.distance(local);
-            out.push(Gap {
+            Some(Gap {
                 distance,
                 normal: wall.orientation * normal,
                 wall: Some(rank),
-            });
-        }
+            })
+        });
+        ground.into_iter().chain(near)
     }
 
-    fn is_free(&self, cell: Cell, gaps: &mut Vec<Gap>) -> bool {
-        self.gaps(self.center(cell), gaps);
-        gaps.iter().all(|gap| gap.distance > 0.5 * self.side)
+    fn is_free(&self, cell: Cell) -> bool {
+        // Un corps est au moins aussi loin que sa boîte : les autres ne gênent pas.
+        self.within(self.center(cell), 0.5)
+            .all(|gap| gap.distance > 0.5 * self.side)
     }
 
     /// Volumes fermés autour des points `from`, chacun une fois.
@@ -274,10 +292,9 @@ impl<'a> Enclosure<'a> {
     /// Mailles franchissables reliées au premier départ qui en est une. Faux : le
     /// remplissage est sorti.
     fn fill(&self, from: &[DVec3]) -> (Vec<Cell>, bool) {
-        let mut gaps = Vec::new();
         let Some(start) = (from.iter())
             .map(|&x| self.cell(x))
-            .find(|&cell| self.is_free(cell, &mut gaps))
+            .find(|&cell| self.is_free(cell))
         else {
             return (Vec::new(), true);
         };
@@ -305,7 +322,7 @@ impl<'a> Enclosure<'a> {
                     if std::mem::replace(&mut seen[place], true) {
                         continue;
                     }
-                    if !self.is_free(beside, &mut gaps) {
+                    if !self.is_free(beside) {
                         continue;
                     }
                     let x = self.center(beside);
@@ -354,13 +371,54 @@ impl<'a> Enclosure<'a> {
         let mut volume = cells.len() as f64 * h.powi(3);
         let mut faces = Vec::new();
         let mut slits = Vec::new();
+        let inside = |c: &Cell| {
+            (0..3).all(|a| (0..size[a]).contains(&(c[a] - from[a]))) && marks[place(*c)] == CORE
+        };
+        let blocks: Vec<&[Cell]> = border.chunks(BLOCK).collect();
+        let parts = (self.compute).map_from(2, blocks.len(), |k| self.edges(blocks[k], inside));
+        for (part, touched, open) in parts {
+            volume += part;
+            faces.extend(touched);
+            slits.extend(open);
+        }
+        balance(&mut faces);
+        let mut centers: Vec<DVec3> = cells.iter().map(|&cell| self.center(cell)).collect();
+        centers.sort_by(|a, b| a.z.total_cmp(&b.z));
+        let stride = cells.len().div_ceil(24);
+        // Le remplissage part du centre : les premières mailles sont les plus sûres.
+        let inside = (cells.iter().step_by(stride))
+            .map(|&cell| self.center(cell))
+            .collect();
+        Cavity {
+            volume,
+            faces,
+            slits,
+            inside,
+            cells: centers,
+            side: h,
+        }
+    }
+
+    /// Part libre (m³) de ces mailles du bord, leurs faces et leurs fentes. `inside` : vrai pour
+    /// une maille franchissable.
+    fn edges(
+        &self,
+        border: &[Cell],
+        inside: impl Fn(&Cell) -> bool,
+    ) -> (f64, Vec<Face>, Vec<Slit>) {
+        let h = self.side;
+        let around = |c: Cell| {
+            (0..27).map(move |k| [c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1])
+        };
+        let mut volume = 0.0;
+        let mut faces = Vec::new();
+        let mut slits = Vec::new();
+        // Corps vus de chaque maille franchissable : plusieurs mailles du bord s'en servent.
+        let mut seen: HashMap<Cell, Vec<Gap>> = HashMap::new();
         let mut gaps = Vec::new();
         let mut probe = Vec::new();
-        for cell in border {
-            let inside = |c: &Cell| {
-                (0..3).all(|a| (0..size[a]).contains(&(c[a] - from[a]))) && marks[place(*c)] == CORE
-            };
-            let mut eyes: Vec<Cell> = around(cell).filter(inside).collect();
+        for &cell in border {
+            let mut eyes: Vec<Cell> = around(cell).filter(|c| inside(c)).collect();
             let x = self.center(cell);
             let far = |eye: &Cell| -> i32 { (0..3).map(|a| (eye[a] - cell[a]).pow(2)).sum() };
             eyes.sort_by_key(|eye| (far(eye), *eye));
@@ -372,8 +430,13 @@ impl<'a> Enclosure<'a> {
                 }
                 // Chaque corps est remplacé par le plan de sa face la plus proche de la maille
                 // franchissable : exact pour une face plane, même mince, et de l'autre côté.
+                let known = seen.entry(eye).or_insert_with(|| {
+                    let mut all = Vec::new();
+                    self.gaps(self.center(eye), &mut all);
+                    all
+                });
+                gaps.clone_from(known);
                 let eye = self.center(eye);
-                self.gaps(eye, &mut gaps);
                 for gap in &mut gaps {
                     gap.distance += gap.normal.dot(x - eye);
                 }
@@ -456,22 +519,7 @@ impl<'a> Enclosure<'a> {
                 }
             }
         }
-        balance(&mut faces);
-        let mut centers: Vec<DVec3> = cells.iter().map(|&cell| self.center(cell)).collect();
-        centers.sort_by(|a, b| a.z.total_cmp(&b.z));
-        let stride = cells.len().div_ceil(24);
-        // Le remplissage part du centre : les premières mailles sont les plus sûres.
-        let inside = (cells.iter().step_by(stride))
-            .map(|&cell| self.center(cell))
-            .collect();
-        Cavity {
-            volume,
-            faces,
-            slits,
-            inside,
-            cells: centers,
-            side: h,
-        }
+        (volume, faces, slits)
     }
 
     /// Jeu (m) entre le corps `past` et la face de `on`, le long de l'arête qu'ils forment.
@@ -481,7 +529,8 @@ impl<'a> Enclosure<'a> {
         let point = front
             - on.distance.max(DEEP) * on.normal
             - (past.distance.max(DEEP) + DEEP) * past.normal;
-        self.gaps(point, gaps);
+        gaps.clear();
+        gaps.extend(self.within(point, 1.0));
         (gaps.iter())
             .filter(|gap| gap.wall != on.wall)
             .map(|gap| gap.distance)

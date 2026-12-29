@@ -407,6 +407,24 @@ fn extent(points: &[DVec3], u: DVec3, v: DVec3) -> ([f64; 2], [f64; 2]) {
     (low, high)
 }
 
+/// Vrai si un plan en travers de la ligne de leurs centres sépare déjà deux formes de plus de
+/// `gap` : bien plus rapide que leur écart exact, et faux dans le doute.
+fn apart(a: (&dyn Shape, DVec3, DQuat), b: (&dyn Shape, DVec3, DQuat), gap: f64) -> bool {
+    let between = b.1 - a.1;
+    let Some(way) = between.try_normalize() else {
+        return false;
+    };
+    // Du centre au point le plus loin dans cette direction.
+    let reach = |(shape, _, turn): (&dyn Shape, DVec3, DQuat), way: DVec3| {
+        let local = turn.inverse() * way;
+        Some(shape.support(local)?.dot(local) + shape.rounding())
+    };
+    match (reach(a, way), reach(b, -way)) {
+        (Some(one), Some(other)) => between.length() > one + other + gap,
+        _ => false,
+    }
+}
+
 /// Sommets de la face tournée vers `towards`, dans le monde.
 fn face(shape: &dyn Shape, position: DVec3, orientation: DQuat, towards: DVec3) -> Vec<DVec3> {
     shape
@@ -657,10 +675,12 @@ impl Structures {
             let Some(state) = self.state(simulation, id) else {
                 continue;
             };
-            let Some((distance, from_other)) = shape_gap(
-                (shape, position, orientation),
-                (piece.shape.as_ref(), state.position, state.orientation),
-            ) else {
+            let mine = (shape, position, orientation);
+            let theirs = (piece.shape.as_ref(), state.position, state.orientation);
+            if apart(mine, theirs, TOUCHING) {
+                continue;
+            }
+            let Some((distance, from_other)) = shape_gap(mine, theirs) else {
                 continue;
             };
             if distance <= TOUCHING {

@@ -169,13 +169,6 @@ impl Model {
     }
 }
 
-/// Tension (V) d'une batterie de voiture : six éléments au plomb, à leur potentiel normal.
-pub fn car_battery() -> f64 {
-    let [negative, positive] = Model::Lead.sides().map(|side| side.couple);
-    let cell = Redox::new(&positive, &negative).expect("deux couples du plomb");
-    6.0 * cell.voltage(ROOM)
-}
-
 fn metal_name(metal: Compound) -> &'static str {
     match metal.name() {
         "Zn" => "ZINC",

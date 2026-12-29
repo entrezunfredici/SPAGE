@@ -31,6 +31,9 @@ impl Camera {
     pub fn for_scene(kind: Kind) -> Self {
         match kind {
             Kind::Circuit => Self::facing(DVec3::new(0.0, -2.3, 1.3), DVec3::new(-0.6, -0.75, 0.0)),
+            Kind::Magnets => Self::facing(DVec3::new(0.2, -2.6, 1.6), DVec3::new(-0.7, -0.4, 0.0)),
+            Kind::Coil => Self::facing(DVec3::new(0.0, -1.5, 1.1), DVec3::new(-0.6, 0.0, 0.0)),
+            Kind::Wheel => Self::facing(DVec3::new(-0.1, -0.9, 1.1), DVec3::new(-0.45, 0.05, 0.1)),
             Kind::Engine => Self::facing(DVec3::new(2.6, -2.2, 2.3), DVec3::Z * 1.4),
             _ => Self::new(),
         }

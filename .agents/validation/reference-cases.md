@@ -767,7 +767,7 @@ Eau enfermée, ajouts :
 | Bois dans une cuve fermée | Archimède | À moins de 15 % ; l'acier reste au fond |
 | Piston lancé | Un joint qui frotte l'arrête | 18, 9 puis 0,3 mm en 1,5 s |
 | Soupape chargée pour 30 kPa sur une chaudière trop chauffée | Pression limitée par son poids | 28,9 kPa au plus, levée de 9 mm ; accepté de 95 à 115 % |
-| Machine à soupapes, 40 s dont 17 s sans démarreur | Plus vite que les 4 rad/s du démarreur, par la vapeur seule ; chaudière tenue par son poids | 13,6 tours, 6,6 rad/s au plus à la fin, 74 kPa au plus, rien de cassé ; accepté dès 8 tours, 4,8 rad/s et sous 90 kPa. Contrôle de bon fonctionnement, sans référence publiée |
+| Machine à soupapes, 120 s simulées, dont une centaine sans démarreur ; 80 s dans le test | Plus vite que les 4 rad/s du démarreur, par la vapeur seule ; chaudière tenue par son poids | 99 tours en 120 s, 7,8 rad/s au plus à la fin, 69 kPa au plus, rien de cassé ; accepté dès 40 tours en 80 s, 4,8 rad/s et sous 90 kPa. Contrôle de bon fonctionnement, sans référence publiée |
 | Plaque sur le trou entre deux boîtes, 20 kPa dessus ou dessous | Plaquée, ou soulevée | 20,0 kPa tenus ; levée de 1 cm, écart final 2,7 kPa |
 | Cloison retirée puis remise entre deux boîtes | `p V` ajoutés, puis détente dans la place de la plaque | Moins de 0,1 % ; tolérance 2 % |
 | Échange entre deux volumes par un orifice | Débit isentropique ; masse et énergie conservées | 1 % |
@@ -817,8 +817,35 @@ Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pou
 | Réseau quelconque, 60 nœuds, 1 µΩ à 1 Ω | Courants nuls en somme ; énergie fournie égale à la chaleur | `1e-8` ; `1e-9` |
 | Résistivités entre les points inscrits | Autres points des mêmes tables | 1 % |
 | Tension de fusion d'un contact, cuivre et argent | 0,43 et 0,37 V (Holm, de mémoire) | 0,02 V |
-| Barre d'inox dans la scène `circuit` | Chaleur reçue égale à celle qu'elle rayonne et cède à l'air | 3 % (mesuré : 1 560 K) |
+| Barre d'inox dans la scène `circuit` | Chaleur reçue égale à celle qu'elle rayonne et cède à l'air | 3 % (mesuré : environ 1 510 K) |
 | Barre de plomb à sa place | Elle fond et coupe ; le cuivre tient | Exact |
+
+## Aimants et courants
+
+[Fiche](../knowledge/physics/electromagnetism/magnetism.md) ; `crates/physics-electromagnetism/tests/magnets.rs` et `apps/sandbox/src/scene/magnetism.rs`.
+
+| Cas | Référence | Tolérance |
+| --- | --- | --- |
+| Champ sur l'axe d'un aimant pavé | Formule des fabricants | `1e-3` |
+| Forces de deux aimants l'un sur l'autre | Opposées, moments compris | `1e-12` |
+| Aimant contre une plaque de fer | Aimant image | 6 à 14 % mesurés |
+| Aimant et fer, ou deux aimants, qui se recouvrent de 0,01 à 0,5 mm | Force au contact | 10 % |
+| Scène `aimant`, 3 s à côté de 2 200 A | Ce qui est collé le reste | Moins de 5 mm |
+| Inox et cuivre devant un aimant | Aucune force | Exact |
+| Self d'une barre droite de section carrée | Ruehli, 1972 (formule de mémoire) | 3 % |
+| Mutuelle de deux boucles éloignées | Deux dipôles | 2 % |
+| Établissement du courant dans une boucle | `E/R (1 − e^(−tR/L))` | 0,2 % |
+| Seconde boucle quand la première s'ouvre | Flux conservé | 0,1 % |
+| Puissance de Foucault dans une plaque carrée | Analogie avec la torsion (Prandtl) | 10 % |
+| Bobine à noyau ouverte à plus de 500 A | Étincelle, courant dans l'anneau voisin | 10 J mesurés |
+| Première fermeture, avec et sans noyau | Le noyau retient plus le courant | Manque au premier pas plus que doublé |
+| Une batterie, puis quatre en série, contact qui s'ouvre | Arc seulement au-dessus de 13 V | Exact |
+| Aimant rapide sur une plaque de cuivre | Reitz, 1970 | Traînée 20 % jusqu'à `w`, du simple au double à `3 w` ; portance 10 % |
+| Aimant et plaque libres | Ils finissent ensemble, quantité de mouvement gardée | `1e-6` |
+| Tige d'acier trempé de 30 cm, aimant retiré | Elle reste aimantée ; un cube non | 0,09 T et 0,007 T mesurés |
+| Aimant dans un tube de cuivre | Vitesse limite calculée, 0,043 m/s | 0,047 m/s ; chaleur à 1,3 % du travail du poids |
+| Roue de Faraday, deux orientations | Tourne après 0,75 s et 2 s | Plus de 3 rad/s (mesuré : 4,7) |
+| Barre sur les rails, 2 200 A | Poussée loin de la batterie, plus de 10 N ; somme des forces nulle | 15 % |
 
 ## Mélanges, corrosion et batteries
 

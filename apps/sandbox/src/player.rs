@@ -111,6 +111,21 @@ impl Player {
             .any(|contact| contact.body == self.body && contact.other.0 != ground)
     }
 
+    /// Corps et pièces que le joueur a touchés pendant le dernier pas.
+    pub fn touched(&self, simulation: &Simulation) -> Vec<(BodyId, usize)> {
+        (simulation.contact_impulses().iter())
+            .filter_map(|contact| {
+                if contact.body == self.body {
+                    Some(contact.other)
+                } else if contact.other.0 == self.body {
+                    Some((contact.body, contact.part))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Vrai si une boîte du monde coupe celle du joueur.
     pub fn overlaps(&self, simulation: &Simulation, low: DVec3, high: DVec3) -> bool {
         simulation.body(self.body).is_some_and(|body| {

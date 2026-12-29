@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use engine_core::Primitive;
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
 use crate::DeformableError;
 use crate::friction::Frictional;
@@ -320,6 +320,10 @@ struct Motion {
     start: DVec3,
     /// Masse du corps (kg).
     mass: f64,
+    /// Inverse de son inertie dans le monde (kg⁻¹ m⁻²).
+    inverse_inertia: DMat3,
+    /// Vitesses (linéaire, angulaire) qu'il aurait en fin de pas sans contact.
+    free: (DVec3, DVec3),
 }
 
 impl Motion {
@@ -330,6 +334,11 @@ impl Motion {
 
     fn at(&self, p: DVec3) -> DVec3 {
         self.velocity + self.angular.cross(p - self.start)
+    }
+
+    /// Ce qu'une impulsion et un moment changent à la vitesse du point `p` de la surface.
+    fn change(&self, (impulse, moment): (DVec3, DVec3), p: DVec3) -> DVec3 {
+        impulse / self.mass + (self.inverse_inertia * moment).cross(p - self.start)
     }
 }
 
@@ -1016,6 +1025,11 @@ impl Solid {
                     angular: w,
                     start: b.center,
                     mass: b.mass,
+                    inverse_inertia: b.inverse_inertia_at(b.orientation),
+                    free: (
+                        b.velocity + b.load * h / b.mass,
+                        b.angular_velocity + b.inverse_inertia_at(b.orientation) * (b.torque * h),
+                    ),
                 });
             }
             let pass = self.contact_pass(
@@ -1276,12 +1290,12 @@ impl Solid {
             }
             let mut on_node = held.normal * push;
             if delassus {
-                let relative = next.velocities[i] - speed_of(held.surface, state.positions[i]);
+                let relative = next.velocities[i];
                 pending.push(Frictional {
                     nodes: vec![(i, 1.0)],
                     normal: held.normal,
                     limit: friction * push,
-                    velocity: relative - held.normal * relative.dot(held.normal),
+                    velocity: relative,
                 });
                 owners.push((held.surface, next.positions[i]));
             } else if friction > 0.0 {
@@ -1340,7 +1354,6 @@ impl Solid {
                         .zip(&sample.weights)
                         .map(|(node, w)| next.velocities[*node] * *w)
                         .sum();
-                    let relative = velocity - speed_of(c.surface, point);
                     pending.push(Frictional {
                         nodes: sample
                             .nodes
@@ -1350,7 +1363,7 @@ impl Solid {
                             .collect(),
                         normal: c.normal,
                         limit: friction * push,
-                        velocity: relative - c.normal * relative.dot(c.normal),
+                        velocity,
                     });
                     owners.push((c.surface, point));
                 } else if friction > 0.0 {
@@ -1402,9 +1415,33 @@ impl Solid {
                 .map(|p| p.abs().max_element())
                 .fold(f64::MIN_POSITIVE, f64::max);
             let noise = 1e-12 + 10.0 * self.tolerance.0 * extent / h;
-            if let Some(solved) =
-                self.solve_friction(&mut next, &pending, fixed, &normals, h, scheme, noise)?
-            {
+            // Le frottement est résolu avec le recul des corps : à partir de la vitesse qu'ils
+            // auraient sans lui, sous les poussées de ce passage. Résolu contre la vitesse
+            // supposée, il changeait brutalement de sens dès qu'elle franchissait celle du
+            // solide, et le point fixe sautait d'un côté à l'autre d'un contact raide.
+            for (contact, (surface, point)) in pending.iter_mut().zip(&owners) {
+                if let Some(k) = surfaces[*surface].body {
+                    let motion = &motions[k];
+                    let (v, w) = motion.free;
+                    contact.velocity -=
+                        v + w.cross(*point - motion.start) + motion.change(impulses[k], *point);
+                }
+                let along = contact.normal * contact.velocity.dot(contact.normal);
+                contact.velocity -= along;
+            }
+            let recoil = |from: usize, to: usize, impulse: DVec3| {
+                let ((surface, point), (other, at)) = (owners[from], owners[to]);
+                match (surfaces[surface].body, surfaces[other].body) {
+                    (Some(k), Some(l)) if k == l => {
+                        let moment = (point - motions[k].end(h)).cross(impulse);
+                        motions[k].change((impulse, moment), at)
+                    }
+                    _ => DVec3::ZERO,
+                }
+            };
+            if let Some(solved) = self.solve_friction(
+                &mut next, &pending, fixed, &normals, h, scheme, noise, recoil,
+            )? {
                 for (impulse, (surface, point)) in solved.impulses.iter().zip(&owners) {
                     if let Some(k) = surfaces[*surface].body {
                         impulses[k].0 -= *impulse;
@@ -1598,6 +1635,8 @@ mod tests {
                 angular: w,
                 start: body.center,
                 mass: body.mass,
+                inverse_inertia: body.inverse_inertia_at(body.orientation),
+                free: (v, w),
             }];
             column
                 .contact_pass(

@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use glam::DVec3;
+
 use crate::geometry::{self, Gap, Piece};
 use crate::{Collider, Compute};
 
@@ -16,6 +18,40 @@ const SHARED: usize = 32;
 /// Adresses des deux formes et bits de leurs positions et orientations.
 type Key = ([usize; 2], [u64; 14]);
 
+/// Dernières normales connues, par adresses des deux formes. D'un pas au suivant, une normale
+/// change peu : si elle sépare encore deux pièces, elles ne se touchent pas, et deux supports
+/// l'ont montré au lieu d'un calcul d'écart. Une normale périmée ne trompe donc jamais : elle
+/// ne montre plus rien.
+#[derive(Debug, Default)]
+pub(crate) struct Ways(HashMap<[usize; 2], DVec3>);
+
+impl Ways {
+    /// Au-delà, tout est oublié : les formes disparues n'encombrent pas.
+    const MOST: usize = 50_000;
+
+    pub(crate) fn learn(&mut self, a: Piece<'_>, b: Piece<'_>, gap: Option<Gap>) {
+        if self.0.len() >= Self::MOST {
+            self.0.clear();
+        }
+        if let Some(gap) = gap {
+            self.0.insert([address(a), address(b)], gap.normal);
+        }
+    }
+
+    /// Direction qui a séparé ces deux formes.
+    pub(crate) fn of(&self, a: Piece<'_>, b: Piece<'_>) -> Option<DVec3> {
+        self.0.get(&[address(a), address(b)]).copied()
+    }
+
+    /// Vrai s'il est certain que `a` et `b` sont à plus de `limit`.
+    pub(crate) fn apart(&self, a: Piece<'_>, b: Piece<'_>, limit: f64) -> bool {
+        // Une marge pour l'arrondi du calcul d'écart.
+        let limit = limit + 1e-9 * geometry::scale(a.size, b.size);
+        self.of(a, b)
+            .is_some_and(|way| geometry::along(a, b, way) > limit)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Gaps {
     /// Écarts demandés au pas précédent, puis pendant ce pas.
@@ -24,6 +60,8 @@ pub(crate) struct Gaps {
     /// Formes de ces deux pas, retenues pour qu'une adresse ne soit pas
     /// réattribuée à une autre forme tant qu'un écart la désigne.
     held: [Vec<Collider>; 2],
+    /// Dernière normale connue de chaque paire de formes.
+    ways: Ways,
     /// Politique de calcul parallèle : elle sert aussi aux fonctions qui reçoivent
     /// cette mémoire (balayage des contacts, résolution des îlots).
     compute: Compute,
@@ -37,6 +75,14 @@ impl Gaps {
 
     pub(crate) fn set_compute(&mut self, compute: Compute) {
         self.compute = compute;
+    }
+
+    pub(crate) fn ways(&self) -> &Ways {
+        &self.ways
+    }
+
+    pub(crate) fn ways_mut(&mut self) -> &mut Ways {
+        &mut self.ways
     }
 
     /// À appeler au début de chaque pas avec les formes qui y participent. Ce
@@ -64,6 +110,9 @@ impl Gaps {
             let (key, a, b) = missing[i];
             (key, geometry::gap(a, b))
         });
+        for ((_, a, b), (_, gap)) in missing.iter().zip(&computed) {
+            self.ways.learn(*a, *b, *gap);
+        }
         self.current.extend(computed);
     }
 
@@ -78,7 +127,11 @@ impl Gaps {
         }
         let gap = match self.previous.get(&key) {
             Some(&found) => found,
-            None => geometry::gap(a, b),
+            None => {
+                let gap = geometry::gap(a, b);
+                self.ways.learn(a, b, gap);
+                gap
+            }
         };
         self.current.insert(key, gap);
         gap
@@ -91,8 +144,11 @@ fn cheap(a: Piece<'_>, b: Piece<'_>) -> bool {
     a.shape.plane_normal().is_some() || b.shape.plane_normal().is_some() || (sphere(a) && sphere(b))
 }
 
+fn address(piece: Piece<'_>) -> usize {
+    std::ptr::from_ref(piece.shape).cast::<u8>() as usize
+}
+
 fn key(a: Piece<'_>, b: Piece<'_>) -> Key {
-    let address = |piece: Piece<'_>| std::ptr::from_ref(piece.shape).cast::<u8>() as usize;
     let mut bits = [0; 14];
     for (slot, piece) in bits.as_chunks_mut::<7>().0.iter_mut().zip([a, b]) {
         let (p, q) = (piece.center, piece.rotation);

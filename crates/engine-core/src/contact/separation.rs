@@ -2,9 +2,10 @@
 
 use super::*;
 
-/// Écarte les recouvrements restants en **translation** seule, sans changer les
-/// vitesses. Tourner un corps ici changerait son énergie de rotation. Retourne
-/// `false` s'il en reste.
+/// Écarte les recouvrements restants en **translation**, sans changer les vitesses :
+/// tourner un corps change un peu son énergie de rotation. Seul un axe de travers dans son
+/// trou, qu'aucune translation ne libère, est redressé ([`straighten`]). Retourne `false`
+/// s'il en reste.
 ///
 /// `pulls` donne, pour chaque corps, la direction des forces extérieures du pas
 /// (unitaire, nulle sans force) : elle sert au repli de [`shock_separate`].
@@ -128,6 +129,7 @@ pub(crate) fn untwist(
             let (a, b) = (&solids[p.body], &solids[q.body]);
             let (on_a, on_b) = (p.at(a.end, a.orientation), q.at(b.end, b.orientation));
             if swing[p.body] + swing[q.body] > limit
+                && !gaps.ways().apart(on_a, on_b, -limit)
                 && let Some(gap) = gaps.gap(on_a, on_b)
                 && gap.distance < -limit
             {
@@ -256,6 +258,20 @@ fn separate_group(
             distance - moved >= (margin - effort.slop) * geometry::scale(p.size, q.size)
         })
     };
+    // Une direction connue qui sépare encore la paire donne une borne de l'écart sans le
+    // calculer : elle suffit tant qu'elle exclut un recouvrement.
+    let bound = |gaps: &Gaps, (on_a, on_b): (Piece<'_>, Piece<'_>), scale: f64| {
+        let way = gaps.ways().of(on_a, on_b)?;
+        let apart = geometry::along(on_a, on_b, way);
+        (apart >= (1e-9 - effort.slop) * scale).then_some(apart)
+    };
+    for (&(first, second), seen) in pairs.iter().zip(&mut known) {
+        let (p, q) = (items[first], items[second]);
+        let (a, b) = (&solids[p.body], &solids[q.body]);
+        let places = (p.at(a.end, a.orientation), q.at(b.end, b.orientation));
+        let apart = bound(gaps, places, geometry::scale(p.size, q.size));
+        *seen = apart.map(|apart| (a.end - b.end, apart));
+    }
     // Pire recouvrement relatif des derniers tours, pour la séparation économe.
     let mut worsts = [f64::INFINITY; STALL_ROUNDS];
     for round in 0..effort.separations {
@@ -325,7 +341,10 @@ fn separate_group(
             }
         }
     }
-    project(solids, items, pairs, effort, gaps, pushed)
+    // Un axe de travers dans son trou est le cas courant, et [`project`] y passerait tout son
+    // temps sans solution.
+    effort.turning && straighten(solids, items, pairs, effort, gaps, pushed)
+        || project(solids, items, pairs, effort, gaps, pushed)
         || shock_separate(solids, pulls, items, pairs, effort, gaps, pushed)
 }
 
@@ -479,6 +498,147 @@ fn project(
         solids[body].end = end;
     }
     false
+}
+
+/// Résolutions d'ensemble au plus de [`straighten`].
+const TURNS: usize = 6;
+/// Rotation au plus d'un corps par [`straighten`], en radians. Un axe de travers dans la
+/// machine à soupapes demande jusqu'à `1e-3` en un tour ; à `1e-3` en tout, un pas sur trois
+/// n'y trouvait pas de solution.
+const TILT: f64 = 6e-3;
+/// Recouvrement relatif au-delà duquel [`straighten`] ne tente rien : ce n'est plus un jeu
+/// rattrapé, mais un corps écrasé.
+const SHALLOW: f64 = 1e-2;
+
+/// Comme [`project`], en tournant aussi les corps. Un axe de travers dans son trou touche ses
+/// deux bords opposés : aucune translation ne l'en sort, une très petite rotation suffit.
+///
+/// Sans solution, ne change rien.
+fn straighten(
+    solids: &mut [Solid],
+    items: &[Item<'_>],
+    pairs: &[(usize, usize)],
+    effort: Effort,
+    gaps: &mut Gaps,
+    pushed: &mut Vec<(usize, usize)>,
+) -> bool {
+    let mut bodies: Vec<usize> = pairs
+        .iter()
+        .flat_map(|&(first, second)| [items[first].body, items[second].body])
+        .collect();
+    bodies.sort_unstable();
+    bodies.dedup();
+    let rank = |body: usize| bodies.binary_search(&body).unwrap_or_default();
+    let from: Vec<(DVec3, DQuat)> = (bodies.iter())
+        .map(|&body| (solids[body].end, solids[body].orientation))
+        .collect();
+    let first_pushed = pushed.len();
+    let mut last = f64::INFINITY;
+    let mut done = false;
+    for round in 0..=TURNS {
+        // Les boîtes des pièces sont celles de l'orientation de départ.
+        let near = |&(first, second): &(usize, usize)| {
+            let place = |item: &Item<'_>| {
+                let end = solids[item.body].end;
+                let reach = 2.0 * TILT * (item.size.min(1.0) + item.offset.length());
+                item.bounds.swept(end, end, reach)
+            };
+            place(&items[first]).overlaps(&place(&items[second]))
+        };
+        let close: Vec<(usize, usize)> = pairs.iter().copied().filter(near).collect();
+        let on = |&(first, second): &(usize, usize)| {
+            let (p, q) = (items[first], items[second]);
+            let (a, b) = (&solids[p.body], &solids[q.body]);
+            (p.at(a.end, a.orientation), q.at(b.end, b.orientation))
+        };
+        gaps.prepare(close.iter().map(on));
+        let mut worst = 0.0_f64;
+        let mut finest = f64::INFINITY;
+        let mut found = Vec::new();
+        for pair in &close {
+            let (on_a, on_b) = on(pair);
+            let Some(gap) = gaps.gap(on_a, on_b) else {
+                continue;
+            };
+            let (p, q) = (items[pair.0], items[pair.1]);
+            let scale = geometry::scale(p.size, q.size);
+            finest = finest.min(scale);
+            if gap.distance < -effort.slop * scale {
+                worst = worst.max(-gap.distance / scale);
+            }
+            // Tous les points d'une face : un seul la ferait basculer.
+            if let Some(touch) = manifold(gap, on_a, on_b, 2.0 * SHALLOW * scale) {
+                found.push(((p.body, q.body), touch));
+            }
+        }
+        done = worst == 0.0;
+        if done || round == TURNS || worst > SHALLOW || worst > 0.5 * last {
+            break;
+        }
+        last = worst;
+        let mut moves: Vec<Solid> = (bodies.iter())
+            .map(|&body| {
+                let solid = solids[body].clone();
+                Solid {
+                    velocity: DVec3::ZERO,
+                    angular: DVec3::ZERO,
+                    inverse_inertia: if solid.inverse_mass > 0.0 {
+                        solid.inverse_inertia
+                    } else {
+                        DMat3::ZERO
+                    },
+                    ..solid
+                }
+            })
+            .collect();
+        let mut constraints = Vec::new();
+        for ((a, b), touch) in found {
+            for point in touch.points {
+                let mut c = Constraint::new(
+                    &moves,
+                    (rank(a), rank(b)),
+                    point.position,
+                    (solids[a].end, solids[b].end),
+                    touch.normal,
+                );
+                c.friction = 0.0;
+                c.target = -point.gap;
+                constraints.push(c);
+            }
+        }
+        iterate(
+            gaps.compute(),
+            &mut moves,
+            &mut constraints,
+            Tolerance::Fixed(0.1 * effort.slop * finest),
+            PROJECTION_PASSES,
+        );
+        let fits = |moved: &Solid| {
+            moved.velocity.length() <= PROJECTION_REACH * SHALLOW * finest.min(1.0)
+                && moved.angular.length() <= TILT / TURNS as f64
+        };
+        // Faux aussi pour une valeur non finie.
+        if !moves.iter().all(fits) {
+            break;
+        }
+        let active = constraints.iter().filter(|c| c.push > 0.0);
+        pushed.extend(active.map(|c| (bodies[c.a], bodies[c.b])));
+        for (&body, moved) in bodies.iter().zip(&moves) {
+            if solids[body].inverse_mass > 0.0 {
+                solids[body].end += moved.velocity;
+                let turn = DQuat::from_scaled_axis(moved.angular);
+                solids[body].orientation = (turn * solids[body].orientation).normalize();
+            }
+        }
+    }
+    if !done {
+        pushed.truncate(first_pushed);
+        for (&body, (end, orientation)) in bodies.iter().zip(from) {
+            solids[body].end = end;
+            solids[body].orientation = orientation;
+        }
+    }
+    done
 }
 
 /// Séparation économe : elle passe au repli quand le pire recouvrement n'a
@@ -640,6 +800,44 @@ mod tests {
         }
         // Le plus petit déplacement : le centre de masse ne bouge pas.
         assert!((center(&solids) - before).x.abs() < 1e-6 * 3e3);
+    }
+
+    /// Une barre de travers dans une rainure à peine plus haute touche ses deux bords
+    /// opposés : seule une petite rotation l'en sort.
+    #[test]
+    fn a_crooked_bar_is_straightened_in_its_groove() {
+        let (half, play) = (DVec3::new(0.5, 0.1, 0.1), 1e-4);
+        let mut solids = [
+            solid(0, Some(1.0), DVec3::new(0.0, 0.0, -1.1 - play), 0.0),
+            solid(1, None, DVec3::ZERO, 1.0),
+            solid(2, Some(1.0), DVec3::new(0.0, 0.0, 1.1 + play), 0.0),
+        ];
+        solids[1].collider = Collider::new(Arc::new(Cuboid::new(half).unwrap()), 0.0).unwrap();
+        solids[1].orientation = DQuat::from_rotation_y(3e-4);
+        solids[1].inverse_inertia = DMat3::from_diagonal(DVec3::new(150.0, 11.5, 11.5));
+        let free = |turning: bool| {
+            let mut solids = solids.clone();
+            let effort = Effort {
+                turning,
+                ..Effort::default()
+            };
+            let clear = separate(
+                &mut solids,
+                &[DVec3::ZERO; 3],
+                effort,
+                &mut Gaps::default(),
+                &mut Vec::new(),
+            );
+            (clear, solids[1].clone())
+        };
+        assert!(!free(false).0);
+        let (clear, bar) = free(true);
+        assert!(clear);
+        // Hauteur du coin le plus haut : sous le bord de la rainure.
+        let axes = DMat3::from_quat(bar.orientation).transpose().z_axis.abs();
+        let top = bar.end.z.abs() + axes.dot(half);
+        assert!(top <= 0.1 + play + 1e-6, "{top} m");
+        assert!(bar.end.length() <= play + 1e-6, "{}", bar.end);
     }
 
     /// Un montant qui pivote sous une dalle de 5 t s'y enfonce : sa rotation est

@@ -40,7 +40,9 @@ const IRON: &[[f64; 2]] = &[
 impl Conductor {
     /// Métal du catalogue de matériaux, par son nom ; aucun s'il n'a pas de mesure ici.
     ///
-    /// Les températures et chaleurs de fusion sont celles des manuels, de mémoire.
+    /// Températures et chaleurs de fusion des corps purs : tables du CRC. Celles des alliages
+    /// tombent dans les plages publiées, sauf le 2014, de mémoire ; leurs chaleurs de fusion sont
+    /// des ordres de grandeur, de mémoire.
     pub fn measured(name: &str) -> Option<Self> {
         let (table, added, melting): (&'static [[f64; 2]], f64, [f64; 2]) = match name {
             // Matula, 1979.
@@ -159,8 +161,12 @@ impl Conductor {
             // Une seule valeur, tenue constante.
             "FONTE" => (&[[293.0, 100.0]], 0.0, [1420.0, 240e3]),
             "BRONZE" => (&[[293.0, 14.4]], 0.0, [1200.0, 200e3]),
+            // Bronze fritté, un quart de pores : 14,4 / 0,75^1,5 (Bruggeman), estimé.
+            "BRONZE HUILE" => (&[[293.0, 22.2]], 0.0, [1200.0, 200e3]),
             "ALU 6061" => (&[[293.0, 3.7]], 0.0, [855.0, 390e3]),
             "ALU 2014" => (&[[293.0, 3.4]], 0.0, [780.0, 390e3]),
+            // Aimants frittés : milieu de 110 à 170, sans mesure à chaud. La ferrite isole.
+            "AIMANT NEODYME" => (&[[293.0, 140.0]], 0.0, [1450.0, 250e3]),
             "TITANE" => (&[[293.0, 42.0]], 0.0, [1941.0, 295e3]),
             _ => return None,
         };
@@ -241,6 +247,12 @@ pub fn constriction(
     }
     let radius = (force / hardness).min(area) / std::f64::consts::PI;
     Ok((resistivities[0] + resistivities[1]) / (4.0 * radius.sqrt()))
+}
+
+/// Chaleur (W/K) qui passe par une résistance `resistance` (Ω) de métal à `t` (K), par kelvin
+/// d'écart : `L T / R`. Le courant et la chaleur suivent le même chemin (Wiedemann et Franz).
+pub fn heat_conductance(resistance: f64, t: f64) -> f64 {
+    LORENZ * t / resistance
 }
 
 /// Tension (V) qui porte la tache d'un contact à `hottest` (K) entre des métaux à `t` (K) :

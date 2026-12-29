@@ -102,6 +102,7 @@ pub(super) fn unjam(
             let (on_a, on_b) = (p.at(a.start, a.orientation), q.at(b.start, b.orientation));
             let Some(found) = gaps
                 .gap(on_a, on_b)
+                .map(|gap| passing(gap, (&p, &q), solids, time_step))
                 .and_then(|gap| manifold(gap, on_a, on_b, f64::INFINITY))
             else {
                 continue;

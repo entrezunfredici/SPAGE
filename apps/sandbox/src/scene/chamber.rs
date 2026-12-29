@@ -247,7 +247,7 @@ impl Chambers {
     ) -> bool {
         let walls: Vec<Wall> = sides.iter().map(|s| s.wall.clone()).collect();
         let mut any = false;
-        for found in Enclosure::new(&walls, Some(0.0), coarse).search(from) {
+        for found in enclosure(&walls, coarse).search(from) {
             let within = |x: DVec3| {
                 basin.is_some_and(|(low, high)| x.cmpgt(low).all() && x.cmplt(high).all())
             };
@@ -258,11 +258,9 @@ impl Chambers {
             // Une fente plus large que la maille fine ouvrirait le volume.
             let cavity = [fine, coarse.min(2.0 * fine), coarse]
                 .into_iter()
-                .find_map(|side| {
-                    match Enclosure::new(&walls, Some(0.0), side).trace(&found.inside) {
-                        Trace::Closed(cavity) => Some(cavity),
-                        Trace::Open | Trace::Lost => None,
-                    }
+                .find_map(|side| match enclosure(&walls, side).trace(&found.inside) {
+                    Trace::Closed(cavity) => Some(cavity),
+                    Trace::Open | Trace::Lost => None,
                 });
             let Some(cavity) = cavity else { continue };
             // Déjà suivi : le même endroit, vu d'une autre pièce, ou ce qu'une pièce posée
@@ -442,9 +440,9 @@ impl Chambers {
             .filter(|x| !chamber.cavity.crosses(*x, [x.z; 2]))
             .collect();
         let walls: Vec<Wall> = sides.iter().map(|s| s.wall.clone()).collect();
-        let enclosure = Enclosure::new(&walls, Some(0.0), chamber.cavity.side);
+        let around = enclosure(&walls, chamber.cavity.side);
         let mut rest = chamber.vessel()?;
-        for cavity in enclosure.search(&lost) {
+        for cavity in around.search(&lost) {
             let known = (self.chambers.iter()).any(|other| other.has(center(&cavity)));
             // L'eau reste où elle est la plus basse : chacun prend selon sa place sous elle.
             let [mine, theirs] = [&chamber.cavity, &cavity].map(|cavity| {
@@ -585,6 +583,11 @@ impl Chambers {
         Ok(())
     }
 
+    /// Un volume est fermé, ou presque.
+    pub fn any(&self) -> bool {
+        !(self.chambers.is_empty() && self.ajar.is_empty())
+    }
+
     /// Volume (m³), pression (Pa), température (K) et fuite (m²) de chaque volume fermé.
     #[cfg(test)]
     pub fn states(&self) -> impl Iterator<Item = [f64; 4]> {
@@ -702,6 +705,9 @@ impl Chamber {
     fn holds_near(&self, x: DVec3) -> bool {
         let side = self.cavity.side;
         let steps = [-side, 0.0, side];
+        if x.cmplt(self.span[0] - side).any() || x.cmpgt(self.span[1] + side).any() {
+            return false;
+        }
         self.has(x)
             || (steps.iter())
                 .any(|dx| (steps.iter()).any(|dy| self.has(x + DVec3::new(*dx, *dy, 0.0))))
@@ -884,12 +890,14 @@ impl Chamber {
             })
             .collect();
         let gap = |x: DVec3| {
+            // Plus loin que `CLEAR`, la distance exacte ne sert pas.
             (near.iter())
+                .filter(|w| x.clamp(w.low, w.high).distance_squared(x) <= CLEAR * CLEAR)
                 .map(|wall| {
                     let local = wall.orientation.inverse() * (x - wall.position);
                     wall.panels.distance(local).0
                 })
-                .fold(x.z, f64::min)
+                .fold(x.z.min(2.0 * CLEAR), f64::min)
         };
         let middle = slit.point + 0.5 * slit.gap * slit.normal;
         let mut found = Vec::new();
@@ -1111,7 +1119,7 @@ impl Chamber {
         let [low, high] = [self.span[0] - margin, self.span[1] + margin];
         let trace = |near: &[&Side]| {
             let walls: Vec<Wall> = near.iter().map(|s| s.wall.clone()).collect();
-            Enclosure::new(&walls, Some(0.0), self.cavity.side).trace(&self.cavity.inside)
+            enclosure(&walls, self.cavity.side).trace(&self.cavity.inside)
         };
         let mut near: Vec<&Side> = (sides.iter())
             .filter(|s| s.wall.low.cmplt(high).all() && s.wall.high.cmpgt(low).all())
@@ -1144,6 +1152,11 @@ impl Chamber {
     }
 }
 
+/// Les corps de la scène, posés au sol, avec des mailles de `side` (m).
+fn enclosure(walls: &[Wall], side: f64) -> Enclosure<'_> {
+    Enclosure::new(walls, Some(0.0), side).with_compute(super::compute())
+}
+
 fn span(cavity: &Cavity) -> [DVec3; 2] {
     (cavity.faces.iter()).fold([DVec3::INFINITY, DVec3::NEG_INFINITY], |[low, high], f| {
         [low.min(f.point), high.max(f.point)]
@@ -1158,8 +1171,7 @@ impl Scene {
     /// Avance ce qui est enfermé, qui pousse les pièces.
     pub(super) fn confine(&mut self) {
         let next = self.chambers.unseen.pop();
-        let idle = self.chambers.chambers.is_empty() && self.chambers.ajar.is_empty();
-        if next.is_none() && idle {
+        if next.is_none() && !self.chambers.any() {
             return;
         }
         let objects = &self.objects;
@@ -1851,7 +1863,8 @@ mod tests {
         let (mut scene, _) = alone(&crate::objects::valve_engine());
         let [_, shaft] = scene.engines().next().unwrap();
         let (mut alone, mut turns, mut fastest, mut highest) = (0, 0.0, 0.0_f64, 0.0_f64);
-        for step in 0..40 * STEPS {
+        // Au-delà de 70 s : un faux contact d'arête y cassait le piston.
+        for step in 0..80 * STEPS {
             scene.step().unwrap();
             assert_eq!(scene.take_broken(), None);
             let speed = scene.spin(shaft, DVec3::Y).abs();
@@ -1862,7 +1875,7 @@ mod tests {
                 alone += 1;
                 turns += speed * TIME_STEP / std::f64::consts::TAU;
             }
-            if step >= 36 * STEPS {
+            if step >= 76 * STEPS {
                 fastest = fastest.max(speed);
             }
         }
@@ -1872,8 +1885,8 @@ mod tests {
             f64::from(alone) * TIME_STEP,
             1e-3 * highest
         );
-        // Le démarreur la lance à 4 rad/s : seule la vapeur va plus vite, 12 s après lui.
-        assert!(alone > 14 * STEPS && turns > 8.0, "{alone} {turns}");
+        // Le démarreur la lance à 4 rad/s : seule la vapeur va plus vite, 50 s après lui.
+        assert!(alone > 54 * STEPS && turns > 40.0, "{alone} {turns}");
         assert!(fastest > 4.8, "{fastest}");
         // La soupape de sûreté retient la chaudière.
         assert!(highest < 90e3, "{highest}");

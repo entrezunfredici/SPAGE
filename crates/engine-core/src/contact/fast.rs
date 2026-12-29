@@ -151,7 +151,9 @@ fn detect(solids: &[Solid], h: f64, cache: &Cache, gaps: &mut Gaps) -> Vec<Touch
             + swing[p.body]
             + swing[q.body]
             + MARGIN * geometry::scale(p.size, q.size).min(1.0);
-        geometry::gap(on_a, on_b).and_then(|gap| manifold(gap, on_a, on_b, margin))
+        geometry::gap(on_a, on_b)
+            .map(|gap| passing(gap, (&p, &q), solids, h))
+            .and_then(|gap| manifold(gap, on_a, on_b, margin))
     });
     let mut touches = Vec::new();
     for (&(first, second), found) in pairs.iter().zip(found) {

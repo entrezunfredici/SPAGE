@@ -24,6 +24,7 @@ Après l'[ADR 0050](0050-arcs-memory-and-fast-braking.md), un courant variable n
 
 ## Conséquences
 
-- Coûts en release, pour un pas de 8,3 ms : `aimant` 1,7 ms (4,2 avant), `roue` 8,3 à 9,3 ms, tas de quarante pièces 13 à 16 ms, inchangé.
+- Coûts en release, pour un pas de 8,3 ms : `aimant` 4 ms, `roue` 9 à 10 ms, tas de quarante pièces 14 à 17 ms. La vitesse n'a donc pas progressé.
+- Un circuit à batterie refait parce qu'une pièce bouge est recalculé dans le même pas. Il restait sans courant jusqu'à 12 pas, et une barre lente s'arrêtait sur ses rails.
 - `engine-core` n'est pas modifié.
 - Limites chiffrées et laissées telles quelles : une chaleur d'hystérésis d'un millième de degré par cycle, et un condensateur de 1 m² sous 12 V qui garderait 14 µJ.

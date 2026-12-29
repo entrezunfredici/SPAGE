@@ -37,7 +37,7 @@ pub fn body_resistance(volts: f64, wet: bool) -> f64 {
 
 /// Effet d'un courant continu de `current` (A). Le premier seuil est celui des plus sensibles
 /// (2,1 à 12,6 mA selon les personnes, NASA), le dernier celui où le cœur fibrille en courant continu
-/// (90 à 130 mA) ; 30 mA est un ordre de grandeur, de mémoire.
+/// (90 à 130 mA) ; 30 mA est le seuil des disjoncteurs différentiels.
 pub fn shock(current: f64) -> Shock {
     match current.abs() {
         i if i >= 0.09 => Shock::Deadly,

@@ -13,7 +13,7 @@ use physics_electromagnetism::{
     field_of, heat_conductance, linkage, shock, solve, solve_slowly, swept, vector_potential,
 };
 use physics_fluids::Panels;
-use physics_structures::{Fixing, Material, PartId, Support};
+use physics_structures::{Fixing, Material, PartId, Support, Touch};
 
 use super::magnetism::SPREAD;
 use super::water::Liquid;
@@ -35,6 +35,8 @@ const TAP_WATER: f64 = 0.05;
 const SPLITTING: f64 = 0.615;
 /// Rayon (m) d'une borne de batterie nue dans l'eau.
 const POLE_RADIUS: f64 = 0.01;
+/// Métaux proches d'un aimant au-delà desquels chacun a moins de mailles.
+const CROWD: usize = 12;
 /// Pas entre deux calculs des courants, et entre deux recherches des contacts.
 const EVERY: u64 = 12;
 /// Déplacement (m) et rotation (rad) à partir desquels les contacts sont cherchés à nouveau.
@@ -53,6 +55,8 @@ const SAME: f64 = 1e-3;
 const POLE: f64 = 5e-3;
 /// Résistance (Ω) d'une soudure ou d'un appui au même point : presque rien.
 const JOINED: f64 = 1e-9;
+/// Marge (m) où une pièce qui bouge peut changer les contacts d'une autre.
+const GRAZING: f64 = 5e-3;
 /// Courant (A) sous lequel rien ne passe.
 const NOTHING: f64 = 1e-3;
 /// Échange avec l'air (W/(m²·K)) et émissivité, comme pour le feu.
@@ -487,6 +491,16 @@ impl Coils {
     }
 }
 
+/// Les contacts d'une pièce, cherchés quand elle était en `pose`.
+struct Touched {
+    pose: (DVec3, DQuat),
+    touches: Vec<Touch>,
+}
+
+fn same_place(a: &(DVec3, DQuat), b: &(DVec3, DQuat)) -> bool {
+    a.0.distance(b.0) < MOVED && a.1.angle_between(b.1) < MOVED
+}
+
 fn pair_is_metal(bars: &BTreeMap<PartId, Bar>, pair: [PartId; 2]) -> bool {
     pair.iter().all(|id| bars[id].metal.is_some())
 }
@@ -519,6 +533,8 @@ pub struct Circuit {
     batteries: BTreeMap<PartId, Battery>,
     /// Où étaient les pièces qui conduisent à la dernière recherche des contacts.
     poses: BTreeMap<PartId, (DVec3, DQuat)>,
+    /// Contacts de chaque pièce, et où elle était alors.
+    touched: BTreeMap<PartId, Touched>,
     /// Force (N) lissée entre deux pièces posées l'une sur l'autre.
     loads: BTreeMap<(PartId, PartId), f64>,
     /// Champ (V/m) que le mouvement près d'un aimant donne à chaque maille, dans son repère.
@@ -621,6 +637,8 @@ impl Circuit {
                 bare.push((near.contains(id), bar));
             }
         }
+        // Une foule de métaux près d'aimants : moins de mailles chacun, pour le temps réel.
+        let crowded = self.batteries.is_empty() && near.len() > CROWD;
         // Les pièces à couper en mailles, l'une indépendamment de l'autre.
         compute().for_each_mut_from(
             SPREAD,
@@ -630,7 +648,12 @@ impl Circuit {
                     (bar.round.as_ref()).map(|panels| |x: DVec3| panels.covers(bar.middle + x));
                 let inside = covers.as_ref().map(|f| f as &dyn Fn(DVec3) -> bool);
                 let grain = if *near { grain } else { f64::INFINITY };
-                match Block::fine(bar.size, inside, &bar.ports, grain) {
+                let cut = if *near && crowded {
+                    Block::coarse(bar.size, inside, &bar.ports)
+                } else {
+                    Block::fine(bar.size, inside, &bar.ports, grain)
+                };
+                match cut {
                     Ok(block) => bar.block = Some(block),
                     Err(error) => bar.failed = Some(error),
                 }
@@ -1591,6 +1614,11 @@ impl Circuit {
         })
     }
 
+    /// Vrai si les pièces d'un circuit à batterie viennent d'être refaites, donc sans courant.
+    pub(super) fn emptied(&self) -> bool {
+        self.fresh && !self.batteries.is_empty()
+    }
+
     /// Vrai si une batterie est là, sans encore faire passer de courant.
     pub(super) fn idle(&self) -> bool {
         !self.driven() && !self.batteries.is_empty()
@@ -1639,6 +1667,7 @@ impl Scene {
         // Une tension née du mouvement change à chaque pas, un courant qui s'établit aussi.
         let moving = !self.circuit.fields.is_empty()
             || self.circuit.settling
+            || self.circuit.emptied()
             || !self.circuit.eddies.is_empty()
             || self.circuit.can_arc() && self.rewired(&self.conductors());
         if moving || self.circuit.steps.is_multiple_of(EVERY) {
@@ -2002,10 +2031,46 @@ impl Scene {
         let loose_magnet = self.loose_magnet();
         let mut links = Vec::new();
         let mut done = BTreeSet::new();
+        // Une pièce immobile dont aucune voisine n'a bougé garde ses contacts.
+        let mut touched = std::mem::take(&mut self.circuit.touched);
+        // Où sont les pièces qui ont bougé, et où elles étaient.
+        let mut stirred: Vec<(DVec3, DVec3)> = Vec::new();
+        touched.retain(|id, seen| {
+            let Some(pose) = poses.get(id) else {
+                return false;
+            };
+            let same = same_place(&seen.pose, pose);
+            if !same {
+                stirred.push(bounds(&*self.objects[id].shape, seen.pose.0, seen.pose.1));
+            }
+            same
+        });
+        stirred.extend(
+            (poses.iter())
+                .filter(|(id, _)| !touched.contains_key(id))
+                .map(|(id, (x, turn))| bounds(&*self.objects[id].shape, *x, *turn)),
+        );
         while let Some(id) = reached.pop() {
             let shape = &*self.objects[&id].shape;
             let (position, turn) = poses[&id];
-            let touches = (self.structures).touching(&self.simulation, shape, position, turn);
+            let (low, high) = bounds(shape, position, turn);
+            let known = (touched.get(&id)).filter(|_| {
+                stirred
+                    .iter()
+                    .all(|(a, b)| low.cmpgt(*b + GRAZING).any() || high.cmplt(*a - GRAZING).any())
+            });
+            let touches = match known {
+                Some(seen) => seen.touches.clone(),
+                None => {
+                    let found = (self.structures).touching(&self.simulation, shape, position, turn);
+                    let seen = Touched {
+                        pose: poses[&id],
+                        touches: found.clone(),
+                    };
+                    touched.insert(id, seen);
+                    found
+                }
+            };
             done.insert(id);
             for touch in touches {
                 let Support::Part(other) = touch.support else {
@@ -2167,6 +2232,7 @@ impl Scene {
             }
         }
         circuit.links = links;
+        circuit.touched = touched;
         let mut before = std::mem::replace(&mut circuit.bars, bars);
         circuit.poses = poses;
         circuit.mesh(

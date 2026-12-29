@@ -47,7 +47,8 @@ impl Conductor {
     ///
     /// Températures et chaleurs de fusion des corps purs : tables du CRC. Celles des alliages
     /// tombent dans les plages publiées, sauf le 2014, de mémoire. Chaleurs de fusion du laiton, de
-    /// la fonte et du titane : tables d'ingénieur ; inox, bronzes, 2014 et 6061 : de mémoire.
+    /// la fonte et du titane : tables d'ingénieur ; inox 304, bronze à l'étain et 6061 : MakeItFrom ;
+    /// 2014 : de mémoire.
     pub fn measured(name: &str) -> Option<Self> {
         let (table, added, melting): (&'static [[f64; 2]], f64, [f64; 2]) = match name {
             // Matula, 1979.
@@ -149,7 +150,7 @@ impl Conductor {
                     [1672.0, 130.4],
                 ],
                 0.0,
-                [1672.0, 270e3],
+                [1672.0, 290e3],
             ),
             // Deux températures du CRC Handbook, prolongées en droite.
             "OR" => (&[[293.0, 2.214], [500.0, 3.97]], 0.0, [1337.3, 64e3]),
@@ -165,10 +166,10 @@ impl Conductor {
             "LAITON" => (&[[293.0, 6.2], [693.0, 9.92]], 0.0, [1200.0, 168e3]),
             // Une seule valeur, tenue constante.
             "FONTE" => (&[[293.0, 100.0]], 0.0, [1420.0, 126e3]),
-            "BRONZE" => (&[[293.0, 14.4]], 0.0, [1200.0, 200e3]),
+            "BRONZE" => (&[[293.0, 14.4]], 0.0, [1200.0, 190e3]),
             // Bronze fritté, un quart de pores : 14,4 / 0,75^1,5 (Bruggeman), estimé.
-            "BRONZE HUILE" => (&[[293.0, 22.2]], 0.0, [1200.0, 200e3]),
-            "ALU 6061" => (&[[293.0, 3.7]], 0.0, [855.0, 390e3]),
+            "BRONZE HUILE" => (&[[293.0, 22.2]], 0.0, [1200.0, 190e3]),
+            "ALU 6061" => (&[[293.0, 3.7]], 0.0, [855.0, 400e3]),
             "ALU 2014" => (&[[293.0, 3.4]], 0.0, [780.0, 390e3]),
             // Aimants frittés : milieu de 110 à 170, sans mesure à chaud. La ferrite isole.
             "AIMANT NEODYME" => (&[[293.0, 140.0]], 0.0, [1450.0, 250e3]),

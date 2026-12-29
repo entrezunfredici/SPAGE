@@ -58,6 +58,7 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | E3 Bobines et freinage (fait en local, [ADR 0049](../design/adr/0049-coils-eddies-and-wheel.md)) | Self, transformateur, étincelle, courants de Foucault, roue qui tourne, scènes `bobine` et `roue` | Self d'une barre, chute dans un tube, bilans d'énergie |
 | E4 Arcs, mémoire du fer, freinage rapide (fait en local, [ADR 0050](../design/adr/0050-arcs-memory-and-fast-braking.md)) | Arc qui dure, acier qui reste aimanté, freinage réduit et portance à grande vitesse, calculs accélérés | Formule de Reitz, quantité de mouvement, longue tige et cube |
 | E5 Plaques isolées et freinage de groupe (fait en local, [ADR 0051](../design/adr/0051-lone-plates-and-group-braking.md)) | Plaque repoussée par un courant qui s'établit, plusieurs corps freinés ensemble, arcs selon le métal, rouille isolante | Charge induite, somme des forces, formule de Reitz |
+| E6 Élan des contacts et fer mieux coupé (fait en local, [ADR 0052](../design/adr/0052-shared-momentum-and-finer-iron.md)) | Séparation payée par le groupe entier, fer coupé sous les bords de l'aimant, aimant calé sur une arête | Aimant image, élan de trois corps libres |
 
 ## Matière transformable
 

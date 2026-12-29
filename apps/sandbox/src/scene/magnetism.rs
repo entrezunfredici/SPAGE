@@ -47,6 +47,11 @@ const SLOW: f64 = 3e-3;
 /// sauterait par-dessus l'endroit où la force change de sens. Au contact, cette limite monte à
 /// chaque pas jusqu'à disparaître.
 const HOP: f64 = 4e-3;
+/// Deux pièces qui se touchent par une arête sont calées si l'une n'a pas bougé de tant (m, puis
+/// rad) par rapport à l'autre pendant ce nombre de pas : le contact peut en figer deux un instant.
+const WEDGED: (f64, f64, u32) = (1e-3, 0.02, 30);
+/// Masse d'un appui, en fois celle de la pièce calée : deux aimants légers emmêlés seraient projetés.
+const SUPPORTING: f64 = 10.0;
 /// Points de contact à partir desquels deux pièces sont posées face contre face.
 const FLAT: usize = 3;
 const TIGHTER: f64 = 1.2;
@@ -62,6 +67,8 @@ const PINCHING: f64 = 100.0;
 /// Changement de courant, déplacement (m) et rotation (rad) qui font refaire cette force.
 const EASED: f64 = 0.02;
 const SHIFTED: f64 = 1e-3;
+/// Rotation (rad) d'un conducteur au-delà de laquelle ce que les autres lui font est refait.
+const TURNED: f64 = 0.1;
 /// Part de son mouvement qu'un corps perdrait en un pas, au-delà de laquelle son freinage est
 /// calculé pour ses six mouvements à la fois, et couples de corps au plus résolus ensemble.
 const STIFF: f64 = 0.2;
@@ -72,6 +79,13 @@ const FAINT: f64 = 0.1;
 /// pièce aimantée, celle de la ferrite.
 const NEGLIGIBLE: f64 = 0.1;
 const LIGHT: f64 = 4.8e3;
+/// Coupes d'une pièce attirée, en fois la taille de la source : le long de la face, en profondeur.
+type Marks = [&'static [f64]; 2];
+const FINE: Marks = [&[0.2, 0.5, 1.2], &[0.2, 0.7]];
+const COARSE: Marks = [&[0.5], &[0.2]];
+/// Cran des coupes quand la source glisse, et taille d'une grande pièce, en fois la source.
+const NOTCH: f64 = 0.05;
+const LARGE: f64 = 2.5;
 /// Lignes de champ dessinées par aimant, leurs points, et l'écart entre deux (m).
 const LINES: usize = 9;
 const POINTS: usize = 36;
@@ -290,6 +304,8 @@ pub struct Magnetic {
     pairs: Vec<([PartId; 2], [DVec3; 2])>,
     /// Déplacement permis à chaque couple de pièces par sa force, en m.
     hops: BTreeMap<[PartId; 2], f64>,
+    /// Place de la seconde pièce vue de la première, et depuis combien de pas elle y est.
+    places: BTreeMap<[PartId; 2], (DVec3, DQuat, u32)>,
     /// Force totale reçue par chaque pièce, en N.
     forces: BTreeMap<PartId, DVec3>,
     /// Ce que le moteur physique lit, une fois branché, et la force que chaque corps éveillé
@@ -312,14 +328,19 @@ pub struct Magnetic {
 /// Coupe une boîte de côtés `size`, plus finement sous `source` (son centre dans le repère de
 /// la boîte, et sa taille) : bords des morceaux le long de chaque axe.
 ///
-/// `marks` : distances des coupes à la source, en fois sa taille ; aucune, un seul morceau.
-fn cuts(size: DVec3, source: DVec3, width: f64, marks: &[f64]) -> [Vec<f64>; 3] {
+/// `marks` : distances des coupes à la source, en fois sa taille, le long de la face et en
+/// profondeur ; aucune, un seul morceau. L'aimantation change d'un coup sous les bords de la
+/// source : une coupe y tombe.
+fn cuts(size: DVec3, source: DVec3, width: f64, [along, deep]: Marks) -> [Vec<f64>; 3] {
     [0, 1, 2].map(|a| {
         let half = 0.5 * size[a];
         let mut edges = vec![-half, half];
         if size[a] > 0.7 * width {
             // Le bord ou la partie en face de la source : de fin à large en s'éloignant.
-            let near = source[a].clamp(-half, half);
+            // Les coupes avancent par crans : entre deux, les influences entre blocs resservent.
+            let notch = NOTCH * width;
+            let near = ((source[a] / notch).round() * notch).clamp(-half, half);
+            let marks = if source[a].abs() > half { deep } else { along };
             for s in [-1.0, 1.0] {
                 for far in marks {
                     let x = near + s * far * width;
@@ -542,7 +563,7 @@ impl Scene {
             }
         }
         self.induce();
-        if !self.circuit.fields.is_empty() {
+        if !self.circuit.fields.is_empty() || self.circuit.emptied() {
             // Le courant de ce pas, et non celui d'avant : la force est celle de cette vitesse.
             self.conduct();
             self.circuit.ready = true;
@@ -1154,11 +1175,7 @@ impl Scene {
             pieces.insert(id, piece);
         }
         // Peu de pièces : coupées finement. Beaucoup : le temps réel d'abord.
-        let marks: &[f64] = match attracted.len() {
-            0..=2 => &[0.3, 1.0],
-            3..=4 => &[0.6],
-            _ => &[],
-        };
+        let count = attracted.len();
         for (_, id, [saturation, coercivity], pose, local, width) in attracted {
             let object = &self.objects[&id];
             let (center, size) = sized(object, pose);
@@ -1172,9 +1189,16 @@ impl Scene {
                 soft: Some(saturation / MU_0),
                 coercivity,
             };
+            let marks: Marks = match count {
+                0..=2 => FINE,
+                3..=4 => COARSE,
+                // Une grande plaque d'un seul bloc n'attirerait presque rien.
+                _ if size.max_element() > LARGE * width => COARSE,
+                _ => [&[], &[]],
+            };
             let mut edges = cuts(size, local, width, marks);
             let is_round = fill <= FULL;
-            if is_round && !marks.is_empty() {
+            if is_round && !marks[0].is_empty() {
                 // Un disque ou un anneau a besoin d'au moins trois morceaux par côté.
                 for (a, edges) in edges.iter_mut().enumerate() {
                     if edges.len() < 4 && size[a] > 0.4 * size.max_element() {
@@ -1259,6 +1283,7 @@ impl Scene {
         (magnetic.waited, magnetic.traced) = (0, magnetic.traced % 3);
         let applied = self.applied();
         let magnetic = &mut self.magnetic;
+        magnetic.known.share(compute());
         magnetize(&mut magnetic.slabs, &applied, ROUNDS, &mut magnetic.known);
         magnetic.remember();
         true
@@ -1381,16 +1406,39 @@ impl Scene {
                 if rolls { FLAT } else { 1 };
         }
         let mut hops = BTreeMap::new();
+        let mut places = BTreeMap::new();
         for (parts, _) in &self.magnetic.pairs {
             let hop = self.magnetic.hops.get(parts).copied().unwrap_or(HOP);
             let [a, b] = parts.map(|id| self.structures.body(id));
             let still = parts.iter().any(|id| {
                 !self.structures.anchored(*id) && self.structures.asleep(&self.simulation, *id)
             });
-            let hop = if a
-                .zip(b)
-                .is_some_and(|pair| touching.get(&pair).is_some_and(|n| *n >= FLAT))
+            let points = (a.zip(b))
+                .and_then(|pair| touching.get(&pair).copied())
+                .unwrap_or(0);
+            let mut calm = 0;
+            let masses = parts.map(|id| match self.structures.anchored(id) {
+                true => f64::INFINITY,
+                false => self.objects[&id].mass,
+            });
+            let supported = masses[0].max(masses[1]) >= SUPPORTING * masses[0].min(masses[1]);
+            if supported
+                && (1..FLAT).contains(&points)
+                && let [Some((x, turn)), Some((y, other))] = parts.map(|id| self.placed(id))
             {
+                let back = turn.inverse();
+                let mut place = (back * (y - x), back * other, 0);
+                if let Some(old) = self.magnetic.places.get(parts)
+                    && old.0.distance(place.0) < WEDGED.0
+                    && old.1.angle_between(place.1) < WEDGED.1
+                {
+                    place = (old.0, old.1, old.2.saturating_add(1));
+                }
+                calm = place.2;
+                places.insert(*parts, place);
+            }
+            // Par une arête, seulement si rien ne bascule plus.
+            let hop = if points >= FLAT || calm >= WEDGED.2 {
                 (hop * TIGHTER).min(1.0)
             } else if still {
                 hop
@@ -1400,6 +1448,7 @@ impl Scene {
             hops.insert(*parts, hop);
         }
         self.magnetic.hops = hops;
+        self.magnetic.places = places;
     }
 
     /// Part gardée de la force d'un couple, pour que le plus léger ne saute pas trop loin.
@@ -1496,7 +1545,7 @@ impl Scene {
                 old.part == *id
                     && (old.current / bar.current - 1.0).abs() < EASED
                     && old.pose.0.distance(bar.pose.0) < SHIFTED
-                    && old.pose.1.angle_between(bar.pose.1) < EASED
+                    && old.pose.1.angle_between(bar.pose.1) < TURNED
             });
         if same {
             return;
@@ -1838,13 +1887,16 @@ mod tests {
     fn a_magnet_jumps_to_steel_only() {
         for (name, jumps) in [("ACIER", true), ("ACIER INOX", false), ("CUIVRE", false)] {
             let mut scene = Scene::new(Kind::Wall).unwrap();
-            put(&mut scene, name, [2.0, -2.0, 0.075], [0.15, 0.15, 0.15]);
+            let piece = put(&mut scene, name, [2.0, -2.0, 0.075], [0.15, 0.15, 0.15]);
             // Face à 2,5 cm du bloc.
             let magnet = put(&mut scene, MAGNET, [1.89, -2.0, 0.0255], [0.02, 0.05, 0.05]);
             run(&mut scene, 1.5);
             let x = at(&scene, magnet).x;
-            println!("{name}: {x} {:?}", scene.magnetic_lines());
-            assert_eq!((1.91..1.916).contains(&x), jumps, "{name} {x}");
+            // Le bloc, poussé par l'aimant qui se redresse, glisse un peu.
+            let moved = at(&scene, piece).x - 2.0;
+            println!("{name}: {x} {moved} {:?}", scene.magnetic_lines());
+            assert_eq!((1.91..1.916).contains(&(x - moved)), jumps, "{name} {x}");
+            assert!(moved.abs() < 3e-3, "{name} {moved}");
             if jumps {
                 // Collé : de quoi porter plus de dix fois son poids.
                 let force = scene.magnetic.forces[&magnet].length();
@@ -2197,20 +2249,18 @@ mod tests {
                 .apply_impulse(free[0], DVec3::X * push)
                 .unwrap();
             let mut last = 0.3;
-            for step in 0..20 {
+            for step in 0..100 {
                 scene.step().unwrap();
                 let v: Vec<f64> = (free.iter())
                     .map(|body| scene.simulation.body(*body).unwrap().velocity().0.x)
                     .collect();
                 let forces: DVec3 = ids.iter().map(|id| scene.magnetic.force_on(*id)).sum();
                 assert!(forces.length() < 1e-9, "{forces}");
-                if step == 0 {
-                    // Ensuite, les pièces se touchent.
-                    let sum: f64 = v.iter().zip(&masses).map(|(v, m)| v * m).sum();
-                    assert!((sum / push - 1.0).abs() < 1e-6, "{sum}");
-                }
                 let group: usize = scene.magnetic.drags.iter().map(|d| d.group.len()).sum();
-                println!("{step} : {v:?} m/s, {group} couples");
+                let sum: f64 = v.iter().zip(&masses).map(|(v, m)| v * m).sum();
+                println!("{step} : {v:?} m/s, {group} couples, élan {}", sum / push);
+                // Ni le freinage ni les contacts ne changent l'élan de l'ensemble.
+                assert!((sum / push - 1.0).abs() < 1e-3, "{sum}");
                 assert!(step > 0 || group >= 2);
                 if masses[1] == masses[2] {
                     assert!((v[1] - v[2]).abs() < 1e-3, "{v:?}");
@@ -2244,5 +2294,76 @@ mod tests {
         );
         assert!(-force.z > 7.0 * weight);
         assert!((at(&scene, id).z - 0.03).abs() < 5e-4);
+    }
+
+    /// Un aimant devant du fer : la force de son image derrière une grande plaque. La même plaque
+    /// attire encore quand cinq autres pièces de fer sont là.
+    #[test]
+    fn iron_pulls_like_a_mirror() {
+        for (gap, near) in [(0.0005, 0.75), (0.003, 0.8), (0.01, 0.85), (0.025, 0.85)] {
+            for others in [0, 5] {
+                let mut scene = Scene::new(Kind::Wall).unwrap();
+                put(&mut scene, "FER", [2.0, -2.0, 0.05], [0.3, 0.3, 0.1]);
+                for k in 0..others {
+                    let center = [1.9 + 0.05 * f64::from(k), -1.9, 0.11];
+                    put(&mut scene, "FER", center, [0.02; 3]);
+                }
+                let (size, high) = ([0.04, 0.04, 0.02], 0.11 + gap);
+                put(&mut scene, MAGNET, [2.0, -2.0, high], size);
+                scene.step().unwrap();
+                let strongest = (scene.magnetic.pairs.iter())
+                    .map(|(_, [force, _])| force.z.abs())
+                    .fold(0.0, f64::max);
+                let whole = |z: f64| Slab {
+                    center: DVec3::Z * z,
+                    turn: DQuat::IDENTITY,
+                    half: 0.5 * DVec3::from_array(size),
+                    magnetization: DVec3::Z * 1.3 / MU_0,
+                    soft: None,
+                    coercivity: 0.0,
+                };
+                let image = pull(&[whole(0.01 + gap)], &[whole(-0.01 - gap)])[0].z.abs();
+                let ratio = strongest / image;
+                println!("{gap} m, {others} autres : {ratio} fois l'image");
+                let least = if others == 0 { near } else { 0.4 };
+                assert!((least..1.05).contains(&ratio), "{ratio}");
+            }
+        }
+    }
+
+    /// Un aimant calé de biais contre un bloc d'acier ne le touche que par une arête : il finit par
+    /// y être tenu bien plus fort que la limite d'une pièce libre, sans passer au travers.
+    #[test]
+    fn a_wedged_magnet_pulls_with_all_its_strength() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        put(&mut scene, "ACIER", [2.0, -2.0, 0.1], [0.2; 3]);
+        let lean: f64 = 0.35;
+        let mut magnet = block(MAGNET, [0.0; 3], [0.06, 0.04, 0.02]).unwrap();
+        let turn = DQuat::from_rotation_y(lean);
+        let low = 0.03 * lean.sin() + 0.01 * lean.cos();
+        magnet.orientation = turn;
+        magnet.position = DVec3::new(2.0, -2.0, 0.2 + low + 1e-4);
+        magnet.brush = None;
+        let weight = 9.81 * magnet.mass;
+        scene.add(magnet, &[]).unwrap();
+        let id = *scene.objects.keys().next_back().unwrap();
+        // Le bout haut porte sur une cale posée dessous.
+        let under = 2.0 * 0.028 * lean.sin();
+        put(
+            &mut scene,
+            "PIN",
+            [1.978, -2.0, 0.2 + 0.5 * under],
+            [0.006, 0.06, under],
+        );
+        for k in 0..12 {
+            run(&mut scene, 0.1);
+            let (x, turn) = scene.placed(id).unwrap();
+            let tilt = (turn * DVec3::Z).z.acos();
+            let force = scene.magnetic.force_on(id);
+            println!("{k} {force} N pour un poids de {weight}, {x}, penche de {tilt}");
+            assert!((tilt - lean).abs() < 0.03, "{tilt}");
+            assert!((x.z - 0.2 - low).abs() < 1e-3, "{x}");
+        }
+        assert!(-scene.magnetic.force_on(id).z > 20.0 * weight);
     }
 }

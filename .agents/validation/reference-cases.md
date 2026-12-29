@@ -828,7 +828,7 @@ Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pou
 | --- | --- | --- |
 | Champ sur l'axe d'un aimant pavé | Formule des fabricants | `1e-3` |
 | Forces de deux aimants l'un sur l'autre | Opposées, moments compris | `1e-12` |
-| Aimant contre une plaque de fer | Aimant image | 6 à 14 % mesurés ; 15 à 31 % avec le découpage du jeu, de 2 à 20 mm |
+| Aimant contre une plaque de fer | Aimant image | 6 à 14 % mesurés ; avec le découpage du jeu, 0,79 / 0,85 / 0,90 / 0,92 fois l'image à 0,5 / 3 / 10 / 25 mm |
 | Aimant et fer, ou deux aimants, qui se recouvrent de 0,01 à 0,5 mm | Force au contact | 10 % |
 | Scène `aimant`, 3 s à côté de 2 200 A | Ce qui est collé le reste | Moins de 5 mm |
 | Inox et cuivre devant un aimant | Aucune force | Exact |
@@ -843,7 +843,8 @@ Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pou
 | Aimant rapide sur une plaque de cuivre | Reitz, 1970 | Traînée 20 % à `0,1 w`, 10 % à `w`, 25 % à `3 w` ; portance 10 % ; chaleur égale au travail à 2 % |
 | Aimant et plaque libres | Ils finissent ensemble, quantité de mouvement gardée | `1e-6` |
 | Plaque isolée quand un courant voisin s'arrête | Charge qui y tourne : `∫ J dt = −σ ΔA` | 5 % (mesuré : 0,1 %) |
-| Trois corps libres, un aimant entre deux plaques ou l'inverse | Somme des forces nulle, ils finissent ensemble | `1e-9` N |
+| Trois corps libres, un aimant entre deux plaques ou l'inverse | Somme des forces nulle, ils finissent ensemble, élan gardé pendant 100 pas | `1e-9` N ; `1e-3` de l'élan (mesuré : `1e-4`) |
+| Aimant calé de biais sur un bloc d'acier | Tenu par son arête, sans traverser | Plus de 20 fois son poids (mesuré : 52) ; 1 mm |
 | Boule d'acier sur un aimant | Tenue par un seul point, sans traverser | Plus de 7 fois son poids au lieu de 5,9 ; 0,5 mm |
 | Barre rouillée de 10 µm sur une batterie de 12 V | Aucun courant ; il passe à 0,3 µm | Exact |
 | Tige d'acier trempé de 30 cm, aimant retiré | Elle reste aimantée ; un cube non | 0,09 T et 0,007 T mesurés |

@@ -4,7 +4,7 @@
 
 use std::f64::consts::PI;
 
-use engine_core::{DQuat, DVec3};
+use engine_core::{Compute, DQuat, DVec3};
 
 /// Perméabilité du vide, en T·m/A.
 pub const MU_0: f64 = 4e-7 * PI;
@@ -52,7 +52,8 @@ impl Magnetism {
                 });
             }
             // Coercivités : le fer va de 10 à 200 A/m selon sa pureté, le cobalt de 800 à 72 000, le
-            // nickel de 56 à 23 000. Aciers et fonte : ordres de grandeur, de mémoire.
+            // nickel de 56 à 23 000. Fonte grise :
+            // 199 à 716 A/m selon sa structure. Acier courant : moins de 800, 400 est un choix.
             "FER" => (2.15, 1043.0, 100.0),
             "ACIER" => (2.0, 1043.0, 400.0),
             // Trempé et revenu, 2 000 à 4 000 A/m : il garde bien mieux son aimantation.
@@ -240,8 +241,22 @@ struct Coupling {
 }
 
 /// Les influences déjà calculées entre blocs doux ([`magnetize`]).
-#[derive(Debug, Clone, Default)]
-pub struct Couplings(Vec<Coupling>);
+#[derive(Debug, Default)]
+pub struct Couplings {
+    all: Vec<Coupling>,
+    /// Qui se partage le calcul des nouvelles ; un seul fil sinon.
+    compute: Option<Compute>,
+}
+
+impl Couplings {
+    /// Partage le calcul des influences entre les fils de `compute`.
+    pub fn share(&mut self, compute: Compute) {
+        self.compute = Some(compute);
+    }
+}
+
+/// Blocs doux à partir desquels plusieurs fils calculent leurs influences.
+const MANY: usize = 24;
 
 /// Aimante les blocs doux, dans le champ des autres et dans `applied` (`H` en A/m, un par
 /// bloc), en partant de leur aimantation présente. Rend le plus grand changement du dernier
@@ -271,24 +286,38 @@ pub fn magnetize(
             applied[i] + hard.map(|slab| slab.field(x)).sum::<DVec3>()
         })
         .collect();
-    known.0.resize(soft.len() * soft.len(), Coupling::default());
-    let mut rows = Vec::with_capacity(soft.len() * soft.len());
-    for (k, &i) in soft.iter().enumerate() {
-        for (l, &j) in soft.iter().enumerate() {
+    let n = soft.len();
+    known.all.resize(n * n, Coupling::default());
+    let blocks: &[Slab] = slabs;
+    let refresh = |k: usize, line: &mut [Coupling]| {
+        let mine = &blocks[soft[k]];
+        for (coupling, &j) in line.iter_mut().zip(&soft) {
             // Du repère de `j` à celui de `i`.
-            let back = slabs[j].turn.inverse();
-            let turn = slabs[i].turn.inverse() * slabs[j].turn;
-            let place = back * (slabs[i].center - slabs[j].center);
-            let coupling = &mut known.0[k * soft.len() + l];
-            if coupling.half.distance_squared(slabs[j].half) > 1e-12
+            let other = &blocks[j];
+            let back = other.turn.inverse();
+            let place = back * (mine.center - other.center);
+            if coupling.half.distance_squared(other.half) > 1e-12
                 || coupling.place.distance_squared(place) > (STILL * place.length()).powi(2)
             {
                 *coupling = Coupling {
-                    half: slabs[j].half,
+                    half: other.half,
                     place,
-                    rows: tensor(slabs[j].half, place),
+                    rows: tensor(other.half, place),
                 };
             }
+        }
+    };
+    let mut lines: Vec<&mut [Coupling]> = known.all.chunks_mut(n.max(1)).collect();
+    match &known.compute {
+        Some(compute) => {
+            compute.for_each_mut_from(MANY, &mut lines, |k, line| refresh(k, line));
+        }
+        None => (lines.iter_mut().enumerate()).for_each(|(k, line)| refresh(k, line)),
+    }
+    let mut rows = Vec::with_capacity(n * n);
+    for (line, &i) in known.all.chunks(n.max(1)).zip(&soft) {
+        for (coupling, &j) in line.iter().zip(&soft) {
+            let turn = slabs[i].turn.inverse() * slabs[j].turn;
             // `T` est symétrique : ses lignes sont aussi ses colonnes.
             rows.push(coupling.rows.map(|column| turn * column));
         }

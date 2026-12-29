@@ -1570,8 +1570,24 @@ impl Simulation {
                     if !clear && first && round + 1 == rounds {
                         report.unconverged_steps += 1;
                     }
+                    // Un groupe en vol paie ensemble ([`lift::charge`]) : chacun payant sur sa
+                    // vitesse, chute comprise, le groupe changerait d'élan. Un groupe qui a
+                    // touché un appui pendant le pas n'est pas en vol.
+                    let mut floating = vec![false; motions.len()];
+                    if self.pins.is_empty() && frame.is_none() {
+                        let links: Vec<_> = pushed.iter().chain(&log.touching).copied().collect();
+                        for (members, anchored) in
+                            balance::groups(motions.len(), &links, |i| undone[i])
+                        {
+                            members.iter().for_each(|&i| floating[i] = !anchored);
+                        }
+                    }
                     for (i, motion) in motions.iter().enumerate().filter(|(i, _)| !undone[*i]) {
-                        bills[i] += pay_for_lift(&mut solids[i], motion.force, from[i]);
+                        bills[i] += if floating[i] {
+                            -motion.force.dot(solids[i].end - from[i])
+                        } else {
+                            pay_for_lift(&mut solids[i], motion.force, from[i])
+                        };
                     }
                     if !self.pins.is_empty() {
                         self.close_pins(&mut solids, next, &owners);

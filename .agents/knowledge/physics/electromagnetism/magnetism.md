@@ -1,6 +1,6 @@
 # Aimants, fer et courants
 
-**Objectif.** Calculer le champ des aimants et des courants, la force qu'il exerce, et le courant que donne un métal en mouvement. Module : `crates/physics-electromagnetism/src/magnet.rs` ; bac à sable : `apps/sandbox/src/scene/magnetism.rs`, scènes `aimant`, `bobine` et `roue`. Décisions : [ADR 0048](../../../design/adr/0048-magnetism-without-special-parts.md), [ADR 0049](../../../design/adr/0049-coils-eddies-and-wheel.md), [ADR 0050](../../../design/adr/0050-arcs-memory-and-fast-braking.md), [ADR 0051](../../../design/adr/0051-lone-plates-and-group-braking.md).
+**Objectif.** Calculer le champ des aimants et des courants, la force qu'il exerce, et le courant que donne un métal en mouvement. Module : `crates/physics-electromagnetism/src/magnet.rs` ; bac à sable : `apps/sandbox/src/scene/magnetism.rs`, scènes `aimant`, `bobine` et `roue`. Décisions : [ADR 0048](../../../design/adr/0048-magnetism-without-special-parts.md), [ADR 0049](../../../design/adr/0049-coils-eddies-and-wheel.md), [ADR 0050](../../../design/adr/0050-arcs-memory-and-fast-braking.md), [ADR 0051](../../../design/adr/0051-lone-plates-and-group-braking.md), [ADR 0052](../../../design/adr/0052-shared-momentum-and-finer-iron.md).
 
 ## Équations
 
@@ -19,9 +19,9 @@
 
 ## Méthode numérique
 
-- Fer coupé en blocs d'aimantation uniforme, plus fins près de l'aimant (méthode des moments), itérations de Gauss-Seidel.
+- Fer coupé en blocs d'aimantation uniforme, coupés sous les bords de l'aimant, où l'aimantation change d'un coup (méthode des moments), itérations de Gauss-Seidel.
 - Deux pièces collées se recouvrent de quelques centièmes de millimètre. Le champ changeant de sens au passage d'une face, un point rentré est ramené à la surface.
-- Hors contact, la force est limitée à ce qui déplace la pièce de 4 mm par pas. Au contact, la limite monte de 20 % par pas jusqu'à disparaître, mais seulement si trois points au moins se touchent, ou si l'une des pièces est une boule ou un cylindre couché : par une arête, la pièce bascule encore, et une force trop forte la ferait passer au travers.
+- Hors contact, la force est limitée à ce qui déplace la pièce de 4 mm par pas. Au contact, la limite monte de 20 % par pas jusqu'à disparaître, mais seulement si trois points au moins se touchent, ou si l'une des pièces est une boule ou un cylindre couché : par une arête, la pièce bascule encore, et une force trop forte la ferait passer au travers. Une arête est tenue comme une face si les deux pièces ne bougent plus l'une par rapport à l'autre depuis 30 pas (1 mm, 0,02 rad) et si l'une est fixe ou dix fois plus lourde que l'autre.
 - Freinage : linéaire en vitesse, donc calculé en implicite pour les six mouvements de l'aimant à la fois, vus des métaux ; si ceux-ci sont libres, leur corps reçoit l'opposé. Jusqu'à quatre couples aimant et métal qui partagent un corps sont résolus ensemble. Un amortissement calculé mouvement par mouvement faisait basculer l'aimant dans le tube.
 - Une forme ronde ou percée est coupée en morceaux qui suivent sa matière.
 - Plaque isolée : pas implicite, résolu par itérations, suivi jusqu'à ce que ses courants passent sous 1 A.
@@ -35,8 +35,8 @@
 - Freinage rapide : juste à 10 % près à la vitesse `w`, 24 % trop fort à `3 w`, une fois et demie à `10 w`. Calculé dans 600 mailles au plus, les pièces les plus rapides d'abord.
 - Au-delà de quatre couples qui se freinent, chaque corps l'est à part : dans un grand tas, par exemple.
 - Mémoire du fer : un seul seuil, et la chaleur perdue à chaque cycle, d'un millième de degré environ, n'est pas comptée. Sous 0,05 T en moyenne, l'aimantation gardée n'attire rien.
-- Deux pièces qui ne se touchent que par une arête ou un coin gardent la limite de 4 mm par pas : au plus 6 fois le poids de la plus légère.
-- Fer coupé grossièrement : force 15 à 31 % trop faible dans le jeu jusqu'à deux pièces de fer, davantage au-delà. Des blocs réguliers et plus fins donnent 6 à 14 % (essais de la crate). Dix pièces attirées au plus, les plus proches.
+- Deux pièces qui se touchent par une arête ou un coin, et qui bougent encore ou sont de masses proches, gardent la limite de 4 mm par pas : au plus 6 fois le poids de la plus légère.
+- Fer coupé grossièrement : force 21 % trop faible à 0,5 mm d'une plaque, 15 % à 3 mm, 8 à 10 % au-delà de 1 cm, jusqu'à deux pièces de fer. Avec davantage de pièces, 20 à 44 %. Dix pièces attirées au plus, les plus proches.
 - Limite de 4 mm par pas : la vitesse d'un aimant qui saute sur l'acier est sous-estimée.
 
 ## Vérification
@@ -48,6 +48,6 @@
 - Champ d'un pavé : Joseph et Schlömann, *J. Appl. Phys.* 36, 1965, non consulté ; cité par [James et al.](https://arxiv.org/abs/2501.18604), lu par extrait. La formule est vérifiée par ses propriétés (cas de référence).
 - Aimants : [supermagnete](https://www.supermagnete.de/eng/data_table.php), [aimants au néodyme](https://en.wikipedia.org/wiki/Neodymium_magnet).
 - [Températures de Curie](https://en.wikipedia.org/wiki/Curie_temperature) ; [saturation](https://en.wikipedia.org/wiki/Saturation_(magnetic)). Saturations de la fonte et de l'acier : ordres de grandeur, de mémoire.
-- Mémoire du fer : modèle de Bergqvist, 1997, non consulté, décrit par [arXiv 1605.08748](https://arxiv.org/pdf/1605.08748) ; [coercivités](https://en.wikipedia.org/wiki/Coercivity) du fer, du nickel et du cobalt ; acier trempé : [Eng-Tips](https://www.eng-tips.com/threads/sae-4140-steel-coercive-force.317669), un forum, valeurs indicatives ; acier courant et fonte de mémoire.
+- Mémoire du fer : modèle de Bergqvist, 1997, non consulté, décrit par [arXiv 1605.08748](https://arxiv.org/pdf/1605.08748) ; [coercivités](https://en.wikipedia.org/wiki/Coercivity) du fer, du nickel et du cobalt ; acier trempé : [Eng-Tips](https://www.eng-tips.com/threads/sae-4140-steel-coercive-force.317669), un forum, valeurs indicatives ; fonte grise : 557 à 716 A/m si elle est perlitique, 199 à 279 si elle est ferritique ([steel-foundry](https://www.steel-foundry.com/blog/magnetic-properties-of-grey-cast-iron), un fondeur) ; acier courant : moins de 800 A/m ([guide de contrôle non destructif](https://open-exam-prep.com/study-guides/asnt-ndt-iii-mt/magnetization-principles-physics/hysteresis-bh-curve), extrait), 400 étant un choix dans cette plage.
 - Freinage rapide : Reitz, *J. Appl. Phys.* 41, 1970 ([notice](https://scilit.net/publications/f5ea6b953c9330c075a1ec072cd7321b)) ; formule de `w` retrouvée par le calcul, non lue dans l'article.
 - Torsion d'un barreau carré, pour vérifier les courants de Foucault : Prandtl, de mémoire.

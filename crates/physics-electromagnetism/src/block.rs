@@ -6,6 +6,8 @@ use crate::{Branch, ElectricError, solve};
 
 /// Mailles le long du plus grand côté, sans compter celles des contacts.
 const ALONG: f64 = 6.0;
+/// Le même nombre, pour [`Block::coarse`].
+const FEW: f64 = 4.0;
 /// Mailles, à peu près au plus, d'une pièce sans contact.
 const LOOSE: f64 = 80.0;
 /// Mailles au plus, à peu près, sur la plus grande face d'une pièce maillée finement.
@@ -178,6 +180,25 @@ impl Block {
         ports: &[Port],
         grain: f64,
     ) -> Result<Self, ElectricError> {
+        Self::cut(size, inside, ports, grain, ALONG)
+    }
+
+    /// Comme [`Block::new`], avec peu de mailles, égales : pour beaucoup de pièces à la fois.
+    pub fn coarse(
+        size: DVec3,
+        inside: Option<&dyn Fn(DVec3) -> bool>,
+        ports: &[Port],
+    ) -> Result<Self, ElectricError> {
+        Self::cut(size, inside, ports, f64::INFINITY, FEW)
+    }
+
+    fn cut(
+        size: DVec3,
+        inside: Option<&dyn Fn(DVec3) -> bool>,
+        ports: &[Port],
+        grain: f64,
+        along: f64,
+    ) -> Result<Self, ElectricError> {
         let sound = |x: f64| x.is_finite() && x > 0.0;
         if !size.to_array().into_iter().all(sound)
             || grain.is_nan()
@@ -197,7 +218,7 @@ impl Block {
         };
         let widest = size.element_product() / size.min_element();
         let grain = grain.max((widest / FINEST).sqrt());
-        let step = (size.max_element() / ALONG).max(least).min(grain);
+        let step = (size.max_element() / along).max(least).min(grain);
         let axis_of = |port: &Port| {
             let n = port.normal.abs().to_array();
             (0..3).max_by(|&a, &b| n[a].total_cmp(&n[b])).unwrap_or(2)
@@ -225,7 +246,7 @@ impl Block {
             n.sort_unstable();
             n[2] * (n[0] * n[1]).pow(3)
         };
-        let mut lines = split(true);
+        let mut lines = split(along > FEW);
         if work(&lines) > EFFORT {
             lines = split(false);
         }

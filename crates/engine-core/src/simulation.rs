@@ -195,6 +195,7 @@ const FAST_SEPARATION: Effort = Effort {
     economical: true,
     elastic: 0,
     turning: false,
+    rough: false,
 };
 
 /// Recouvrement, relatif à la taille des pièces, au-delà duquel un pas rapide écarte
@@ -716,6 +717,7 @@ impl Simulation {
             economical: self.effort.economical,
             elastic: self.effort.elastic,
             turning: false,
+            rough: false,
         };
     }
 
@@ -1756,8 +1758,13 @@ impl Simulation {
         let from: Vec<DVec3> = solids.iter().map(|s| s.end).collect();
         // Les liens du bilan ordinaire n'ont plus d'usage : celui-ci est complet.
         let mut links = std::mem::take(&mut log.touching);
+        // Un tas de gravats se passe aussi d'un écartement poussé.
+        let effort = Effort {
+            rough: !fair,
+            ..FAST_SEPARATION
+        };
         let mut clear = !contact::deep(solids, FAST_DEPTH, gaps)
-            || contact::separate(solids, pulls, FAST_SEPARATION, gaps, &mut links);
+            || contact::separate(solids, pulls, effort, gaps, &mut links);
         for ((motion, solid), &index) in motions.iter_mut().zip(&*solids).zip(owners) {
             motion.position = solid.end;
             motion.velocity = solid.velocity;

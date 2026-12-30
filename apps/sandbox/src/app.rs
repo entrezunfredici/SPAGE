@@ -249,8 +249,12 @@ impl Graphics {
         // S'ajoutent à la lumière en direct : les flammes et la fumée, dont elle ferait du
         // verre, et l'eau versée, si mince qu'elle y serait sombre ou invisible.
         let added = |body: &Drawn| matches!(body.visual.mesh, Mesh::Puff | FLOOD);
-        let (mut shown, solid): (Vec<Drawn>, Vec<Drawn>) =
-            (bodies.iter()).partition(|body| light && added(body));
+        // Sans la lumière en direct, tout est affiché tel quel : rien à trier.
+        let (mut shown, solid): (Vec<Drawn>, Vec<Drawn>) = if light {
+            (bodies.iter()).partition(|body| added(body))
+        } else {
+            Default::default()
+        };
         if light {
             let live = self
                 .live

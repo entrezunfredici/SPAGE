@@ -25,6 +25,7 @@ Cette documentation guide la réalisation et la validation du premier moteur phy
 | Acides, bases, précipités, gaz, métaux qui brûlent | [Mélanges](knowledge/physics/chemistry/mixtures.md) |
 | Rouille de l'acier et du zinc | [Corrosion](knowledge/physics/chemistry/corrosion.md) |
 | Courant dans les pièces, batterie, contacts, fusible, bobine et étincelle | [Circuits](knowledge/physics/electromagnetism/circuits.md) |
+| Jonction P-N, DEL, cellule solaire | [Semi-conducteurs](knowledge/physics/electromagnetism/semiconductors.md) |
 | Aimants, fer attiré, freinage, moteur et générateur | [Magnétisme](knowledge/physics/electromagnetism/magnetism.md) |
 | Les ondes, la lumière et le son | [Ondes linéaires scalaires](knowledge/physics/waves/linear-waves.md), [optique géométrique](knowledge/physics/waves/geometrical-optics.md), [son des chocs](knowledge/physics/waves/impact-sound.md) |
 | Les tests et la précision | [Règles de test](rules/testing.md), [précision numérique](rules/numerical-accuracy.md), [cas de référence](validation/reference-cases.md) |

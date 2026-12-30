@@ -64,6 +64,7 @@ pub(crate) fn deep(solids: &[Solid], limit: f64, gaps: &mut Gaps) -> bool {
             let places = (p.at(a.end, a.orientation), q.at(b.end, b.orientation));
             (places, limit)
         })
+        .filter(|&((on_a, on_b), limit)| !gaps.ways().apart(on_a, on_b, -limit))
         .collect();
     gaps.prepare(pairs.iter().map(|&(places, _)| places));
     pairs.into_iter().any(|((on_a, on_b), limit)| {
@@ -353,6 +354,11 @@ fn separate_group(
 const PROJECTIONS: usize = 8;
 /// Passages au plus d'une de ces résolutions.
 const PROJECTION_PASSES: usize = 512;
+/// Les mêmes budgets dans les gravats ([`Effort::rough`]) : un grand tas compte des milliers
+/// de paires, dont moins de 1 % trop enfoncées, et les résoudre ensemble à fond prenait près
+/// de la moitié du pas d'un effondrement.
+const RUBBLE_PROJECTIONS: usize = 2;
+const RUBBLE_PASSES: usize = 128;
 /// Résolutions sans progrès avant d'abandonner : il n'y a sans doute pas de solution.
 const PROJECTION_STALL: usize = 2;
 /// Déplacement total au plus d'un corps, en fois le plus grand recouvrement de
@@ -394,7 +400,12 @@ fn project(
     let mut idle = 0;
     let from: Vec<DVec3> = bodies.iter().map(|&body| solids[body].end).collect();
     let mut most = 0.0;
-    for round in 0..=PROJECTIONS {
+    let (rounds, passes) = if effort.rough {
+        (RUBBLE_PROJECTIONS, RUBBLE_PASSES)
+    } else {
+        (PROJECTIONS, PROJECTION_PASSES)
+    };
+    for round in 0..=rounds {
         // Voisins que le déplacement attendu, de l'ordre des recouvrements, peut
         // atteindre ; au premier tour, il n'est pas encore connu.
         let near = |&(first, second): &(usize, usize)| {
@@ -438,7 +449,7 @@ fn project(
         if worst == 0.0 {
             return true;
         }
-        if round == PROJECTIONS || idle == PROJECTION_STALL {
+        if round == rounds || idle == PROJECTION_STALL {
             break;
         }
         if round == 0 {
@@ -474,7 +485,7 @@ fn project(
             &mut moves,
             &mut constraints,
             Tolerance::Fixed(0.1 * effort.slop * finest),
-            PROJECTION_PASSES,
+            passes,
         );
         let ends: Vec<DVec3> = bodies
             .iter()

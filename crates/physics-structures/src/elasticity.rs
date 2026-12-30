@@ -164,6 +164,10 @@ fn modulus(name: &str) -> (f64, f64, bool) {
         "CALCITE" => guess(80.0, 0.3),
         "SEL GEMME" => guess(37.0, 0.25),
         "BRONZE HUILE" => guess(60.0, 0.25),
+        // Silicium polycristallin, et les cristaux des DEL (ordre de grandeur).
+        "SILICIUM P" | "SILICIUM N" => guess(160.0, 0.22),
+        "ALINGAP P" | "ALINGAP N" => guess(100.0, 0.3),
+        "INGAN P" | "INGAN N" => guess(290.0, 0.18),
         "PTFE" => guess(0.5, 0.46),
         "BATTERIE" => guess(1.5, 0.4),
         "AIMANT NEODYME" => guess(160.0, 0.24),

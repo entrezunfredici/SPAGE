@@ -21,7 +21,7 @@
 
 - Fer coupé en blocs d'aimantation uniforme, coupés sous les bords de l'aimant, où l'aimantation change d'un coup (méthode des moments), itérations de Gauss-Seidel.
 - Deux pièces collées se recouvrent de quelques centièmes de millimètre. Le champ changeant de sens au passage d'une face, un point rentré est ramené à la surface.
-- Hors contact, la force est limitée à ce qui déplace la pièce de 4 mm par pas. Au contact, la limite monte de 20 % par pas jusqu'à disparaître, mais seulement si trois points au moins se touchent, ou si l'une des pièces est une boule ou un cylindre couché : par une arête, la pièce bascule encore, et une force trop forte la ferait passer au travers. Une arête est tenue comme une face si les deux pièces ne bougent plus l'une par rapport à l'autre depuis 30 pas (1 mm, 0,02 rad) et si l'une est fixe ou dix fois plus lourde que l'autre.
+- Hors contact, la force est limitée à ce qui déplace la pièce de 4 mm par pas. Au contact, la limite monte de 20 % par pas jusqu'à 10 cm par pas (près de 150 fois le poids), mais seulement si trois points au moins se touchent, ou si l'une des pièces est une boule ou un cylindre couché : par une arête, la pièce bascule encore, et une force trop forte la ferait passer au travers. Une arête est tenue comme une face si les deux pièces ne bougent plus l'une par rapport à l'autre depuis 30 pas (1 mm, 0,02 rad) et si l'une est fixe ou dix fois plus lourde que l'autre.
 - Freinage : linéaire en vitesse, donc calculé en implicite pour les six mouvements de l'aimant à la fois, vus des métaux ; si ceux-ci sont libres, leur corps reçoit l'opposé. Jusqu'à quatre couples aimant et métal qui partagent un corps sont résolus ensemble. Un amortissement calculé mouvement par mouvement faisait basculer l'aimant dans le tube.
 - Une forme ronde ou percée est coupée en morceaux qui suivent sa matière.
 - Plaque isolée : pas implicite, résolu par itérations, suivi jusqu'à ce que ses courants passent sous 1 A.
@@ -36,7 +36,8 @@
 - Au-delà de quatre couples qui se freinent, chaque corps l'est à part : dans un grand tas, par exemple.
 - Mémoire du fer : un seul seuil, et la chaleur perdue à chaque cycle, d'un millième de degré environ, n'est pas comptée. Sous 0,05 T en moyenne, l'aimantation gardée n'attire rien.
 - Deux pièces qui se touchent par une arête ou un coin, et qui bougent encore ou sont de masses proches, gardent la limite de 4 mm par pas : au plus 6 fois le poids de la plus légère.
-- Fer coupé grossièrement : force 21 % trop faible à 0,5 mm d'une plaque, 15 % à 3 mm, 8 à 10 % au-delà de 1 cm, jusqu'à deux pièces de fer. Avec davantage de pièces, 20 à 44 %. Dix pièces attirées au plus, les plus proches.
+- Fer coupé grossièrement : force 21 % trop faible à 0,5 mm d'une plaque, 15 % à 3 mm, 8 à 10 % au-delà de 1 cm, jusqu'à deux pièces de fer, et pour les deux plus proches grandes plaques quel que soit le nombre. Avec plus de deux pièces, les autres sont coupées grossièrement, ou pas du tout : force nettement plus faible. Couper plus finement qu'aujourd'hui empire le résultat (0,69 au lieu de 0,79 à 0,5 mm) : les blocs deviennent trop plats. Dix pièces attirées au plus, les plus proches.
+- Au contact, un aimant ne retient pas plus de près de 150 fois le poids de la plus légère des deux pièces, alors qu'un petit néodyme réel tient plusieurs centaines de fois le sien. Sans cette borne, un tas d'aimants et d'acier relançait des pièces à plus de 1 m/s après 9 s, sur 3 départs sur 8 ; avec elle, sur aucun.
 - Limite de 4 mm par pas : la vitesse d'un aimant qui saute sur l'acier est sous-estimée.
 
 ## Vérification

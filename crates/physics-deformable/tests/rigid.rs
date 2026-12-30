@@ -475,14 +475,23 @@ fn uniform(seed: &mut u64) -> f64 {
 /// maintenant refait en demi-pas. Cas tirés d'un balayage de 60 lancers (graine fixe) :
 /// à l'origine, 6 de ceux-ci échouaient aux pas 2, 6, 14, 21, 36 et 37.
 /// Depuis que le frottement est résolu avec le recul du corps (29 décembre 2026), seul le
-/// cas 19 demande encore des demi-pas.
+/// cas 19 demande encore des demi-pas. Le cas 58 (16,6 kg à 8,8 m/s sur 0,19 MPa) retourne
+/// un ou deux éléments pendant quelques pas : avant le 30 décembre 2026, il échouait.
 #[test]
 fn a_brutal_impact_is_subdivided_instead_of_failing() {
     // (indice du cas dans le balayage, pas jusqu'auquel on simule).
-    let wanted = [(0, 12), (22, 16), (42, 24), (33, 31), (20, 47), (19, 19)];
+    let wanted = [
+        (0, 12),
+        (22, 16),
+        (42, 24),
+        (33, 31),
+        (20, 47),
+        (19, 19),
+        (58, 40),
+    ];
     let mut seed = 12345u64;
     let mut subdivided = 0;
-    for case in 0..=42 {
+    for case in 0..=58 {
         let young = 10f64.powf(5.0 + 3.0 * uniform(&mut seed));
         let mass = 10f64.powf(-1.0 + 2.5 * uniform(&mut seed));
         let speed = 10.0 * uniform(&mut seed);
@@ -545,6 +554,11 @@ fn a_brutal_impact_is_subdivided_instead_of_failing() {
         assert!((1..=16).contains(&most), "cas {case} : {most} sous-pas");
         subdivided += usize::from(most > 1);
         assert!(state.positions.iter().all(|p| p.is_finite()));
+        let inverted = block.inverted(&state.positions).unwrap();
+        assert!(
+            inverted.is_empty(),
+            "cas {case} : {inverted:?} retournés à la fin"
+        );
     }
     // Sans subdivision, au moins un de ces cas échoue encore (`MAX_SPLITS = 0`).
     assert!(subdivided >= 1, "aucun cas n'a eu besoin de sous-pas");

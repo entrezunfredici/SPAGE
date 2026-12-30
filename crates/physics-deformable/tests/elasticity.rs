@@ -183,10 +183,49 @@ fn invalid_inputs_are_refused() {
     );
     // Sans blocage, la rigidité est singulière : le calcul échoue, il ne ment pas.
     assert!(solid.solve_static(&vec![DVec3::X; n], &[]).is_err());
-    // Un élément retourné est refusé.
-    let mut flipped = solid.mesh().rest().to_vec();
-    flipped.iter_mut().for_each(|p| p.x = -p.x);
-    assert!(solid.forces(&flipped).is_err());
+}
+
+/// Un sommet qui traverse son élément le retourne : l'énergie reste continue, la force
+/// reste l'opposé de son gradient et ramène le sommet du bon côté. Tolérance : différences
+/// centrées de pas `1e-6 m`, erreur relative sous `1e-6`.
+#[test]
+fn an_inverted_element_is_pushed_back() {
+    let mesh = TetMesh::new(
+        vec![DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z],
+        vec![[0, 1, 2, 3]],
+    )
+    .unwrap();
+    let solid = Solid::new(mesh, Material::new(1e6, 0.3, 1000.0).unwrap());
+    let at = |z: f64| {
+        let mut x = solid.mesh().rest().to_vec();
+        x[3] = DVec3::new(0.05, -0.03, z);
+        x
+    };
+    let mut before = solid.energy(&at(0.6)).unwrap();
+    for k in 1..=90 {
+        let z = 0.6 - 0.01 * f64::from(k) - 0.003;
+        let x = at(z);
+        assert_eq!(solid.inverted(&x).unwrap().len(), usize::from(z < 0.0));
+        let energy = solid.energy(&x).unwrap();
+        // La force ne dépasse pas 5e5 N : pas de saut en passant par le plat.
+        assert!(
+            (energy - before).abs() <= 1e4,
+            "z = {z} : {before} -> {energy} J"
+        );
+        before = energy;
+        let forces = solid.forces(&x).unwrap();
+        assert!(forces[3].z > 0.0, "z = {z} : {:?}", forces[3]);
+        for axis in 0..3 {
+            let moved = |step: f64| {
+                let mut x = x.clone();
+                x[3][axis] += step;
+                solid.energy(&x).unwrap()
+            };
+            let slope = (moved(1e-6) - moved(-1e-6)) / 2e-6;
+            let error = (forces[3][axis] + slope).abs() / forces[3].length();
+            assert!(error <= 1e-6, "z = {z}, axe {axis} : {error:e}");
+        }
+    }
 }
 
 /// Charge consistante `total` (N) répartie sur la face `x = length`, selon `-z`.

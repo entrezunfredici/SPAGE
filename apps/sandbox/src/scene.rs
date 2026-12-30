@@ -12,6 +12,7 @@ mod circuit;
 mod drive;
 mod fire;
 pub mod flood;
+mod gravitation;
 #[cfg(test)]
 mod load;
 mod machine;
@@ -19,6 +20,7 @@ mod magnet;
 mod magnetism;
 mod noise;
 mod pile;
+mod relativity;
 mod states;
 pub mod water;
 
@@ -57,9 +59,11 @@ use beaker::Beaker;
 use burst::{Burst, Extent, Target};
 use fire::{Fires, Near, Pool};
 use flood::Flood;
+use gravitation::Gravitation;
 use machine::Machine;
 use magnet::Neighbour;
 use pile::Pile;
+use relativity::Relativity;
 use states::Samples;
 use water::{Hot, Liquid, Tank};
 
@@ -117,6 +121,21 @@ pub struct Drawn {
     pub visual: Visual,
 }
 
+/// Fond sombre derrière les dessins d'astres : des traits fins se perdent sur le ciel.
+fn sky() -> Drawn {
+    Drawn {
+        position: DVec3::new(0.0, 0.3, 1.5),
+        orientation: DQuat::IDENTITY,
+        visual: Visual {
+            mesh: Mesh::Cube,
+            scale: DVec3::new(2.5, 0.02, 1.45),
+            color: [0.06, 0.08, 0.16],
+            opacity: 1.0,
+            material: None,
+        },
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Wall,
@@ -169,10 +188,16 @@ pub enum Kind {
     Coil,
     /// Un disque de cuivre que son courant fait tourner devant un aimant.
     Wheel,
+    /// Des DEL, une diode bloquée et une cellule au soleil.
+    Diode,
+    /// Des astres qui s'attirent.
+    Gravitation,
+    /// Trou noir, lumière et vitesses proches de celle de la lumière.
+    Relativity,
 }
 
 impl Kind {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 30] = [
         Self::Wall,
         Self::Tower,
         Self::Shapes,
@@ -200,6 +225,9 @@ impl Kind {
         Self::Magnets,
         Self::Coil,
         Self::Wheel,
+        Self::Diode,
+        Self::Gravitation,
+        Self::Relativity,
     ];
 
     pub fn name(self) -> &'static str {
@@ -212,6 +240,9 @@ impl Kind {
             Self::Magnets => "aimant",
             Self::Coil => "bobine",
             Self::Wheel => "roue",
+            Self::Diode => "diode",
+            Self::Gravitation => "gravitation",
+            Self::Relativity => "relativite",
             Self::Wall => "mur",
             Self::Tower => "tour",
             Self::Shapes => "formes",
@@ -552,6 +583,8 @@ pub struct Scene {
     air: Option<Air>,
     samples: Option<Samples>,
     machine: Option<Machine>,
+    gravitation: Option<Gravitation>,
+    relativity: Option<Relativity>,
     pile: Option<Pile>,
     bath: Option<Bath>,
     beaker: Option<Beaker>,
@@ -797,6 +830,8 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
         | Kind::Wheel
         | Kind::States
         | Kind::Machine
+        | Kind::Gravitation
+        | Kind::Relativity
         | Kind::Cell
         | Kind::Mixture => {}
         // Des boîtes en carton (60 g) autour du bac, pour voir le souffle.
@@ -940,6 +975,7 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
         }
         Kind::Circuit => spawns.extend(circuit::pieces()?),
         Kind::Magnets => spawns.extend(magnetism::pieces()?),
+        Kind::Diode => spawns.extend(circuit::junction_pieces()?),
         Kind::Boiling => {
             spawns.push(cube(DVec3::new(-0.5, 0.2, 0.85), 0.35, BRICK)?);
             let at = DVec3::new(0.6, -0.2, 0.9);
@@ -1083,6 +1119,8 @@ impl Scene {
             air: (kind == Kind::Air).then(|| Air::new(false)),
             samples: (kind == Kind::States).then(Samples::new),
             machine: (kind == Kind::Machine).then(Machine::new),
+            gravitation: (kind == Kind::Gravitation).then(Gravitation::new),
+            relativity: (kind == Kind::Relativity).then(Relativity::new),
             pile: (kind == Kind::Cell).then(Pile::new),
             bath: (kind == Kind::Alkali).then(Bath::new),
             beaker: (kind == Kind::Mixture).then(Beaker::new),
@@ -1257,6 +1295,12 @@ impl Scene {
         }
         if let Some(machine) = &mut self.machine {
             machine.adjust(warmer, tighter);
+        }
+        if let Some(gravitation) = &mut self.gravitation {
+            gravitation.adjust(warmer, tighter);
+        }
+        if let Some(relativity) = &mut self.relativity {
+            relativity.adjust(warmer, tighter);
         }
         if let Some(pile) = &mut self.pile {
             pile.adjust(warmer, tighter);
@@ -2105,6 +2149,7 @@ impl Scene {
                     surface: self.fire.as_ref().and_then(|fire| fire.surface(id)),
                     wet: near.wet.filter(|_| water),
                     top: (0.5 * (near.low + near.high)).with_z(near.high.z),
+                    half: 0.5 * (near.high - near.low),
                 })
             })
             .collect();
@@ -2245,6 +2290,12 @@ impl Scene {
         }
         if let Some(machine) = &mut self.machine {
             machine.step(TIME_STEP);
+        }
+        if let Some(gravitation) = &mut self.gravitation {
+            gravitation.step(TIME_STEP);
+        }
+        if let Some(relativity) = &mut self.relativity {
+            relativity.step(TIME_STEP);
         }
         if let Some(pile) = &mut self.pile {
             pile.step(TIME_STEP);
@@ -2665,6 +2716,14 @@ impl Scene {
             extras.extend(machine.drawn());
             notes = machine.lines();
         }
+        if let Some(gravitation) = &self.gravitation {
+            extras.extend(gravitation.drawn());
+            notes = gravitation.lines();
+        }
+        if let Some(relativity) = &self.relativity {
+            extras.extend(relativity.drawn());
+            notes = relativity.lines();
+        }
         if let Some(pile) = &self.pile {
             extras.extend(pile.drawn());
             notes = pile.lines();
@@ -2679,6 +2738,7 @@ impl Scene {
         }
         notes.extend(self.attack.lines());
         extras.extend(self.attack.climate.as_ref().and_then(Climate::drawn));
+        extras.extend(self.attack.drawn());
         if let Some(fire) = &self.fire {
             extras.extend(fire.drawn());
             notes.extend(fire.lines());

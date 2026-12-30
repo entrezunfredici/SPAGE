@@ -64,7 +64,7 @@ Rust permet un contrôle fin des données et des ressources, mais ne garantit pa
 | Thermodynamique | Énergie interne, conduction, convection, dilatation | Progressif |
 | Mécanique des fluides | Pression, viscosité, écoulements, interactions solide-fluide | Avancé |
 | Électromagnétisme | Charges et champs électriques/magnétiques | Avancé |
-| Gravitation et relativité | Problème à N corps, modèles relativistes spécialisés | Recherche à long terme |
+| Gravitation et relativité | Problème à N corps, modèles relativistes spécialisés | Première version : orbites, relativité restreinte, trou noir sans rotation |
 
 **Couplage multiphysique :** les solveurs devront pouvoir échanger des grandeurs physiques et, lorsque nécessaire, effectuer plusieurs itérations pour obtenir une solution cohérente.
 

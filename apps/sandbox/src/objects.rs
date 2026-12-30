@@ -846,10 +846,14 @@ pub fn valve_engine() -> Gadget {
         // Contrepoids du piston et de la bielle, à l'opposé du maneton.
         let weight = [0.0, 0.825 * side, SHAFT + 0.33];
         kit.block(BRONZE, weight, [0.32, 0.11, 0.14], To(&[wheel]));
-        // Le poussoir : un pied plat sur la came, et sa tige dans ses guides.
+        // Le poussoir : un pied plat sur la came, et sa tige dans ses guides. Il tourne sur
+        // lui-même : seul un pied rond ne vient jamais accrocher le palier.
         let under = SHAFT + OFF * cos + CAM;
         let sole = [0.0, SIDE * side, under + 0.015];
-        let sole = kit.block(OILED, sole, [0.17, 0.08, 0.03], Free);
+        let sole = kit.fit(
+            (Form::Cylinder, OILED, sole, [0.17, 0.17, 0.03], FLAT),
+            Free,
+        );
         let long = lifted - OFF * (half.to_radians().cos() - cos) - under - 0.03;
         let stem = [0.0, SIDE * side, under + 0.03 + 0.5 * long];
         kit.fit(

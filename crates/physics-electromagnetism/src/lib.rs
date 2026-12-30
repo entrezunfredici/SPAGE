@@ -12,6 +12,7 @@ mod conductor;
 mod error;
 mod magnet;
 mod network;
+mod semiconductor;
 
 pub use battery::Battery;
 pub use block::{Block, Port};
@@ -24,3 +25,4 @@ pub use conductor::{Conductor, constriction, contact_voltage, heat_conductance};
 pub use error::ElectricError;
 pub use magnet::{Couplings, MU_0, Magnetism, Response, Slab, current_field, magnetize, pull};
 pub use network::{Branch, Flow, solve};
+pub use semiconductor::{Diode, Junction, Semiconductor, solve_junctions};

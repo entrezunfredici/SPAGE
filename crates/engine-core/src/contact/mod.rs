@@ -349,6 +349,8 @@ pub(crate) struct Effort {
     /// Un recouvrement qu'aucune translation ne défait est défait en tournant aussi un peu
     /// les corps, si l'appelant relit leur orientation.
     pub(crate) turning: bool,
+    /// Gravats : la résolution d'ensemble de la séparation n'a qu'un petit budget.
+    pub(crate) rough: bool,
 }
 
 impl Default for Effort {
@@ -360,6 +362,7 @@ impl Default for Effort {
             economical: false,
             elastic: ITERATIONS,
             turning: false,
+            rough: false,
         }
     }
 }

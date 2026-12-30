@@ -29,6 +29,8 @@ const NEAREST: f64 = 0.3;
 const FOLLOWED: usize = 10;
 /// Calculs lourds et indépendants à partir desquels plusieurs fils se les partagent.
 pub(super) const SPREAD: usize = 4;
+/// Mailles confiées à un fil d'un coup.
+const CELLS: usize = 32;
 /// Déplacement (m) et rotation (rad) sous lesquels rien n'a changé.
 const MOVED: f64 = 2e-5;
 /// Pas entre deux calculs quand seuls des courants changent.
@@ -55,6 +57,9 @@ const SUPPORTING: f64 = 10.0;
 /// Points de contact à partir desquels deux pièces sont posées face contre face.
 const FLAT: usize = 3;
 const TIGHTER: f64 = 1.2;
+/// Déplacement permis au plus au contact (m), soit près de 150 fois le poids de la pièce la plus
+/// légère. Au-delà, le moteur de contact ne tient pas un tas serré et le relance : mesuré.
+const TIGHTEST: f64 = 0.1;
 /// Un bloc est vu comme un dipôle par un métal à plus de deux demi-diagonales, et si le carré de la
 /// distance dépasse tant de fois l'écart entre les carrés de ses demi-côtés : 7 % d'erreur au plus
 /// pour un aimant plat, 2 % pour un cube.
@@ -86,6 +91,8 @@ const COARSE: Marks = [&[0.5], &[0.2]];
 /// Cran des coupes quand la source glisse, et taille d'une grande pièce, en fois la source.
 const NOTCH: f64 = 0.05;
 const LARGE: f64 = 2.5;
+/// Grandes pièces, les plus proches d'abord, coupées finement quel que soit leur nombre.
+const PLATES: usize = 2;
 /// Lignes de champ dessinées par aimant, leurs points, et l'écart entre deux (m).
 const LINES: usize = 9;
 const POINTS: usize = 36;
@@ -1175,7 +1182,7 @@ impl Scene {
             pieces.insert(id, piece);
         }
         // Peu de pièces : coupées finement. Beaucoup : le temps réel d'abord.
-        let count = attracted.len();
+        let (count, mut plates) = (attracted.len(), 0);
         for (_, id, [saturation, coercivity], pose, local, width) in attracted {
             let object = &self.objects[&id];
             let (center, size) = sized(object, pose);
@@ -1189,11 +1196,14 @@ impl Scene {
                 soft: Some(saturation / MU_0),
                 coercivity,
             };
+            // Une grande plaque mal coupée n'attirerait presque rien, même parmi d'autres pièces.
+            let large = size.max_element() > LARGE * width;
+            plates += usize::from(large);
             let marks: Marks = match count {
                 0..=2 => FINE,
+                _ if large && plates <= PLATES => FINE,
                 3..=4 => COARSE,
-                // Une grande plaque d'un seul bloc n'attirerait presque rien.
-                _ if size.max_element() > LARGE * width => COARSE,
+                _ if large => COARSE,
                 _ => [&[], &[]],
             };
             let mut edges = cuts(size, local, width, marks);
@@ -1439,7 +1449,7 @@ impl Scene {
             }
             // Par une arête, seulement si rien ne bascule plus.
             let hop = if points >= FLAT || calm >= WEDGED.2 {
-                (hop * TIGHTER).min(1.0)
+                (hop * TIGHTER).min(TIGHTEST)
             } else if still {
                 hop
             } else {
@@ -1484,12 +1494,21 @@ impl Scene {
             stale.push(((id, other), bar, block.centers(), piece, moment, poses));
         }
         // Un métal loin de l'aimant ne vaut pas de réveiller les fils à lui seul.
-        let fields = compute().map_from(SPREAD, stale.len(), |k| {
-            let (_, bar, centers, piece, ..) = &stale[k];
+        // Par paquets de mailles : une grosse pièce ne retient pas un fil à elle seule.
+        let chunks: Vec<(usize, &[DVec3])> = (stale.iter().enumerate())
+            .flat_map(|(k, (_, _, centers, ..))| centers.chunks(CELLS).map(move |c| (k, c)))
+            .collect();
+        let found = compute().map_from(SPREAD, chunks.len(), |j| {
+            let (k, centers) = chunks[j];
+            let (_, bar, _, piece, ..) = &stale[k];
             (centers.iter())
                 .map(|center| magnetic.rough(piece, bar.world(*center)))
                 .collect::<Vec<DVec3>>()
         });
+        let mut fields = vec![Vec::new(); stale.len()];
+        for ((k, _), part) in chunks.iter().zip(found) {
+            fields[*k].extend(part);
+        }
         let found: Vec<_> = (stale.iter().zip(fields))
             .map(|((pair, bar, _, _, moment, poses), fields)| {
                 let (stamp, moment, poses) = (bar.stamp, *moment, *poses);
@@ -2325,7 +2344,7 @@ mod tests {
                 let image = pull(&[whole(0.01 + gap)], &[whole(-0.01 - gap)])[0].z.abs();
                 let ratio = strongest / image;
                 println!("{gap} m, {others} autres : {ratio} fois l'image");
-                let least = if others == 0 { near } else { 0.4 };
+                let least = near;
                 assert!((least..1.05).contains(&ratio), "{ratio}");
             }
         }
@@ -2365,5 +2384,42 @@ mod tests {
             assert!((x.z - 0.2 - low).abs() < 1e-3, "{x}");
         }
         assert!(-scene.magnetic.force_on(id).z > 20.0 * weight);
+    }
+
+    /// Quarante aimants et cubes d'acier lâchés en tas, depuis huit départs : tout se calme. La
+    /// trajectoire est chaotique, un seul départ ne prouverait rien.
+    #[test]
+    #[ignore = "long : quelques minutes"]
+    fn a_heap_of_magnets_settles() {
+        for seed in 0..8 {
+            let mut scene = Scene::new(Kind::Wall).unwrap();
+            let mut ids = Vec::new();
+            for k in 0..40 {
+                let [x, y, z] = [k % 4, k / 4 % 5, k / 20].map(f64::from);
+                // Quelques millimètres d'écart d'un départ à l'autre.
+                let shift = |a: f64| {
+                    let wave = (a * f64::from(seed) * 12.9898 + f64::from(k) * 78.233).sin();
+                    0.004 * (wave * 43758.5453).fract() * f64::from(seed.min(1))
+                };
+                let center = [
+                    2.0 + 0.11 * x + shift(1.0),
+                    -2.0 + 0.11 * y + shift(2.0),
+                    0.06 + 0.12 * z,
+                ];
+                ids.push(if k % 2 == 0 {
+                    put(&mut scene, MAGNET, center, [0.05, 0.05, 0.02])
+                } else {
+                    put(&mut scene, "ACIER", center, [0.08; 3])
+                });
+            }
+            run(&mut scene, 12.0);
+            let fastest = (ids.iter())
+                .filter_map(|id| scene.structures.body(*id))
+                .filter_map(|body| scene.simulation.body(body))
+                .map(|particle| particle.velocity().0.length())
+                .fold(0.0, f64::max);
+            println!("départ {seed} : {fastest} m/s au plus");
+            assert!(fastest < 0.1, "départ {seed} : {fastest} m/s");
+        }
     }
 }

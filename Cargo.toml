@@ -13,6 +13,8 @@ members = [
     "crates/physics-thermal",
     "crates/physics-chemistry",
     "crates/physics-electromagnetism",
+    "crates/physics-gravitation",
+    "crates/physics-relativity",
     "apps/simulation-cli",
     "apps/sandbox",
     "benchmarks",

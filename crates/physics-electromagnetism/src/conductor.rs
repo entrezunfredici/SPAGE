@@ -46,9 +46,9 @@ impl Conductor {
     /// Métal du catalogue de matériaux, par son nom ; aucun s'il n'a pas de mesure ici.
     ///
     /// Températures et chaleurs de fusion des corps purs : tables du CRC. Celles des alliages
-    /// tombent dans les plages publiées, sauf le 2014, de mémoire. Chaleurs de fusion du laiton, de
-    /// la fonte et du titane : tables d'ingénieur ; inox 304, bronze à l'étain et 6061 : MakeItFrom ;
-    /// 2014 : de mémoire.
+    /// tombent dans les plages publiées. Chaleurs de fusion du laiton, de
+    /// la fonte et du titane : tables d'ingénieur ; inox 304, bronze à l'étain, 6061 et 2014 :
+    /// MakeItFrom.
     pub fn measured(name: &str) -> Option<Self> {
         let (table, added, melting): (&'static [[f64; 2]], f64, [f64; 2]) = match name {
             // Matula, 1979.
@@ -77,6 +77,34 @@ impl Conductor {
                 0.0,
                 [1234.9, 105e3],
             ),
+            // Semi-conducteurs dopés, `1 / (q N µ)` pour N = 10¹⁶ cm⁻³ ; µ diminue comme T^-2,3,
+            // puis les porteurs créés par la chaleur prennent le dessus.
+            "SILICIUM P" => (
+                &[
+                    [293.0, 1.34e6],
+                    [400.0, 2.75e6],
+                    [500.0, 4.6e6],
+                    [800.0, 7e4],
+                    [1687.0, 6e3],
+                ],
+                0.0,
+                [1687.0, 1787e3],
+            ),
+            "SILICIUM N" => (
+                &[
+                    [293.0, 4.9e5],
+                    [400.0, 1.0e6],
+                    [500.0, 1.7e6],
+                    [800.0, 7e4],
+                    [1687.0, 6e3],
+                ],
+                0.0,
+                [1687.0, 1787e3],
+            ),
+            "ALINGAP P" => (&[[293.0, 5e5]], 0.0, [1700.0, 700e3]),
+            "ALINGAP N" => (&[[293.0, 1e5]], 0.0, [1700.0, 700e3]),
+            "INGAN P" => (&[[293.0, 1e6]], 0.0, [2000.0, 700e3]),
+            "INGAN N" => (&[[293.0, 5e3]], 0.0, [2000.0, 700e3]),
             // Desai et al., 1984.
             "ALUMINIUM" => (
                 &[
@@ -170,13 +198,14 @@ impl Conductor {
             // Bronze fritté, un quart de pores : 14,4 / 0,75^1,5 (Bruggeman), estimé.
             "BRONZE HUILE" => (&[[293.0, 22.2]], 0.0, [1200.0, 190e3]),
             "ALU 6061" => (&[[293.0, 3.7]], 0.0, [855.0, 400e3]),
-            "ALU 2014" => (&[[293.0, 3.4]], 0.0, [780.0, 390e3]),
+            "ALU 2014" => (&[[293.0, 3.4]], 0.0, [780.0, 400e3]),
             // Aimants frittés : milieu de 110 à 170, sans mesure à chaud. La ferrite isole.
             "AIMANT NEODYME" => (&[[293.0, 140.0]], 0.0, [1450.0, 250e3]),
             "TITANE" => (&[[293.0, 42.0]], 0.0, [1941.0, 390e3]),
             _ => return None,
         };
-        // Arcs : cuivre et or mesurés, les autres d'après Holm, de mémoire.
+        // Arcs : cuivre mesuré ; argent, or et platine : manuel Ney ; nickel : table de Holm ; fer,
+        // tungstène, zinc et molybdène : d'après Holm, de mémoire.
         let arc = match name {
             "ARGENT" => [12.0, 0.4],
             "OR" => [15.0, 0.38],

@@ -141,6 +141,9 @@ struct Ajar {
     warm: f64,
     wait: u32,
     tries: u32,
+    /// `Chambers::version` au dernier essai manqué : tant qu'elle n'a pas changé, chercher de
+    /// nouveau ne trouverait rien.
+    missed: Option<u64>,
 }
 
 #[derive(Default)]
@@ -149,6 +152,12 @@ pub struct Chambers {
     /// Prochain numéro de volume.
     next: u64,
     ajar: Vec<Ajar>,
+    /// Place des pièces et bassin à la dernière recherche, et nombre de leurs changements.
+    seen: (Vec<(PartId, Wall)>, Basin),
+    version: u64,
+    /// Recherches de volumes faites.
+    #[cfg(test)]
+    searches: u32,
     /// Pièces posées ou chauffées, autour desquelles chercher.
     unseen: Vec<PartId>,
     /// Surface de chaque pièce.
@@ -221,6 +230,25 @@ impl Chambers {
         self.surfaces.remove(&id);
     }
 
+    /// Note où sont les pièces : une recherche ne dépend que d'elles et du bassin.
+    fn observe(&mut self, sides: &[Side], basin: Basin) {
+        let (walls, then) = &self.seen;
+        let same = *then == basin
+            && walls.len() == sides.len()
+            && walls.iter().zip(sides).all(|((id, wall), side)| {
+                let now = &side.wall;
+                *id == side.id
+                    && wall.position == now.position
+                    && wall.orientation == now.orientation
+                    && Arc::ptr_eq(&wall.panels, &now.panels)
+            });
+        if !same {
+            let walls = sides.iter().map(|s| (s.id, s.wall.clone())).collect();
+            self.seen = (walls, basin);
+            self.version += 1;
+        }
+    }
+
     /// Cherche les volumes fermés qui touchent la pièce `id`.
     fn look_around(&mut self, id: PartId, sides: &[Side], basin: Basin) -> bool {
         let Some(piece) = sides.iter().find(|s| s.id == id) else {
@@ -245,6 +273,10 @@ impl Chambers {
         basin: Basin,
         warm: f64,
     ) -> bool {
+        #[cfg(test)]
+        {
+            self.searches += 1;
+        }
         let walls: Vec<Wall> = sides.iter().map(|s| s.wall.clone()).collect();
         let mut any = false;
         for found in enclosure(&walls, coarse).search(from) {
@@ -352,11 +384,13 @@ impl Chambers {
             ajar.wait += 1;
             if ajar.wait.is_multiple_of(PAUSE) {
                 ajar.tries += 1;
-                let closed = match ajar.piece {
-                    Some(id) => self.look_around(id, sides, basin),
-                    None => (SEARCHED.iter())
-                        .any(|c| self.find(&ajar.inside, sides, *c, basin, ajar.warm)),
-                };
+                let closed = ajar.missed != Some(self.version)
+                    && match ajar.piece {
+                        Some(id) => self.look_around(id, sides, basin),
+                        None => (SEARCHED.iter())
+                            .any(|c| self.find(&ajar.inside, sides, *c, basin, ajar.warm)),
+                    };
+                ajar.missed = Some(self.version);
                 if closed || ajar.tries > TRIES {
                     continue;
                 }
@@ -395,6 +429,7 @@ impl Chambers {
                     warm: temperature.min(OPEN),
                     wait: 0,
                     tries: 0,
+                    missed: None,
                 });
                 continue;
             }
@@ -1084,11 +1119,24 @@ impl Chamber {
         } else {
             DRIFT * self.cavity.side
         };
-        let now: Option<Vec<&Wall>> = (self.placed.iter())
-            .map(|(id, wall)| {
+        // Une pièce qui ne borde pas le volume n'y entre qu'en déplaçant une paroi ou par une
+        // ouverture, qui l'aurait ouvert : le volant d'une machine n'en change rien.
+        let mut borders = vec![false; self.placed.len()];
+        let faces = self.cavity.faces.iter().map(|face| face.wall);
+        let slits = self.cavity.slits.iter().flat_map(|slit| slit.walls);
+        for rank in faces.chain(slits).flatten() {
+            borders[rank] = true;
+        }
+        let now: Option<Vec<&Wall>> = (self.placed.iter().zip(&borders))
+            .map(|((id, wall), &border)| {
                 let now = &sides.iter().find(|s| s.id == *id)?.wall;
                 let turned = 2.0 * now.orientation.dot(wall.orientation).abs().min(1.0).acos();
                 let moved = now.position.distance(wall.position) + turned * wall.panels.reach();
+                let still = match (border, late) {
+                    (true, _) => still,
+                    (false, true) => DRIFT * self.cavity.side,
+                    (false, false) => f64::INFINITY,
+                };
                 (moved < still && Arc::ptr_eq(&now.panels, &wall.panels)).then_some(now)
             })
             .collect();
@@ -1214,6 +1262,9 @@ impl Scene {
             sides.push(Side { id, wall, body });
         }
         let basin = self.basin();
+        if next.is_some() || !self.chambers.ajar.is_empty() {
+            self.chambers.observe(&sides, basin);
+        }
         if let Some(id) = next
             && !self.chambers.look_around(id, &sides, basin)
             && sides.iter().any(|s| s.id == id && s.body.is_some())
@@ -1225,6 +1276,7 @@ impl Scene {
                 warm: AIR.temperature,
                 wait: 0,
                 tries: TRIES / 2,
+                missed: Some(self.chambers.version),
             });
         }
         let often = self.simulation.step().is_multiple_of(u64::from(PAUSE));
@@ -1337,6 +1389,34 @@ mod tests {
         let states: Vec<_> = scene.chambers.states().collect();
         assert_eq!(states.len(), 1, "{states:?}");
         states[0]
+    }
+
+    #[test]
+    fn a_resting_piece_is_searched_again_only_after_something_moves() {
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let steel = ("ACIER", Fixing::Anchor);
+        // Une boîte ouverte, puis son couvercle lâché bien au-dessus.
+        let floor = put(&mut scene, steel, [0.0, 0.0, 0.025], [0.5, 0.5, 0.05]);
+        for side in [-0.225, 0.225] {
+            put(&mut scene, steel, [side, 0.0, 0.2], [0.05, 0.5, 0.3]);
+            put(&mut scene, steel, [0.0, side, 0.2], [0.4, 0.05, 0.3]);
+        }
+        run(&mut scene, 8 * PAUSE);
+        let searches = scene.chambers.searches;
+        run(&mut scene, 8 * PAUSE);
+        assert_eq!(scene.chambers.searches, searches, "{floor:?}");
+        assert!(!scene.chambers.encloses(floor));
+
+        let loose = ("ACIER", Fixing::Resting);
+        put(&mut scene, loose, [0.0, 0.0, 1.0], [0.5, 0.5, 0.05]);
+        run(&mut scene, 8 * PAUSE);
+        assert!(scene.chambers.encloses(floor));
+    }
+
+    fn run(scene: &mut Scene, steps: u32) {
+        for _ in 0..steps {
+            scene.step().unwrap();
+        }
     }
 
     #[test]

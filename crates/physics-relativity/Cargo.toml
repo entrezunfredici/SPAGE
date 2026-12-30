@@ -1,0 +1,13 @@
+[package]
+name = "physics-relativity"
+description = "Relativité restreinte, et effets de la relativité générale autour d'un astre rond"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+
+[lints]
+workspace = true

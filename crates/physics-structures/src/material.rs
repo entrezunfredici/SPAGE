@@ -335,6 +335,13 @@ pub const MATERIALS: &[Material] = &[
     brittle("FLUORITE", Family::Mineral, 3180.0, 36.54, [0.46, 0.70, 0.62]),
     brittle("CALCITE", Family::Mineral, 2710.0, 4.83, [0.92, 0.88, 0.76]),
     brittle("SEL GEMME", Family::Mineral, 2170.0, 3.9, [0.94, 0.84, 0.82]),
+    // Semi-conducteurs dopés : silicium, et les deux cristaux des DEL.
+    brittle("SILICIUM P", Family::Mineral, 2330.0, 120.0, [0.30, 0.32, 0.45]),
+    brittle("SILICIUM N", Family::Mineral, 2330.0, 120.0, [0.42, 0.42, 0.48]),
+    brittle("ALINGAP P", Family::Mineral, 4400.0, 100.0, [0.45, 0.12, 0.10]),
+    brittle("ALINGAP N", Family::Mineral, 4400.0, 100.0, [0.62, 0.22, 0.16]),
+    brittle("INGAN P", Family::Mineral, 6100.0, 300.0, [0.10, 0.16, 0.42]),
+    brittle("INGAN N", Family::Mineral, 6100.0, 300.0, [0.22, 0.32, 0.64]),
     m("PTFE", Family::Plastic, 2170.0, [25.0, 25.0, 15.0], true, [0.94, 0.94, 0.92]),
     // Batterie au plomb de voiture, vue comme une matière : 17 kg pour 8,5 L, boîtier de plastique.
     m("BATTERIE", Family::Plastic, 2000.0, [30.0, 30.0, 18.0], true, [0.13, 0.13, 0.15]),

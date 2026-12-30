@@ -53,6 +53,8 @@
 | [ADR 0050 — Arcs, mémoire du fer et freinage rapide](design/adr/0050-arcs-memory-and-fast-braking.md) | Accepté, implémenté |
 | [ADR 0051 — Plaques isolées, freinage de groupe et contacts rouillés](design/adr/0051-lone-plates-and-group-braking.md) | Accepté, implémenté |
 | [ADR 0052 — Élan gardé par les contacts, fer mieux coupé et vitesse](design/adr/0052-shared-momentum-and-finer-iron.md) | Accepté, implémenté |
+| [ADR 0053 — Gravitation et relativité en domaines à part](design/adr/0053-gravitation-and-relativity.md) | Accepté, implémenté |
+| [ADR 0054 — Jonctions P-N entre les pièces](design/adr/0054-junctions-and-semiconductors.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

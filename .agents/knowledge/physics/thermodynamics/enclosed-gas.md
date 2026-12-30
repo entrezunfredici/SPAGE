@@ -18,7 +18,7 @@ Une seule pression `p` (Pa) et une seule température `T` (K) par volume `V` (m�
 - Les mailles du bord comptent pour leur part libre `0,5 + d/h` (`d` : distance à la paroi, `h` : maille). L'aire est la dérivée du volume : le travail reçu par les pièces est celui du gaz.
 - La somme des forces et celle des moments sont annulées par la plus petite retouche.
 - Fente : (jeu − 2 mm) × longueur d'arête. Les 2 mm sont l'épaisseur d'un joint supposé.
-- Tant que les pièces ont bougé de moins d'une demi-maille, le volume change de ce que ses faces balaient. Il est mesuré à nouveau au-delà, et au moins tous les cinq pas si une paroi bouge.
+- Tant que les pièces ont bougé de moins d'une demi-maille, le volume change de ce que ses faces balaient. Il est mesuré à nouveau au-delà, et au moins tous les cinq pas si une paroi bouge. Une pièce proche qui ne borde pas le volume (un volant) ne compte qu'une fois tous les cinq pas : elle n'y entre pas sans déplacer une paroi.
 
 ## Eau enfermée
 

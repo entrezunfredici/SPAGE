@@ -7,7 +7,7 @@
 //! libre, qui varie continûment avec la position des corps ; l'aire de chaque face est la
 //! dérivée de ce volume, pour que le travail de la pression soit celui du gaz.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use engine_core::{Compute, DMat3, DQuat, DVec3};
@@ -266,13 +266,18 @@ impl<'a> Enclosure<'a> {
     /// Volumes fermés autour des points `from`, chacun une fois.
     pub fn search(&self, from: &[DVec3]) -> Vec<Cavity> {
         let mut found = Vec::new();
-        let mut known: HashMap<Cell, ()> = HashMap::new();
+        let mut known = HashSet::new();
+        // Mailles reliées au dehors : un remplissage qui en rejoint une s'arrête là.
+        let mut outside = HashSet::new();
         for &x in from {
-            if known.contains_key(&self.cell(x)) {
+            if known.contains(&self.cell(x)) {
                 continue;
             }
-            let (cells, closed) = self.fill(&[x]);
-            known.extend(cells.iter().map(|&cell| (cell, ())));
+            let (cells, closed, escaped) = self.fill(&[x], &outside);
+            known.extend(cells.iter().copied());
+            if escaped {
+                outside.extend(cells.iter().copied());
+            }
             if closed && !cells.is_empty() {
                 found.push(self.measure(&cells));
             }
@@ -282,21 +287,23 @@ impl<'a> Enclosure<'a> {
 
     /// Suit un volume dont on connaît des points `inside`.
     pub fn trace(&self, inside: &[DVec3]) -> Trace {
-        match self.fill(inside) {
-            (_, false) => Trace::Open,
-            (cells, true) if cells.is_empty() => Trace::Lost,
-            (cells, true) => Trace::Closed(self.measure(&cells)),
+        match self.fill(inside, &HashSet::new()) {
+            (_, false, _) => Trace::Open,
+            (cells, true, _) if cells.is_empty() => Trace::Lost,
+            (cells, true, _) => Trace::Closed(self.measure(&cells)),
         }
     }
 
-    /// Mailles franchissables reliées au premier départ qui en est une. Faux : le
-    /// remplissage est sorti.
-    fn fill(&self, from: &[DVec3]) -> (Vec<Cell>, bool) {
+    /// Mailles franchissables reliées au premier départ qui en est une, et vrai si le
+    /// volume est fermé. Le dernier vrai : il communique avec le dehors, ce qui vaut pour
+    /// tout départ, à la différence d'un volume trop grand pour la grille. `outside` : mailles
+    /// dont on sait déjà qu'elles y communiquent.
+    fn fill(&self, from: &[DVec3], outside: &HashSet<Cell>) -> (Vec<Cell>, bool, bool) {
         let Some(start) = (from.iter())
             .map(|&x| self.cell(x))
             .find(|&cell| self.is_free(cell))
         else {
-            return (Vec::new(), true);
+            return (Vec::new(), true, false);
         };
         let wide = 2 * SPAN as usize + 1;
         let mut seen = vec![false; wide * wide * wide];
@@ -317,10 +324,13 @@ impl<'a> Enclosure<'a> {
                     let mut beside = cell;
                     beside[a] += step;
                     let Some(place) = place(beside) else {
-                        return (cells, false);
+                        return (cells, false, false);
                     };
                     if std::mem::replace(&mut seen[place], true) {
                         continue;
+                    }
+                    if outside.contains(&beside) {
+                        return (cells, false, true);
                     }
                     if !self.is_free(beside) {
                         continue;
@@ -328,13 +338,13 @@ impl<'a> Enclosure<'a> {
                     let x = self.center(beside);
                     let out = x.cmplt(self.low).any() || x.cmpgt(self.high).any();
                     if out || cells.len() >= MOST {
-                        return (cells, false);
+                        return (cells, false, out);
                     }
                     cells.push(beside);
                 }
             }
         }
-        (cells, true)
+        (cells, true, false)
     }
 
     fn measure(&self, cells: &[Cell]) -> Cavity {

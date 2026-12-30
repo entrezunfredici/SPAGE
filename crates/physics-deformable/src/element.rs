@@ -5,7 +5,7 @@
 //! Materials* (2004), §2.3 pour la rigidité tournée de l'élément.
 
 use engine_core::Compute;
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
 use crate::{DeformableError, Material, TetMesh};
 
@@ -112,11 +112,15 @@ pub(crate) fn gradient(element: &Element, x: &[DVec3]) -> DMat3 {
 }
 
 /// Rotation `R` de la décomposition polaire `F = R S`, par l'itération de
-/// Higham `R ← ½ (γ R + γ⁻¹ R⁻ᵀ)` avec mise à l'échelle. Refuse `det F ≤ 0`.
+/// Higham `R ← ½ (γ R + γ⁻¹ R⁻ᵀ)` avec mise à l'échelle. Un élément plat ou
+/// retourné passe par [`nearest_rotation`] ; `None` si `F` n'est pas fini.
 pub(crate) fn rotation(f: DMat3) -> Option<DMat3> {
     let det = f.determinant();
-    if det.is_nan() || det <= 0.0 {
+    if !det.is_finite() {
         return None;
+    }
+    if det <= 0.0 {
+        return Some(nearest_rotation(f));
     }
     let norm = |m: DMat3| m.to_cols_array().iter().map(|v| v * v).sum::<f64>().sqrt();
     let mut r = f;
@@ -131,6 +135,50 @@ pub(crate) fn rotation(f: DMat3) -> Option<DMat3> {
         }
     }
     Some(r)
+}
+
+/// Rotation propre (`det R = 1`) qui rend `tr(Rᵀ F)` le plus grand, même si `F` est plat ou
+/// retourné : quaternion propre de la plus grande valeur propre de la matrice symétrique
+/// 4 × 4 de Horn (1987), par rotations de Jacobi. Prolonge la rotation polaire, à laquelle
+/// elle est égale quand `det F > 0`.
+fn nearest_rotation(f: DMat3) -> DMat3 {
+    let (x, y, z) = (f.x_axis, f.y_axis, f.z_axis);
+    let mut m = [
+        [x.x + y.y + z.z, y.z - z.y, z.x - x.z, x.y - y.x],
+        [y.z - z.y, x.x - y.y - z.z, x.y + y.x, z.x + x.z],
+        [z.x - x.z, x.y + y.x, y.y - x.x - z.z, y.z + z.y],
+        [x.y - y.x, z.x + x.z, y.z + z.y, z.z - x.x - y.y],
+    ];
+    let mut v = [[0.0_f64; 4]; 4];
+    for (i, row) in v.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    // La convergence est quadratique : une dizaine de tours suffit largement.
+    for _ in 0..12 {
+        for p in 0..3 {
+            for q in p + 1..4 {
+                if m[p][q] == 0.0 {
+                    continue;
+                }
+                let theta = (m[q][q] - m[p][p]) / (2.0 * m[p][q]);
+                let t = theta.signum() / (theta.abs() + theta.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                for row in &mut m {
+                    (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+                }
+                for k in 0..4 {
+                    (m[p][k], m[q][k]) = (c * m[p][k] - s * m[q][k], s * m[p][k] + c * m[q][k]);
+                }
+                for row in &mut v {
+                    (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+                }
+            }
+        }
+    }
+    let best = (1..4).fold(0, |best, k| if m[k][k] > m[best][best] { k } else { best });
+    let [w, i, j, k] = [v[0][best], v[1][best], v[2][best], v[3][best]];
+    DMat3::from_quat(DQuat::from_xyzw(i, j, k, w).normalize())
 }
 
 fn trace(m: DMat3) -> f64 {
@@ -596,6 +644,18 @@ mod tests {
                 .iter()
                 .all(|v| v.abs() <= 1e-13)
         );
-        assert!(rotation(DMat3::from_diagonal(DVec3::new(1.0, 1.0, -1.0))).is_none());
+        // Retourné ou plat : une vraie rotation, pas une symétrie.
+        for z in [-0.4, 0.0] {
+            let f = expected * DMat3::from_diagonal(DVec3::new(1.2, 0.9, z));
+            let found = rotation(f).unwrap();
+            assert!((found.determinant() - 1.0).abs() < 1e-14);
+            assert!(
+                (found - expected)
+                    .to_cols_array()
+                    .iter()
+                    .all(|v| v.abs() < 1e-14)
+            );
+        }
+        assert!(rotation(DMat3::from_diagonal(DVec3::new(1.0, f64::NAN, 1.0))).is_none());
     }
 }

@@ -11,8 +11,9 @@ pub enum DeformableError {
     InvalidMesh(&'static str),
     /// Une donnée de calcul est invalide (longueur, valeur non finie).
     InvalidInput(&'static str),
-    /// Un élément est inversé ou écrasé : son gradient de déformation a un
-    /// déterminant `≤ 0`.
+    /// Un élément de l'équilibre trouvé est retourné ou plat (déterminant du gradient de
+    /// déformation `≤ 0`), ou sa déformation n'est pas finie. Un pas de temps, lui, accepte
+    /// un élément retourné : ses forces le redressent (voir [`crate::Solid::inverted`]).
     InvertedElement(usize),
     /// Le solveur n'a pas atteint la précision demandée.
     NotConverged(&'static str),

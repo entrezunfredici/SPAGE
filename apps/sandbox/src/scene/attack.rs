@@ -125,6 +125,8 @@ pub struct Exposed {
     pub wet: Option<(f64, f64)>,
     /// Dessus de la pièce.
     pub top: DVec3,
+    /// Demi-côtés de la boîte qui l'entoure.
+    pub half: DVec3,
 }
 
 struct Piece {
@@ -140,6 +142,10 @@ struct Piece {
     /// L'explosion attendue, si la pièce trempe.
     delay: Option<f64>,
     wet: bool,
+    /// Ce qui pétille : dessus, demi-côtés et nombre de bulles.
+    fizz: Option<(DVec3, DVec3, usize)>,
+    /// Temps depuis que la scène la suit, en s : il anime les bulles.
+    age: f64,
     /// Assez chaude pour ne plus seulement ternir : le feu s'en occupe.
     hot: bool,
 }
@@ -247,6 +253,8 @@ impl Attack {
                 metal,
                 delay: None,
                 wet: false,
+                fizz: None,
+                age: 0.0,
                 hot: false,
             });
             // Le feu a pu en brûler aussi.
@@ -298,6 +306,57 @@ impl Attack {
         (share > 0.01).then(|| std::array::from_fn(|k| plain[k] + share * (tint[k] - plain[k])))
     }
 
+    /// Les bulles de dihydrogène des métaux mouillés : la moitié au pied de la pièce, l'autre
+    /// sur son dessus. Leur place et leur taille sont un choix de dessin.
+    pub fn drawn(&self) -> Vec<Drawn> {
+        let fraction = |x: f64| x - x.floor();
+        let mut drawn = Vec::new();
+        for piece in self.pieces.values() {
+            let Some((top, half, bubbles)) = piece.fizz else {
+                continue;
+            };
+            for i in 0..bubbles {
+                let spread = fraction(0.618 * i as f64);
+                let rise = fraction(1.7 * piece.age + 0.377 * i as f64);
+                let position = if i % 2 == 0 {
+                    // Le tour du pied, un quart par face.
+                    let turn = 4.0 * spread;
+                    let along = 2.0 * fraction(turn) - 1.0;
+                    let (x, y) = match turn as usize {
+                        0 => (along, 1.0),
+                        1 => (1.0, -along),
+                        2 => (-along, -1.0),
+                        _ => (-1.0, along),
+                    };
+                    top + DVec3::new(
+                        x * (half.x + 0.012),
+                        y * (half.y + 0.012),
+                        -2.0 * half.z + 0.1 * rise,
+                    )
+                } else {
+                    let across = fraction(0.755 * i as f64);
+                    top + DVec3::new(
+                        (1.8 * spread - 0.9) * half.x,
+                        (1.8 * across - 0.9) * half.y,
+                        0.08 * rise,
+                    )
+                };
+                drawn.push(Drawn {
+                    position,
+                    orientation: DQuat::IDENTITY,
+                    visual: Visual {
+                        mesh: Mesh::Sphere,
+                        scale: DVec3::splat(0.008 + 0.012 * rise),
+                        color: [0.95, 0.97, 1.0],
+                        opacity: 0.8 - 0.5 * rise as f32,
+                        material: None,
+                    },
+                });
+            }
+        }
+        drawn
+    }
+
     pub fn lines(&self) -> Vec<String> {
         let mut lines = self.climate.as_ref().map_or_else(Vec::new, Climate::lines);
         for metal in [AlkaliMetal::Sodium, AlkaliMetal::Lithium] {
@@ -338,6 +397,12 @@ impl Piece {
         self.mass = (self.mass - eaten).max(0.0);
         self.wet = share > 0.0;
         self.hot = part.surface.is_some_and(|t| t > 400.0);
+        // Une mole de métal donne une demi-mole de dihydrogène, 24 L à 20 °C. Les bulles en
+        // montrent le débit : quatre, plus vingt par litre et par seconde, au plus quarante.
+        let litres = 12.0 * area * share * metal.rate(water, 0.0);
+        let bubbles = (4.0 + 20.0 * litres).min(40.0) as usize;
+        self.age += TIME_STEP;
+        self.fizz = self.wet.then_some((part.top, part.half, bubbles));
         // Un simple film d'eau ne fait pas exploser : tous les essais sont dans un bain.
         self.delay = (share >= 1.0 && self.mass >= CRUMB)
             .then(|| metal.plunged_explosion_delay(part.surface.unwrap_or(AIR), water))
@@ -354,5 +419,35 @@ impl Piece {
         let gone = metal.engaged(self.mass);
         self.mass -= gone;
         Some(metal.blast_energy(gone))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wet_lithium_bubbles_and_dry_lithium_does_not() {
+        let mut attack = Attack::new(None);
+        let block = |wet| Exposed {
+            id: PartId::from_index(0),
+            material: "LITHIUM",
+            density: 534.0,
+            mass: 34.0,
+            surface: None,
+            wet,
+            top: DVec3::new(0.0, 0.0, 0.4),
+            half: DVec3::splat(0.2),
+        };
+        let wet = Some((293.15, 0.3));
+        attack.step(&[block(None)], |_| 0.96, false);
+        assert!(attack.drawn().is_empty());
+        attack.step(&[block(wet)], |_| 0.96, false);
+        let first = attack.drawn();
+        assert!(first.len() >= 4, "{}", first.len());
+        attack.step(&[block(wet)], |_| 0.96, false);
+        assert_ne!(attack.drawn()[0].position, first[0].position);
+        attack.step(&[block(None)], |_| 0.96, false);
+        assert!(attack.drawn().is_empty());
     }
 }

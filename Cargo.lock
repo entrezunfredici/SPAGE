@@ -1506,7 +1506,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "physics-gravitation"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+]
+
+[[package]]
 name = "physics-optics"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+]
+
+[[package]]
+name = "physics-relativity"
 version = "0.1.0"
 dependencies = [
  "engine-core",
@@ -1822,7 +1836,9 @@ dependencies = [
  "physics-dynamics",
  "physics-electromagnetism",
  "physics-fluids",
+ "physics-gravitation",
  "physics-optics",
+ "physics-relativity",
  "physics-structures",
  "physics-thermal",
  "png",

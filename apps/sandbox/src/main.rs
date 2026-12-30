@@ -42,6 +42,7 @@ use scene::{Kind, Scene, TIME_STEP};
 const USAGE: &str = "\
 Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition
                 | feu | petrole | explosion | machine | pile | sodium
+                | gravitation | relativite
                 | rouille | melange | piston | vapeur | moteur | mecanismes
                 | circuit | aimant | bobine | roue] [options]
 
@@ -89,7 +90,7 @@ Commandes dans la fenêtre :
                   (toutes sont aussi dans le menu, ligne SCENE, avec
                   machine, pile, sodium, rouille, melange, piston,
                   vapeur, moteur, mecanismes, circuit, aimant,
-                  bobine et roue)
+                  bobine, roue, diode, gravitation et relativite)
   flèches         scène etats : température (gauche, droite), pression (haut, bas) ;
                   fonte et ebullition : chaleur du fond (haut, bas) ;
                   machine : cycle (gauche, droite), source chaude (haut, bas) ;
@@ -97,7 +98,9 @@ Commandes dans la fenêtre :
                   sodium : essai (gauche, droite), température de l'eau (haut, bas) ;
                   rouille : air ou eau (gauche, droite), années par seconde (haut, bas) ;
                   melange : mélange (gauche, droite), ce qu'on verse (haut, bas) ;
-                  moteur : brûleur (haut, bas)
+                  moteur : brûleur (haut, bas) ;
+                  gravitation : essai (gauche, droite), vitesse de départ (haut, bas) ;
+                  relativite : essai (gauche, droite), réglage (haut, bas)
   Y               inventaire d'objets : poser un objet, enregistrer les siens
   Retour / P / H  recommencer / pause / aide
 
@@ -184,6 +187,14 @@ fn main() -> ExitCode {
                 kind = Kind::Blast;
                 true
             }
+            "gravitation" => {
+                kind = Kind::Gravitation;
+                true
+            }
+            "relativite" => {
+                kind = Kind::Relativity;
+                true
+            }
             "machine" => {
                 kind = Kind::Machine;
                 true
@@ -236,6 +247,10 @@ fn main() -> ExitCode {
                 kind = Kind::Wheel;
                 true
             }
+            "diode" => {
+                kind = Kind::Diode;
+                true
+            }
             "--screenshot" => {
                 image = args.next().map(PathBuf::from);
                 image.is_some()
@@ -269,6 +284,7 @@ fn main() -> ExitCode {
             "--seconds" => args
                 .next()
                 .and_then(|value| value.parse().ok())
+                .filter(|value: &f64| value.is_finite() && *value >= 0.0)
                 .map(|value| seconds = value)
                 .is_some(),
             "--frames" => {

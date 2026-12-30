@@ -6,6 +6,8 @@
 //! Avec des boucles ou plusieurs appuis, leur répartition dépend des raideurs et
 //! n'est qu'approchée.
 
+use std::cmp::Ordering;
+
 use engine_core::DVec3;
 
 use crate::Strength;
@@ -121,14 +123,19 @@ fn relative(link: &Link, loads: &[Load]) -> Block {
     block
 }
 
-/// Élimination de Gauss à pivot partiel, gardée pour d'autres seconds membres :
-/// sous la diagonale, les multiplicateurs ; au-dessus, la matrice réduite.
+/// Élimination de Gauss à pivot partiel, gardée pour d'autres seconds membres. Seulement
+/// les termes non nuls : une pièce ne touche que ses voisines, et relire tous les zéros
+/// d'un bâti de 60 pièces prenait un quart du pas de la machine à soupapes.
 #[derive(Debug)]
 struct Factored {
     /// Ce dont la matrice dépend (bits des centres et des liaisons) : une
     /// factorisation ne sert qu'à l'identique.
     key: Vec<u64>,
-    matrix: Vec<Vec<f64>>,
+    /// Sous la diagonale, par colonne : ligne et multiplicateur.
+    lower: Vec<Vec<(usize, f64)>>,
+    /// Au-dessus, par ligne : colonne et terme de la matrice réduite.
+    upper: Vec<Vec<(usize, f64)>>,
+    diagonal: Vec<f64>,
     /// Ligne échangée avec chaque pivot.
     swaps: Vec<usize>,
     /// Pivots nuls (ligne sans raideur), sans élimination.
@@ -138,9 +145,22 @@ struct Factored {
 impl Factored {
     fn new(key: Vec<u64>, mut matrix: Vec<Vec<f64>>) -> Self {
         let (swaps, skipped) = Self::factor(&mut matrix);
+        let mut lower = vec![Vec::new(); matrix.len()];
+        let mut upper = vec![Vec::new(); matrix.len()];
+        for (row, values) in matrix.iter().enumerate() {
+            for (column, &value) in values.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                match column.cmp(&row) {
+                    Ordering::Less => lower[column].push((row, value)),
+                    Ordering::Greater => upper[row].push((column, value)),
+                    Ordering::Equal => {}
+                }
+            }
+        }
         Self {
             key,
-            matrix,
+            lower,
+            upper,
+            diagonal: matrix.iter().enumerate().map(|(k, row)| row[k]).collect(),
             swaps,
             skipped,
         }
@@ -204,18 +224,15 @@ impl Factored {
                 continue;
             }
             let value = values[pivot];
-            for row in pivot + 1..size {
-                let factor = self.matrix[row][pivot];
-                if factor != 0.0 {
-                    values[row] -= factor * value;
-                }
+            for &(row, factor) in &self.lower[pivot] {
+                values[row] -= factor * value;
             }
         }
         for row in (0..size).rev() {
-            let known: f64 = ((row + 1)..size)
-                .map(|c| self.matrix[row][c] * values[c])
+            let known: f64 = (self.upper[row].iter())
+                .map(|&(column, term)| term * values[column])
                 .sum();
-            let head = self.matrix[row][row];
+            let head = self.diagonal[row];
             values[row] = if head.abs() < 1e-14 {
                 0.0
             } else {

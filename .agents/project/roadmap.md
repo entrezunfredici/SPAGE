@@ -25,7 +25,7 @@ Ces jalons sont headless : la zone observée est une donnée du scénario. Ils p
 
 | Jalon | Livrable | Critère de sortie |
 | --- | --- | --- |
-| G1 N corps | Gravitation mutuelle entre corps, en SimulMax | Orbite à deux corps comparée à la solution analytique ; bilans d'énergie et de quantités de mouvement ; coût mesuré selon le nombre de corps |
+| G1 N corps (fait en local en solveur autonome, [ADR 0053](../design/adr/0053-gravitation-and-relativity.md) ; non couplé aux pièces) | Gravitation mutuelle entre corps, en SimulMax | Orbite à deux corps comparée à la solution analytique ; bilans d'énergie et de quantités de mouvement ; coût mesuré selon le nombre de corps |
 | G2 Optimix, gravité | Critère d'influence, regroupement des petits corps, niveaux de détail | Écart avec SimulMax sous un seuil fixé à l'avance ; gain mesuré ; corps rapide approchant la zone observée bien suivi ; transitions sans saut |
 
 G1 demande la V0.3. Les autres domaines définiront leur propre critère d'influence quand ils existeront.
@@ -59,6 +59,7 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | E4 Arcs, mémoire du fer, freinage rapide (fait en local, [ADR 0050](../design/adr/0050-arcs-memory-and-fast-braking.md)) | Arc qui dure, acier qui reste aimanté, freinage réduit et portance à grande vitesse, calculs accélérés | Formule de Reitz, quantité de mouvement, longue tige et cube |
 | E5 Plaques isolées et freinage de groupe (fait en local, [ADR 0051](../design/adr/0051-lone-plates-and-group-braking.md)) | Plaque repoussée par un courant qui s'établit, plusieurs corps freinés ensemble, arcs selon le métal, rouille isolante | Charge induite, somme des forces, formule de Reitz |
 | E6 Élan des contacts et fer mieux coupé (fait en local, [ADR 0052](../design/adr/0052-shared-momentum-and-finer-iron.md)) | Séparation payée par le groupe entier, fer coupé sous les bords de l'aimant, aimant calé sur une arête | Aimant image, élan de trois corps libres |
+| E7 Semi-conducteurs (fait en local, [ADR 0054](../design/adr/0054-junctions-and-semiconductors.md)) | Jonctions P-N, DEL rouge et bleue, cellule solaire, scène `diode` | Loi de Shockley contre dichotomie ; ombre |
 
 ## Matière transformable
 
@@ -95,7 +96,7 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | Lumière ([ADR 0027](../design/adr/0027-geometrical-optics.md)) | Solveur de rayons et mode photo du bac à sable faits, sur carte graphique ; lumière en direct débruitée en option ; remplacer le rendu actuel : à décider après essai |
 | Son ([ADR 0028](../design/adr/0028-impact-sound.md)) | Chocs, cassures, glissements, appuis qui étouffent, échos et murs qui assourdissent calculés dans le bac à sable ; longue réverbération à décider |
 | Électromagnétisme | Après E4 : vitesse des grands tas, courants de Foucault nés d'un courant variable ; allumage du moteur à combustion interne, réservé au responsable |
-| Relativité | Modèles relativistes spécialisés, après le jalon G1 |
+| Relativité ([ADR 0053](../design/adr/0053-gravitation-and-relativity.md), ouverte avant G1 à la demande du responsable) | Restreinte, Schwarzschild, Kerr équatorial et ondes d'une binaire faits, scène `relativite` ; en Optimix, relativité dans l'espace et Newton sur une planète (bascule à coder avec G2) |
 | Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |
 | Rendu avancé | Matériaux, éclairage, lancer de rayons |
 | Moteur de jeu | Ressources, gameplay, éditeur |

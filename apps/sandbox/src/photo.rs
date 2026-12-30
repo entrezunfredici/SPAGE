@@ -853,6 +853,10 @@ pub mod tests {
                     matches!(found, Surface::Matte { .. })
                 }
                 Family::Alloy | Family::Metal => matches!(found, Surface::Metal { .. }),
+                // Les cristaux opaques, les semi-conducteurs, sont mats.
+                Family::Mineral if material.opacity() >= 1.0 => {
+                    matches!(found, Surface::Matte { .. })
+                }
                 Family::Glass | Family::Mineral => matches!(found, Surface::Transparent { .. }),
             };
             assert!(expected, "{name} : {found:?}");

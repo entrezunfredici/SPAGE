@@ -18,6 +18,8 @@ physics-fluids = { path = "../../crates/physics-fluids" }
 physics-chemistry.workspace = true
 physics-electromagnetism = { path = "../../crates/physics-electromagnetism" }
 physics-thermal = { path = "../../crates/physics-thermal" }
+physics-gravitation = { path = "../../crates/physics-gravitation" }
+physics-relativity = { path = "../../crates/physics-relativity" }
 glam.workspace = true
 wgpu = "30"
 winit = "0.30"

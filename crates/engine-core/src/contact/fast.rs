@@ -151,6 +151,10 @@ fn detect(solids: &[Solid], h: f64, cache: &Cache, gaps: &mut Gaps) -> Vec<Touch
             + swing[p.body]
             + swing[q.body]
             + MARGIN * geometry::scale(p.size, q.size).min(1.0);
+        // Plus loin que tout leur chemin du pas : deux supports le montrent souvent.
+        if gaps.ways().apart(on_a, on_b, margin) {
+            return None;
+        }
         geometry::gap(on_a, on_b)
             .map(|gap| passing(gap, (&p, &q), solids, h))
             .and_then(|gap| manifold(gap, on_a, on_b, margin))

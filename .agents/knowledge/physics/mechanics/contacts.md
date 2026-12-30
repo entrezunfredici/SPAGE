@@ -65,7 +65,7 @@ Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre
 
 - Taille et boîte de chaque pièce calculées une fois par résolution.
 - Lors de la correction des recouvrements par translation, rien ne tourne : une translation relative `d` change l'écart de deux convexes d'au plus `d`. Un écart n'est recalculé que si cette borne permet un recouvrement.
-- La dernière direction qui a séparé deux pièces est gardée (`Ways`, `memo.rs`, 29 décembre 2026). Si elle les sépare encore, elle donne une borne sûre de l'écart, et le calcul exact est évité.
+- La dernière direction qui a séparé deux pièces est gardée (`Ways`, `memo.rs`, 29 décembre 2026). Si elle les sépare encore, elle donne une borne sûre de l'écart, et le calcul exact est évité. Les contacts rapides s'en servent aussi (30 décembre 2026) : à la détection, pour deux pièces plus éloignées que tout leur chemin du pas, et pour montrer qu'aucun recouvrement n'est profond.
 - Pas de frottement calculé pour un contact sans poussée ni frottement acquis, ni d'écart pour deux boîtes disjointes lors de la correction des recouvrements.
 - L'écart entre deux pièces demandé de nouveau avec les mêmes formes aux **mêmes bits** de position est relu en mémoire (sauf contre un plan ou entre sphères, moins coûteux à recalculer). Les formes sont supposées immuables.
 - Les groupes de contacts sans corps mobile commun sont répartis sur les cœurs quand la résolution est longue ; le résultat est le même au bit près quel que soit le nombre de cœurs.
@@ -85,7 +85,7 @@ Mesuré sur 12 blocages capturés (en moyenne 700 contacts, 15 % utiles), contre
 
 Le pas est **refait avec le calcul ordinaire** si, après cela, un recouvrement dépasse encore `2e-3`, si deux corps mobiles en contact ont des masses dans un rapport de plus de `ratio`, ou si le bilan retire à un groupe presque immobile plus d'impulsion que ses forces n'en donnent (une pile de 25 blocs annonçait trois fois son poids).
 
-`ratio = ∞` désigne un **tas de gravats** : les rapports de masses et les efforts au repos n'y sont plus contrôlés, et la limite avant de refaire passe à `1e-2`.
+`ratio = ∞` désigne un **tas de gravats** : les rapports de masses et les efforts au repos n'y sont plus contrôlés, et la limite avant de refaire passe à `1e-2`. La résolution d'ensemble de la séparation, qui suit les passes paire par paire, n'y a droit qu'à 2 corrections de 128 passes, au lieu de 8 de 512 : sur le tas d'un immeuble (jusqu'à 4 000 paires, moins de 1 % trop enfoncées), elle prenait près de la moitié du pas (30 décembre 2026).
 
 **Limites** — Au-delà d'un rapport de masses de 60, un empilement finit par s'écrouler, quel que soit le nombre de sous-pas ; jusqu'à 30, il se pose à la même hauteur. Une pile glisse de moins d'un millimètre par seconde avant de s'endormir et s'enfonce d'environ `0,3 mm` par bloc à 16 blocs. Dans un tas de gravats, les efforts au repos peuvent être faux de plusieurs fois le poids, donc la casse aussi. Un pas refait n'a que les garanties d'énergie du calcul ordinaire. Sans effet avec des rotules, des charnières ou un repère en rotation. Dans le jeu, elle sert aussi aux machines à gaz (au moins 4 corps en mouvement et un gaz enfermé, rapport de 60) : la machine à soupapes, où l'arbre pèse 55 fois un poussoir, se calcule environ deux fois plus vite, mais perd un peu plus en frottement (43 tours au lieu de 57 en 80 s, même calage).
 

@@ -483,7 +483,7 @@ impl Solid {
             }
             project(&mut residual);
             if norm(&residual) <= NEWTON_TOLERANCE * scale {
-                return Ok(x);
+                return self.upright(x);
             }
             let step =
                 self.conjugate_gradient(&rotations, &residual, &project, 0.0, 1.0, &[], &mut None)?;
@@ -493,10 +493,29 @@ impl Solid {
             // Le résidu plafonne au bruit d'arrondi de l'énergie (de l'ordre de
             // `1e-16 E L²`) : un pas négligeable devant la taille du solide arrête.
             if norm(&step) <= STEP_TOLERANCE * extent {
-                return Ok(x);
+                return self.upright(x);
             }
         }
         Err(DeformableError::NotConverged("équilibre statique"))
+    }
+
+    /// Éléments retournés ou plats aux positions `x`, dans l'ordre. Un écrasement violent
+    /// peut en produire pendant quelques pas : le modèle les redresse, mais la matière
+    /// réelle serait alors hors du domaine de cette loi.
+    pub fn inverted(&self, x: &[DVec3]) -> Result<Vec<usize>, DeformableError> {
+        self.check(x)?;
+        Ok((self.elements.iter().enumerate())
+            .filter(|(_, e)| element::gradient(e, x).determinant() <= 0.0)
+            .map(|(i, _)| i)
+            .collect())
+    }
+
+    /// `x`, sauf si un élément y est retourné : un équilibre de ce genre n'est pas physique.
+    fn upright(&self, x: Vec<DVec3>) -> Result<Vec<DVec3>, DeformableError> {
+        match self.inverted(&x)?.first() {
+            Some(&i) => Err(DeformableError::InvertedElement(i)),
+            None => Ok(x),
+        }
     }
 
     /// État au repos, immobile.

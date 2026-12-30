@@ -767,7 +767,7 @@ Eau enfermée, ajouts :
 | Bois dans une cuve fermée | Archimède | À moins de 15 % ; l'acier reste au fond |
 | Piston lancé | Un joint qui frotte l'arrête | 18, 9 puis 0,3 mm en 1,5 s |
 | Soupape chargée pour 30 kPa sur une chaudière trop chauffée | Pression limitée par son poids | 28,9 kPa au plus, levée de 9 mm ; accepté de 95 à 115 % |
-| Machine à soupapes, 120 s simulées, dont une centaine sans démarreur ; 80 s dans le test | Plus vite que les 4 rad/s du démarreur, par la vapeur seule ; chaudière tenue par son poids | 92 tours en 120 s, 8,9 rad/s au plus à la fin, 66 kPa au plus, rien de cassé ; accepté dès 40 tours en 80 s, 4,8 rad/s et sous 90 kPa. Contrôle de bon fonctionnement, sans référence publiée |
+| Machine à soupapes, 120 s simulées, dont une centaine sans démarreur ; 80 s dans le test | Plus vite que les 4 rad/s du démarreur, par la vapeur seule ; chaudière tenue par son poids | 91 tours en 120 s, 7,8 rad/s au plus à la fin, 66 kPa au plus, rien de cassé ; accepté dès 40 tours en 80 s, 4,8 rad/s et sous 90 kPa. Contrôle de bon fonctionnement, sans référence publiée |
 | Plaque sur le trou entre deux boîtes, 20 kPa dessus ou dessous | Plaquée, ou soulevée | 20,0 kPa tenus ; levée de 1 cm, écart final 2,7 kPa |
 | Cloison retirée puis remise entre deux boîtes | `p V` ajoutés, puis détente dans la place de la plaque | Moins de 0,1 % ; tolérance 2 % |
 | Échange entre deux volumes par un orifice | Débit isentropique ; masse et énergie conservées | 1 % |
@@ -844,6 +844,8 @@ Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pou
 | Aimant et plaque libres | Ils finissent ensemble, quantité de mouvement gardée | `1e-6` |
 | Plaque isolée quand un courant voisin s'arrête | Charge qui y tourne : `∫ J dt = −σ ΔA` | 5 % (mesuré : 0,1 %) |
 | Trois corps libres, un aimant entre deux plaques ou l'inverse | Somme des forces nulle, ils finissent ensemble, élan gardé pendant 100 pas | `1e-9` N ; `1e-3` de l'élan (mesuré : `1e-4`) |
+| Quarante aimants et cubes d'acier en tas, huit départs (essai long) | Tout se calme | Moins de 0,1 m/s après 12 s |
+| Source, résistance et diode ; cellule en court-circuit et à vide | Loi de Shockley résolue par dichotomie | 10⁻⁶ V ; 0,01 A |
 | Aimant calé de biais sur un bloc d'acier | Tenu par son arête, sans traverser | Plus de 20 fois son poids (mesuré : 52) ; 1 mm |
 | Boule d'acier sur un aimant | Tenue par un seul point, sans traverser | Plus de 7 fois son poids au lieu de 5,9 ; 0,5 mm |
 | Barre rouillée de 10 µm sur une batterie de 12 V | Aucun courant ; il passe à 0,3 µm | Exact |

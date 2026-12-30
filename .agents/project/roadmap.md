@@ -59,7 +59,8 @@ Choix et paliers dans l'[ADR 0011](../design/adr/0011-fluid-simulation.md). Ces 
 | E4 Arcs, mémoire du fer, freinage rapide (fait en local, [ADR 0050](../design/adr/0050-arcs-memory-and-fast-braking.md)) | Arc qui dure, acier qui reste aimanté, freinage réduit et portance à grande vitesse, calculs accélérés | Formule de Reitz, quantité de mouvement, longue tige et cube |
 | E5 Plaques isolées et freinage de groupe (fait en local, [ADR 0051](../design/adr/0051-lone-plates-and-group-braking.md)) | Plaque repoussée par un courant qui s'établit, plusieurs corps freinés ensemble, arcs selon le métal, rouille isolante | Charge induite, somme des forces, formule de Reitz |
 | E6 Élan des contacts et fer mieux coupé (fait en local, [ADR 0052](../design/adr/0052-shared-momentum-and-finer-iron.md)) | Séparation payée par le groupe entier, fer coupé sous les bords de l'aimant, aimant calé sur une arête | Aimant image, élan de trois corps libres |
-| E7 Semi-conducteurs (fait en local, [ADR 0054](../design/adr/0054-junctions-and-semiconductors.md)) | Jonctions P-N, DEL rouge et bleue, cellule solaire, scène `diode` | Loi de Shockley contre dichotomie ; ombre |
+| E7 Semi-conducteurs (fait en local, [ADR 0054](../design/adr/0054-junctions-and-semiconductors.md)) | Jonctions P-N, DEL rouge et bleue, cellule solaire, transistors à jonctions et à effet de champ, scènes `diode` et `transistor` | Loi de Shockley contre dichotomie ; ombre |
+| E8 Puces programmables (fait en local, [ADR 0056](../design/adr/0056-programmable-chips.md)) | Microcontrôleur, microprocesseur, mémoires, condensateur, résistance au carbone, scène `puce` | Interpréteur, broches, charge d'un condensateur |
 
 ## Matière transformable
 
@@ -97,6 +98,8 @@ L'ordre se décidera à l'ouverture de chaque chantier, avec un ADR.
 | Son ([ADR 0028](../design/adr/0028-impact-sound.md)) | Chocs, cassures, glissements, appuis qui étouffent, échos et murs qui assourdissent calculés dans le bac à sable ; longue réverbération à décider |
 | Électromagnétisme | Après E4 : vitesse des grands tas, courants de Foucault nés d'un courant variable ; allumage du moteur à combustion interne, réservé au responsable |
 | Relativité ([ADR 0053](../design/adr/0053-gravitation-and-relativity.md), ouverte avant G1 à la demande du responsable) | Restreinte, Schwarzschild, Kerr équatorial et ondes d'une binaire faits, scène `relativite` ; en Optimix, relativité dans l'espace et Newton sur une planète (bascule à coder avec G2) |
+| Radioactivité ([ADR 0055](../design/adr/0055-radioactivity-from-materials.md), demandée par le responsable) | Désintégration, chaleur et écrans des pièces faits, scène `radioactivite` |
+| Neutrons, fission, fusion, plasmas ([ADR 0057](../design/adr/0057-neutron-flux-fission-plasmas.md), demandés par le responsable) | Flux à deux groupes, criticité, rayonnement diffusé, scènes `reacteur`, `fusion`, `plasma` faits ; à essayer à la main |
 | Monde procédural | Système planétaire généré à partir d'une graine, reproductible et stable en simulation, après le jalon G1 ([ADR 0008](../design/adr/0008-procedural-world.md)) |
 | Rendu avancé | Matériaux, éclairage, lancer de rayons |
 | Moteur de jeu | Ressources, gameplay, éditeur |

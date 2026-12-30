@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use engine_core::{DQuat, DVec3, Shape, SimulationError};
 use physics_electromagnetism::{
-    Battery, Bit, Block, Branch, Conductor, Diode, ElectricError, Flow, Inertia, MU_0, Port,
-    Response, Semiconductor, Shock, Slab, bits, body_resistance, consistent, constriction,
-    contact_voltage, entering, field_of, heat_conductance, linkage, shock, solve, solve_junctions,
-    solve_slowly, swept, vector_potential,
+    Battery, Bit, Block, Branch, Channel, Conductor, Diode, ElectricError, Flow, Inertia, MU_0,
+    Port, Response, Semiconductor, Shock, Slab, Transistor, bits, body_resistance, consistent,
+    constriction, contact_voltage, entering, field_of, gain, heat_conductance, injected, linkage,
+    shock, solve, solve_junctions, solve_slowly, swept, vector_potential,
 };
 use physics_fluids::Panels;
 use physics_structures::{Fixing, Material, PartId, Support, Touch};
 
+use super::chip::{self, CELLS, PINS, Pin, Processor};
 use super::magnetism::SPREAD;
 use super::water::Liquid;
 use super::{
@@ -109,12 +110,52 @@ const SWEPT_CELLS: usize = 600;
 const SILICON_HEAT: f64 = 148.0;
 /// Résistance d'une face métallisée sur un semi-conducteur (Ω·m²), soit 1 mΩ·cm².
 const METALLIZED: f64 = 1e-7;
+/// Épaisseur (m) au plus d'une base pour que le courant la traverse : à l'échelle du jeu.
+const BASE: f64 = 0.012;
+/// Isolants d'une grille.
+const INSULATORS: [&str; 3] = ["VERRE", "BOROSILICATE", "SILICE FONDUE"];
+/// Grille : mobilités en surface (m²/(V·s)), capacité d'un oxyde de 20 nm (F/m²), longueur de
+/// canal d'un transistor de puissance (m) et seuil (V). Comme pour la cellule, la plaque posée
+/// est prise aussi mince que dans une vraie puce.
+const ELECTRONS: f64 = 0.06;
+const HOLES: f64 = 0.025;
+const OXIDE: f64 = 1.73e-3;
+const CHANNEL: f64 = 1e-5;
+const THRESHOLD: f64 = 2.0;
+/// Puissance lumineuse (W) sous laquelle une DEL n'éclaire rien.
+const DARK: f64 = 0.01;
+/// Plein soleil (W/m²), et part de la lumière reçue qu'un cristal garde en chaleur ou en
+/// courant.
+const SUNSHINE: f64 = 1000.0;
+const ABSORBED: f64 = 0.9;
+/// Nœuds d'une puce : les broches, puis son `+` et son `−`.
+const CHIP_NODES: usize = PINS + 2;
+const VCC: usize = PINS;
+const GND: usize = PINS + 1;
+/// Distance (m) à une face où un contact est sur la borne d'une puce.
+const FACE: f64 = 0.003;
+/// Alimentation d'une puce (V), comme un circuit CMOS de la série 4000, et sa consommation (Ω).
+const LEAST: f64 = 3.0;
+const MOST: f64 = 16.0;
+const SUPPLY: f64 = 1000.0;
+/// Résistance d'une sortie, et d'une entrée vers le `−` (Ω).
+const DRIVER: f64 = 25.0;
+const LEAKAGE: f64 = 1e6;
+/// Mémoire interne d'un microcontrôleur, en cases.
+const OWN: usize = 256;
+const RAM: &str = "MEMOIRE RAM";
+const FLASH_CHIP: &str = "MEMOIRE FLASH";
+/// Capacité par volume d'un condensateur électrolytique (F/m³), et sa résistance série (Ω).
+const FARADS: f64 = 500.0;
+const SERIES: f64 = 0.1;
 /// Morceaux au plus d'une longue soudure près d'un aimant : les courants y tournent.
 const SEAMS: f64 = 24.0;
 
 /// Une pièce traversée.
 pub(super) struct Bar {
     name: &'static str,
+    /// Une puce ou un condensateur.
+    item: Option<Item>,
     /// Aucun pour une batterie.
     pub(super) metal: Option<Conductor>,
     /// Sa matière dopée, et vrai si elle est de type P.
@@ -158,7 +199,8 @@ impl Bar {
     fn new(object: &Object, pose: (DVec3, DQuat), old: Option<&Self>) -> Option<Self> {
         let material = object.visual.material?;
         let metal = metal(material);
-        if metal.is_none() && material.name != BATTERY {
+        let item = Item::named(material.name);
+        if metal.is_none() && material.name != BATTERY && item.is_none() {
             return None;
         }
         let (low, high) = bounds(&*object.shape, DVec3::ZERO, DQuat::IDENTITY);
@@ -181,6 +223,7 @@ impl Bar {
         Some(Self {
             name: material.name,
             metal,
+            item,
             doped: Semiconductor::doped(material.name),
             axis,
             middle: 0.5 * (low + high),
@@ -324,11 +367,45 @@ impl Bar {
 
     /// Nombre de nœuds : un par contact, ou les deux bornes d'une batterie.
     fn nodes(&self) -> usize {
-        if self.metal.is_some() {
-            self.ports.len()
-        } else {
-            2
+        match self.item {
+            _ if self.metal.is_some() => self.ports.len(),
+            Some(Item::Microcontroller | Item::Microprocessor) => CHIP_NODES,
+            _ => 2,
         }
+    }
+
+    /// Borne d'un boîtier à la place `place` de son repère ; aucune là où il isole. Une
+    /// batterie et un condensateur en ont deux, à leurs bouts. Une puce a son alimentation
+    /// aux bouts et ses broches sur ses deux grands côtés, quatre de chaque.
+    fn terminal(&self, place: DVec3) -> Option<usize> {
+        let at = place - self.middle;
+        let along = at.dot(self.axis);
+        if !matches!(
+            self.item,
+            Some(Item::Microcontroller | Item::Microprocessor)
+        ) {
+            return (along.abs() >= 0.5 * self.length() - POLE).then_some(usize::from(along > 0.0));
+        }
+        if along.abs() >= 0.5 * self.length() - FACE {
+            return Some(if along > 0.0 { VCC } else { GND });
+        }
+        // Le côté : la plus grande des deux autres directions.
+        let others = (DVec3::ONE - self.axis.abs()) * self.size;
+        let across = if others.y >= others.x && others.y >= others.z {
+            DVec3::Y
+        } else if others.x >= others.z {
+            DVec3::X
+        } else {
+            DVec3::Z
+        };
+        let side = at.dot(across);
+        if side.abs() < 0.5 * self.size.dot(across) - FACE {
+            return None;
+        }
+        let rank = ((along / self.length() + 0.5) * 4.0)
+            .floor()
+            .clamp(0.0, 3.0) as usize;
+        Some(rank + if side > 0.0 { 4 } else { 0 })
     }
 }
 
@@ -353,9 +430,15 @@ struct Link {
     current: f64,
     /// Normale dans le monde, du premier vers le second.
     normal: DVec3,
+    /// Vrai si sa jonction borde la base d'un transistor.
+    amplifies: bool,
     /// Tension d'une jonction, du côté P au côté N (V), et sa part du plein soleil.
     volts: f64,
     sun: f64,
+    /// Courant que la lumière des DEL y ferait passer, en A/m².
+    lamp: f64,
+    /// Lumière absorbée par la face N, en W.
+    warmth: f64,
 }
 
 /// Les rangs, dans un contact, du côté P et du côté N, s'il fait une jonction.
@@ -371,6 +454,130 @@ fn junction(bars: &BTreeMap<PartId, Bar>, link: &Link) -> Option<(usize, usize)>
     }
 }
 
+/// Les bases minces : une pièce de silicium prise, par deux faces opposées et proches, entre
+/// deux pièces du type contraire. Rend le rang de ses deux contacts, elle-même et son épaisseur.
+fn bases(bars: &BTreeMap<PartId, Bar>, links: &[Link]) -> Vec<([usize; 2], PartId, f64)> {
+    let silicon = |id: &PartId| {
+        (bars.get(id).and_then(|bar| bar.doped)).is_some_and(|(s, _)| s.name() == "SILICIUM")
+    };
+    // Pour chaque pièce, ses jonctions : rang, normale sortante, et où.
+    let mut faces: BTreeMap<PartId, Vec<(usize, DVec3, DVec3)>> = BTreeMap::new();
+    for (rank, link) in links.iter().enumerate() {
+        if junction(bars, link).is_none() || !link.parts.iter().all(silicon) {
+            continue;
+        }
+        for k in 0..2 {
+            let out = if k == 0 { link.normal } else { -link.normal };
+            let place = bars[&link.parts[k]].world(link.places[k]);
+            (faces.entry(link.parts[k]).or_default()).push((rank, out, place));
+        }
+    }
+    let mut used = BTreeSet::new();
+    let mut found = Vec::new();
+    for (id, faces) in faces {
+        for (i, &(a, normal, place)) in faces.iter().enumerate() {
+            let other = faces[i + 1..].iter().find(|&&(b, out, at)| {
+                !used.contains(&b)
+                    && normal.dot(out) < -0.9
+                    && (place - at).dot(normal).abs() <= BASE
+            });
+            if let Some(&(b, _, at)) = other
+                && !used.contains(&a)
+            {
+                used.extend([a, b]);
+                found.push(([a, b], id, (place - at).dot(normal).abs()));
+            }
+        }
+    }
+    found
+}
+
+/// Un transistor en service : son type, les courants (A) de la base et du
+/// collecteur, et la tension (V) entre collecteur et émetteur.
+pub(super) struct Amplifying {
+    pub(super) npn: bool,
+    /// Tension de la grille d'un transistor à effet de champ, devant sa source (V).
+    pub(super) gate: Option<f64>,
+    pub(super) drive: f64,
+    pub(super) current: f64,
+    pub(super) volts: f64,
+    /// Vrai si les deux jonctions sont passantes : il est fermé autant qu'il peut.
+    saturated: bool,
+}
+
+/// Une pièce qui est un composant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Item {
+    Microcontroller,
+    Microprocessor,
+    Capacitor,
+}
+
+impl Item {
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "MICROCONTROLEUR" => Some(Self::Microcontroller),
+            "MICROPROCESSEUR" => Some(Self::Microprocessor),
+            "CONDENSATEUR" => Some(Self::Capacitor),
+            _ => None,
+        }
+    }
+
+    /// Instructions par seconde.
+    fn clock(self) -> f64 {
+        match self {
+            Self::Microprocessor => 4e6,
+            _ => 1e6,
+        }
+    }
+}
+
+/// L'état d'une puce posée.
+#[derive(Default)]
+struct ChipState {
+    cpu: Processor,
+    powered: bool,
+    burnt: bool,
+    supply: f64,
+    /// Mémoire interne d'un microcontrôleur.
+    own: Vec<f64>,
+}
+
+impl Bar {
+    /// Capacité (F) d'un condensateur, d'après son volume.
+    fn farads(&self) -> f64 {
+        FARADS * self.fill * self.size.x * self.size.y * self.size.z
+    }
+}
+
+/// Une grille : un métal isolé d'une base par une plaque mince.
+struct Gate {
+    body: PartId,
+    metal: PartId,
+    /// Aire (m²) de la base sous l'isolant.
+    area: f64,
+}
+
+/// Ce qui éclaire, en plus du soleil.
+struct Lamp {
+    /// Les pièces qui rayonnent ; aucune pour une flamme.
+    parts: [Option<PartId>; 2],
+    place: DVec3,
+    /// Puissance rayonnée (W) et surface d'où elle part (m²).
+    power: f64,
+    area: f64,
+    light: Light,
+}
+
+/// La couleur d'une source.
+#[derive(Clone, Copy)]
+enum Light {
+    /// Une DEL : des photons de sa largeur de bande.
+    Line(Semiconductor),
+    /// Un corps gris à cette température (K) : métal rouge ou flamme.
+    Warm(f64),
+}
+
 /// Une jonction en service.
 pub(super) struct Working {
     pub(super) parts: [PartId; 2],
@@ -378,6 +585,8 @@ pub(super) struct Working {
     pub(super) volts: f64,
     pub(super) current: f64,
     sun: f64,
+    lamp: f64,
+    amplifies: bool,
 }
 
 /// Une étincelle : où, son énergie (J) et son âge (s).
@@ -593,6 +802,18 @@ struct Dip {
 
 #[derive(Default)]
 pub struct Circuit {
+    chips: BTreeMap<PartId, ChipState>,
+    /// Programme choisi sur chaque microcontrôleur ou flash.
+    programs: BTreeMap<PartId, usize>,
+    memories: BTreeMap<PartId, [Option<PartId>; 2]>,
+    ram: BTreeMap<PartId, Vec<f64>>,
+    /// Tension de chaque condensateur (V).
+    charge: BTreeMap<PartId, f64>,
+    /// Vrai si une puce ou un condensateur a changé : le circuit est à refaire.
+    switched: bool,
+    amplifiers: Vec<Amplifying>,
+    gates: Vec<Gate>,
+    gate_volts: BTreeMap<PartId, [f64; 2]>,
     steps: u64,
     pub(super) bars: BTreeMap<PartId, Bar>,
     links: Vec<Link>,
@@ -620,6 +841,10 @@ pub struct Circuit {
     /// Pas depuis ce calcul, et vrai tant que le courant n'est pas établi.
     since: u32,
     settling: bool,
+    /// Puissance lumineuse (W) de chaque DEL au dernier éclairage.
+    shone: Vec<f64>,
+    /// Vrai si les DEL ont changé depuis : ce qu'elles éclairent est à refaire.
+    glowed: bool,
     /// Courant (A) alors entré par chaque nœud, tant que `coils` est valable.
     entered: Vec<f64>,
     /// Courant fois longueur (A·m, dans le monde) de chaque pièce lors de ce calcul.
@@ -666,6 +891,7 @@ pub struct Circuit {
 #[derive(Clone, Copy)]
 enum Place {
     Battery(PartId),
+    Capacitor(PartId),
     Bar(PartId),
     Link(usize),
     Water,
@@ -897,6 +1123,41 @@ impl Circuit {
                     emf: battery.emf(),
                 });
             }
+            match bar.item {
+                Some(Item::Capacitor) => {
+                    // Euler implicite : `v = v₀ + i Δt / C`, avec sa résistance série.
+                    places.push(Place::Capacitor(id));
+                    branches.push(Branch {
+                        ends: [start, start + 1],
+                        resistance: TIME_STEP / bar.farads() + SERIES,
+                        emf: self.charge.get(&id).copied().unwrap_or(0.0),
+                    });
+                }
+                Some(_) => {
+                    let state = self.chips.get(&id);
+                    let powered = state.filter(|chip| chip.powered);
+                    let mut branch = |from: usize, to: usize, resistance: f64| {
+                        places.push(Place::Bar(id));
+                        branches.push(Branch {
+                            ends: [start + from, start + to],
+                            resistance,
+                            emf: 0.0,
+                        });
+                    };
+                    if !state.is_some_and(|chip| chip.burnt) {
+                        branch(VCC, GND, SUPPLY);
+                    }
+                    // Une sortie tire sa broche vers le `+` ou le `−` ; une entrée presque pas.
+                    for pin in 0..PINS {
+                        match powered.map_or(Pin::Input, |chip| chip.cpu.pins[pin]) {
+                            Pin::High => branch(pin, VCC, DRIVER),
+                            Pin::Low => branch(pin, GND, DRIVER),
+                            Pin::Input => branch(pin, GND, LEAKAGE),
+                        }
+                    }
+                }
+                None => {}
+            }
             let (Some(metal), Some(block)) = (&bar.metal, &bar.block) else {
                 continue;
             };
@@ -956,7 +1217,11 @@ impl Circuit {
                 diodes.push(Diode {
                     branch: branches.len(),
                     reversed: p == 1,
-                    junction: low.junction(&high, link.area, t, link.sun),
+                    junction: {
+                        let mut junction = low.junction(&high, link.area, t, link.sun);
+                        junction.photo += link.lamp * link.area;
+                        junction
+                    },
                     volts: link.volts,
                 });
                 places.push(Place::Link(rank));
@@ -984,7 +1249,11 @@ impl Circuit {
             });
             // Sur un semi-conducteur, la face est métallisée, comme sur une puce : le courant
             // passe par toute son aire, sans s'étrangler.
-            let doped = (link.parts.iter()).any(|id| self.bars[id].doped.is_some());
+            // Une résistance a de même ses deux bouts métallisés.
+            let doped = (link.parts.iter()).any(|id| {
+                let bar = &self.bars[id];
+                bar.doped.is_some() || bar.name == "CARBONE"
+            });
             let resistance = match self.force(link) {
                 _ if doped => METALLIZED / link.area,
                 None => JOINED,
@@ -1007,7 +1276,77 @@ impl Circuit {
                 emf: 0.0,
             });
         }
-        let mut flow = solve_junctions(count, &mut branches, &fed, &mut diodes)?;
+        // Les transistors : deux de ces jonctions autour d'une base mince.
+        let mut transistors = Vec::new();
+        let mut triples = Vec::new();
+        self.links
+            .iter_mut()
+            .for_each(|link| link.amplifies = false);
+        let mut channels = Vec::new();
+        let mut fields = Vec::new();
+        // Les parties reliées : une grille n'a de tension que dans la même que sa source.
+        let islands = if self.gates.is_empty() {
+            Vec::new()
+        } else {
+            solve(count, &branches, &vec![0.0; count])?.islands
+        };
+        for (ranks, base, width) in bases(&self.bars, &self.links) {
+            let diode = ranks.map(|rank| junctions.iter().position(|&(r, _)| r == rank));
+            let [Some(e), Some(c)] = diode else { continue };
+            let saturation = (diodes[e].junction.saturation).min(diodes[c].junction.saturation);
+            // Le gain de chaque côté, pris comme émetteur, selon son dopage et la base.
+            for (d, rank) in [(e, ranks[0]), (c, ranks[1])] {
+                let link = &self.links[rank];
+                let side = &self.bars[&link.parts[usize::from(link.parts[0] == base)]];
+                diodes[d].junction.saturation = saturation / gain(side.name, width);
+                diodes[d].junction.photo = 0.0;
+            }
+            // Le nœud de chacun des deux contacts qui n'est pas sur la base.
+            let outer = ranks.map(|rank| {
+                let link = &mut self.links[rank];
+                link.amplifies = true;
+                let k = usize::from(link.parts[0] == base);
+                first[&link.parts[k]] + link.nodes[k]
+            });
+            let npn = self.bars[&base].doped.is_some_and(|(_, p)| p);
+            let ends = if npn { [outer[1], outer[0]] } else { outer };
+            transistors.push(Transistor {
+                forward: e,
+                backward: c,
+                ends,
+                saturation,
+                current: 0.0,
+            });
+            triples.push((ranks, base, npn));
+            // Une grille isolée sur la base ouvre en plus un canal entre ses deux côtés.
+            let gate = (self.gates.iter()).find(|gate| gate.body == base);
+            let gate = gate.and_then(|gate| Some((first.get(&gate.metal)?, gate.area)));
+            if let Some((&node, area)) = gate
+                && islands.get(node) == islands.get(outer[0])
+            {
+                // Un canal N se forme dans une base P.
+                let p = !npn;
+                let mobility = if p { HOLES } else { ELECTRONS };
+                channels.push(Channel {
+                    gate: node,
+                    ends: outer,
+                    strength: mobility * OXIDE * (area / width.max(1e-3)) / CHANNEL,
+                    threshold: THRESHOLD,
+                    p,
+                    volts: self.gate_volts.get(&base).copied().unwrap_or_default(),
+                    current: 0.0,
+                });
+                fields.push((ranks, base, p));
+            }
+        }
+        let mut flow = solve_junctions(
+            count,
+            &mut branches,
+            &fed,
+            &mut diodes,
+            &mut transistors,
+            &mut channels,
+        )?;
         // La tension d'un arc ne dépend presque pas du courant : `R = U / I`. Si la source ne la
         // fournit pas, le courant baisse à chaque tour, et l'arc s'éteint.
         for _ in 0..if arcs.is_empty() { 0 } else { ARC_TURNS } {
@@ -1026,7 +1365,14 @@ impl Circuit {
             if change < 1e-3 {
                 break;
             }
-            flow = solve_junctions(count, &mut branches, &fed, &mut diodes)?;
+            flow = solve_junctions(
+                count,
+                &mut branches,
+                &fed,
+                &mut diodes,
+                &mut transistors,
+                &mut channels,
+            )?;
         }
         // Un contact trop chargé fond et s'élargit : sa tension redescend.
         for _ in 0..20 {
@@ -1044,7 +1390,14 @@ impl Circuit {
             if worst <= 1.01 {
                 break;
             }
-            flow = solve_junctions(count, &mut branches, &fed, &mut diodes)?;
+            flow = solve_junctions(
+                count,
+                &mut branches,
+                &fed,
+                &mut diodes,
+                &mut transistors,
+                &mut channels,
+            )?;
         }
         // L'eau : chaque électrode lui prend sa part de la tension qui la décompose.
         let dry = branches.len();
@@ -1059,12 +1412,26 @@ impl Circuit {
                     });
                 }
             }
-            flow = solve_junctions(count, &mut branches, &fed, &mut diodes)?;
+            flow = solve_junctions(
+                count,
+                &mut branches,
+                &fed,
+                &mut diodes,
+                &mut transistors,
+                &mut channels,
+            )?;
             for i in dry..branches.len() {
                 branches[i].emf = -SPLITTING * flow.currents[i].signum();
             }
             for _ in 0..4 {
-                flow = solve_junctions(count, &mut branches, &fed, &mut diodes)?;
+                flow = solve_junctions(
+                    count,
+                    &mut branches,
+                    &fed,
+                    &mut diodes,
+                    &mut transistors,
+                    &mut channels,
+                )?;
                 // Une électrode que cette tension arrêterait ne laisse rien passer.
                 let mut stopped = false;
                 for i in dry..branches.len() {
@@ -1079,9 +1446,21 @@ impl Circuit {
             }
         }
         let inner: Vec<bool> = (places.iter())
-            .map(|place| matches!(place, Place::Battery(_) | Place::Bar(_)))
+            .map(|place| {
+                matches!(
+                    place,
+                    Place::Battery(_) | Place::Bar(_) | Place::Capacitor(_)
+                )
+            })
             .collect();
-        let (flow, lead) = self.hold_back(flow, &branches, &inner, &fed, iron)?;
+        // Ce qui traverse les bases, pour le reste du calcul, est un courant imposé.
+        let (flow, lead) = self.hold_back(
+            flow,
+            &branches,
+            &inner,
+            &injected(&fed, &transistors, &channels),
+            iron,
+        )?;
         // Ce que le mouvement seul ferait passer : de quoi freiner sans dépasser.
         self.braking.clear();
         if !pushed.is_empty() {
@@ -1108,6 +1487,7 @@ impl Circuit {
                 self.braking.insert(*id, given.abs());
             }
         }
+        let potentials = flow.potentials.clone();
         let into = entering(count, &branches, &inner, &flow);
         for (id, bar) in &mut self.bars {
             let start = first[id];
@@ -1176,8 +1556,65 @@ impl Circuit {
                         }
                     }
                 }
+                Place::Capacitor(id) => {
+                    let bar = self.bars.get_mut(id).expect("pièce du réseau");
+                    bar.current = current.abs();
+                    bar.power += SERIES * current * current;
+                }
                 Place::Water => self.leak += 0.5 * current.abs(),
             }
+        }
+        // Le courant qui traverse chaque base passe aussi par ses deux contacts.
+        self.amplifiers.clear();
+        self.gate_volts.clear();
+        for (channel, &(_, base, _)) in channels.iter().zip(&fields) {
+            self.gate_volts.insert(base, channel.volts);
+        }
+        let bipolar = (transistors.iter().zip(&triples))
+            .map(|(t, &(ranks, base, npn))| (ranks, base, t.ends, t.current, npn, None));
+        let field = (channels.iter().zip(&fields)).map(|(c, &(ranks, base, p))| {
+            // La tension de la grille devant la source.
+            let [gate, end] = c.volts;
+            let source = if p { end.max(0.0) } else { end.min(0.0) };
+            (ranks, base, c.ends, c.current, !p, Some(gate - source))
+        });
+        for (ranks, base, [from, to], across, npn, gate) in bipolar.chain(field) {
+            let volts = potentials[from] - potentials[to];
+            let collector = ranks[1];
+            // Une base à grille, sans rien d'autre, n'est pas un transistor à jonctions.
+            let idle = gate.is_none()
+                && across.abs() < NOTHING
+                && self.gates.iter().any(|g| g.body == base);
+            let mut drive = 0.0_f64;
+            for rank in ranks {
+                let link = &mut self.links[rank];
+                let k = usize::from(link.parts[0] == base);
+                let node = first[&link.parts[k]] + link.nodes[k];
+                let toward_base = if link.parts[1] == base { 1.0 } else { -1.0 };
+                drive += link.current * toward_base;
+                link.current += across * toward_base * if node == from { 1.0 } else { -1.0 };
+                let through = link.current.abs();
+                for id in link.parts {
+                    let bar = self.bars.get_mut(&id).expect("pièce du réseau");
+                    bar.current = bar.current.max(through);
+                }
+            }
+            for id in self.links[collector].parts {
+                let bar = self.bars.get_mut(&id).expect("pièce du réseau");
+                bar.power += 0.5 * (volts * across).max(0.0);
+            }
+            let link = &self.links[collector];
+            if idle {
+                continue;
+            }
+            self.amplifiers.push(Amplifying {
+                npn,
+                gate,
+                drive: drive.abs(),
+                current: link.current.abs(),
+                volts: volts.abs(),
+                saturated: link.volts > 0.4,
+            });
         }
         Ok(())
     }
@@ -1626,7 +2063,37 @@ impl Circuit {
                 bar.heat - 273.15
             ));
         }
-        let mut working: Vec<Working> = self.junctions().collect();
+        for amplifier in &self.amplifiers {
+            let state = if amplifier.current < NOTHING {
+                "BLOQUE, RIEN NE COMMANDE SA BASE"
+            } else if amplifier.saturated {
+                "SATURE, IL LAISSE TOUT PASSER"
+            } else {
+                "IL AMPLIFIE"
+            };
+            let kind = if amplifier.npn { "NPN" } else { "PNP" };
+            if let Some(gate) = amplifier.gate {
+                let kind = if amplifier.npn { "N" } else { "P" };
+                lines.push(format!(
+                    "TRANSISTOR A EFFET DE CHAMP {kind}: GRILLE {gate:.1} V, {:.1} A SOUS {:.1} V",
+                    amplifier.current, amplifier.volts
+                ));
+                lines.push(if amplifier.current < NOTHING {
+                    "FERME: LA GRILLE N OUVRE PAS LE CANAL".into()
+                } else {
+                    "OUVERT PAR SA GRILLE, QUI NE PREND AUCUN COURANT".into()
+                });
+                continue;
+            }
+            lines.push(format!(
+                "TRANSISTOR {kind}: BASE {:.0} MA, COLLECTEUR {:.1} A SOUS {:.1} V",
+                1e3 * amplifier.drive,
+                amplifier.current,
+                amplifier.volts
+            ));
+            lines.push(state.into());
+        }
+        let mut working: Vec<Working> = self.junctions().filter(|w| !w.amplifies).collect();
         working.sort_by(|a, b| {
             (b.volts * b.current)
                 .abs()
@@ -1637,8 +2104,9 @@ impl Circuit {
             volts,
             current,
             sun,
+            lamp,
             ..
-        } in working.into_iter().take(3)
+        } in working.into_iter().take(7)
         {
             let name = matter.name();
             let power = volts * current;
@@ -1646,6 +2114,11 @@ impl Circuit {
                 format!(
                     "PANNEAU SOLAIRE: FOURNIT {:.1} W ({:.0} A SOUS {volts:.2} V)",
                     -power, -current
+                )
+            } else if current < -NOTHING && (sun > 0.0 || lamp > 0.0) {
+                format!(
+                    "CELLULE {name} ECLAIREE: {:.0} MA SOUS {volts:.2} V",
+                    -1e3 * current
                 )
             } else if current > NOTHING && matter.light() > 0.0 {
                 format!(
@@ -1656,12 +2129,13 @@ impl Circuit {
                 format!("DIODE {name}: PASSANTE, {current:.1} A SOUS {volts:.2} V")
             } else if volts < -0.5 {
                 format!("DIODE {name}: BLOQUEE, {:.1} V A REBOURS", -volts)
-            } else if sun > 0.0 {
+            } else if sun > 0.0 && name == "SILICIUM" {
                 format!("PANNEAU SOLAIRE: A VIDE, {volts:.2} V, FERMEZ LA BOUCLE")
             } else {
                 format!("DIODE {name}: AUCUN COURANT")
             });
         }
+        self.chip_lines(&mut lines);
         if let Some((volts, amps, _)) = self.shocked {
             let effect = match shock(amps) {
                 Shock::Nothing => "RIEN DE SENTI",
@@ -1826,16 +2300,91 @@ impl Circuit {
         [0, 1].map(|k| known.iter().map(|arc| arc[k]).sum::<f64>() / known.len() as f64)
     }
 
+    fn chip_lines(&self, lines: &mut Vec<String>) {
+        let library = chip::library();
+        for (id, bar) in &self.bars {
+            let Some(item) = bar.item else { continue };
+            if item == Item::Capacitor {
+                lines.push(format!(
+                    "CONDENSATEUR {:.0} MF: {:.1} V",
+                    1e3 * bar.farads(),
+                    self.charge.get(id).copied().unwrap_or(0.0)
+                ));
+                continue;
+            }
+            let holder = match item {
+                Item::Microcontroller => Some(*id),
+                _ => self.memories.get(id).and_then(|m| m[0]),
+            };
+            let program = holder.map(|holder| {
+                let rank = self.programs.get(&holder).copied().unwrap_or(0);
+                library.0[rank % library.0.len()].name.as_str()
+            });
+            let state = self.chips.get(id);
+            lines.push(match (state, program) {
+                (Some(chip), _) if chip.burnt => {
+                    format!("{}: GRILLEE, PLUS DE {MOST:.0} V", bar.name)
+                }
+                (_, None) => format!("{}: AUCUN PROGRAMME, ACCOLER UNE FLASH", bar.name),
+                (Some(chip), Some(program)) if chip.powered => format!(
+                    "{}: PROGRAMME {program}, ALIMENTE EN {:.1} V",
+                    bar.name, chip.supply
+                ),
+                (_, Some(program)) => format!(
+                    "{}: PROGRAMME {program}, PAS ALIMENTE ({LEAST:.0} A {MOST:.0} V AUX BOUTS)",
+                    bar.name
+                ),
+            });
+            if let Some(chip) = state.filter(|chip| chip.powered) {
+                let pins: Vec<&str> = (chip.cpu.pins.iter())
+                    .map(|pin| match pin {
+                        Pin::Input => "-",
+                        Pin::Low => "0",
+                        Pin::High => "1",
+                    })
+                    .collect();
+                lines.push(format!("BROCHES 0 A 7: {}", pins.join(" ")));
+                if let Some(shown) = chip.cpu.shown {
+                    lines.push(format!(
+                        "LA PUCE AFFICHE: {}",
+                        (shown * 100.0).round() / 100.0
+                    ));
+                }
+            }
+        }
+        lines.extend(library.1.iter().cloned());
+    }
+
+    /// Les DEL qui éclairent.
+    fn lamps(&self) -> impl Iterator<Item = Lamp> + '_ {
+        self.links.iter().filter_map(|link| {
+            let (p, _) = junction(&self.bars, link)?;
+            let bar = &self.bars[&link.parts[0]];
+            let matter = self.bars[&link.parts[p]].doped?.0;
+            let current = if p == 0 { link.current } else { -link.current };
+            let power = matter.light() * link.volts * current;
+            (power > DARK).then(|| Lamp {
+                parts: link.parts.map(Some),
+                place: bar.world(link.places[0]),
+                power,
+                area: link.area,
+                light: Light::Line(matter),
+            })
+        })
+    }
+
     /// Les jonctions, avec leur tension et leur courant du côté P au côté N.
     pub(super) fn junctions(&self) -> impl Iterator<Item = Working> + '_ {
         self.links.iter().filter_map(|link| {
             let (p, _) = junction(&self.bars, link)?;
             Some(Working {
                 parts: link.parts,
+                amplifies: link.amplifies,
                 matter: self.bars[&link.parts[p]].doped?.0,
                 volts: link.volts,
                 current: if p == 0 { link.current } else { -link.current },
                 sun: link.sun,
+                lamp: link.lamp,
             })
         })
     }
@@ -1897,8 +2446,11 @@ impl Scene {
     pub(super) fn conduct(&mut self) {
         // Une batterie, ou un semi-conducteur que le soleil peut faire débiter.
         let is_battery = |o: &Object| {
-            (o.visual.material)
-                .is_some_and(|m| m.name == BATTERY || Semiconductor::doped(m.name).is_some())
+            (o.visual.material).is_some_and(|m| {
+                m.name == BATTERY
+                    || Item::named(m.name).is_some()
+                    || Semiconductor::doped(m.name).is_some()
+            })
         };
         let near_magnets = self.magnetic.stirred();
         if near_magnets.is_empty() && !self.objects.values().any(is_battery) {
@@ -1909,6 +2461,7 @@ impl Scene {
                     soaked: std::mem::take(&mut self.circuit.soaked),
                     sparks: std::mem::take(&mut self.circuit.sparks),
                     sparked: self.circuit.sparked,
+                    programs: std::mem::take(&mut self.circuit.programs),
                     ..Circuit::default()
                 };
             }
@@ -1918,6 +2471,8 @@ impl Scene {
         self.circuit.since += 1;
         // Une tension née du mouvement change à chaque pas, un courant qui s'établit aussi.
         let moving = !self.circuit.fields.is_empty()
+            || self.circuit.switched
+            || self.circuit.glowed
             || self.circuit.settling
             || self.circuit.emptied()
             || !self.circuit.eddies.is_empty()
@@ -1932,7 +2487,7 @@ impl Scene {
             if rewired && self.circuit.idle() {
                 self.magnetic_pieces();
             }
-            self.sunlight();
+            self.illuminate();
             let fire = &self.fire;
             let surface = |id| fire.as_ref().and_then(|f| f.surface(id)).unwrap_or(AMBIENT);
             let (circuit, slabs) = (&mut self.circuit, &mut self.magnetic.slabs);
@@ -1954,28 +2509,104 @@ impl Scene {
                 self.circuit.carried.clear();
                 self.broken = Some(format!("COURANT: {error}"));
             }
+            let shone: Vec<f64> = self.sources().iter().map(|lamp| lamp.power).collect();
+            let changed = shone.len() != self.circuit.shone.len()
+                || (shone.iter().zip(&self.circuit.shone))
+                    .any(|(a, b)| (a - b).abs() > 0.05 * a.max(*b));
+            self.circuit.glowed = changed;
             self.kindle();
             self.shake();
         }
     }
 
-    /// La part du plein soleil que reçoit chaque jonction : le côté N, mince comme dans une
-    /// cellule, doit regarder le soleil sans rien devant lui.
-    fn sunlight(&mut self) {
+    /// Les DEL allumées, les flammes et les pièces chauffées au rouge.
+    fn sources(&self) -> Vec<Lamp> {
+        let mut sources: Vec<Lamp> = self.circuit.lamps().collect();
+        let Some(fire) = &self.fire else {
+            return sources;
+        };
+        sources.extend(fire.glows().map(|glow| Lamp {
+            parts: [glow.part; 2],
+            place: glow.place,
+            power: glow.power,
+            area: glow.area,
+            light: Light::Warm(glow.temperature),
+        }));
+        sources
+    }
+
+    /// La lumière que reçoit chaque jonction, du soleil et des autres sources : le côté N,
+    /// mince comme dans une cellule, doit les regarder. Sa face est vue en neuf points, pour
+    /// une ombre partielle.
+    fn illuminate(&mut self) {
         let sun = crate::sun::direction();
-        let lit: Vec<(usize, f64)> = (self.circuit.links.iter().enumerate())
+        let lamps = self.sources();
+        let lit: Vec<(usize, f64, f64, f64)> = (self.circuit.links.iter().enumerate())
             .filter_map(|(rank, link)| {
                 let (p, n) = junction(&self.circuit.bars, link)?;
                 let toward_n = if p == 0 { link.normal } else { -link.normal };
-                let facing = toward_n.dot(sun).max(0.0);
                 let top = &self.circuit.bars[&link.parts[n]];
-                let above = top.world(top.middle) + sun * (0.5 * top.size.length() + 1e-3);
-                let shaded = facing == 0.0 || self.aim(above, sun).is_some();
-                Some((rank, if shaded { 0.0 } else { facing }))
+                let center = top.world(DVec3::ZERO);
+                // La face extérieure de la pièce N, et ses deux autres axes.
+                let local = top.pose.1.inverse() * toward_n;
+                let axis = local.abs().max_position();
+                let out = 0.5 * top.size[axis] * local[axis].signum();
+                let face: [DVec3; 9] = std::array::from_fn(|i| {
+                    let mut at = DVec3::ZERO;
+                    at[axis] = out + 1e-4 * local[axis].signum();
+                    at[(axis + 1) % 3] = (i % 3) as f64 / 3.0 - 1.0 / 3.0;
+                    at[(axis + 2) % 3] = (i / 3) as f64 / 3.0 - 1.0 / 3.0;
+                    at[(axis + 1) % 3] *= top.size[(axis + 1) % 3];
+                    at[(axis + 2) % 3] *= top.size[(axis + 2) % 3];
+                    center + top.pose.1 * at
+                });
+                let facing = toward_n.dot(sun).max(0.0);
+                let bright = if facing == 0.0 {
+                    0.0
+                } else {
+                    let clear = face.iter().filter(|eye| self.aim(**eye, sun).is_none());
+                    facing * clear.count() as f64 / 9.0
+                };
+                let low = self.circuit.bars[&link.parts[p]].doped?.0;
+                let high = top.doped?.0;
+                let (mut lamp, mut received) = (0.0, SUNSHINE * bright);
+                let other = |source: &&Lamp| {
+                    !(source.parts.iter().flatten()).any(|part| link.parts.contains(part))
+                };
+                for source in lamps.iter().filter(other) {
+                    for eye in face {
+                        let away = source.place - eye;
+                        let reach = away.length();
+                        let toward = away / reach.max(1e-6);
+                        let facing = toward_n.dot(toward).max(0.0);
+                        let hidden = facing > 0.0
+                            && self.aim(eye, toward).is_some_and(|hit| {
+                                hit.distance < reach
+                                    && hit
+                                        .part
+                                        .is_none_or(|part| !source.parts.contains(&Some(part)))
+                            });
+                        if facing == 0.0 || hidden {
+                            continue;
+                        }
+                        // La source rayonne de tous côtés ; au plus près, toute sa puissance
+                        // passe par sa propre surface.
+                        let spread = 4.0 * std::f64::consts::PI * reach * reach;
+                        let irradiance = source.power * facing / (spread + source.area) / 9.0;
+                        received += irradiance;
+                        lamp += match source.light {
+                            Light::Line(matter) => low.harvest(&high, irradiance, &matter),
+                            Light::Warm(t) => low.glow(&high, irradiance, t),
+                        };
+                    }
+                }
+                Some((rank, bright, lamp, ABSORBED * received * link.area))
             })
             .collect();
-        for (rank, share) in lit {
-            self.circuit.links[rank].sun = share;
+        self.circuit.shone = lamps.iter().map(|lamp| lamp.power).collect();
+        for (rank, sun, lamp, warmth) in lit {
+            let link = &mut self.circuit.links[rank];
+            (link.sun, link.lamp, link.warmth) = (sun, lamp, warmth);
         }
     }
 
@@ -2029,7 +2660,133 @@ impl Scene {
             let current = self.circuit.bars.get(id).map_or(0.0, |bar| bar.current);
             battery.advance(current, TIME_STEP, AMBIENT);
         }
+        self.compute();
         self.warm_up()
+    }
+
+    /// Les mémoires qu'une puce touche : la flash du programme, et la RAM.
+    fn find_memories(
+        &self,
+        bars: &BTreeMap<PartId, Bar>,
+        poses: &BTreeMap<PartId, (DVec3, DQuat)>,
+    ) -> BTreeMap<PartId, [Option<PartId>; 2]> {
+        let mut found = BTreeMap::new();
+        for (&id, bar) in bars {
+            if !matches!(bar.item, Some(Item::Microcontroller | Item::Microprocessor)) {
+                continue;
+            }
+            let Some(&(position, turn)) = poses.get(&id) else {
+                continue;
+            };
+            let touches = (self.structures).touching(
+                &self.simulation,
+                &*self.objects[&id].shape,
+                position,
+                turn,
+            );
+            let mut memories = [None; 2];
+            for touch in touches {
+                let Support::Part(other) = touch.support else {
+                    continue;
+                };
+                let name = (self.objects.get(&other)).and_then(|o| o.visual.material);
+                match name.map(|m| m.name) {
+                    Some(FLASH_CHIP) => memories[0] = Some(other),
+                    Some(RAM) => memories[1] = Some(other),
+                    _ => {}
+                }
+            }
+            found.insert(id, memories);
+        }
+        found
+    }
+
+    /// Fait avancer les puces d'un pas, d'après les tensions du dernier calcul.
+    fn compute(&mut self) {
+        let circuit = &mut self.circuit;
+        circuit.switched = false;
+        let library = chip::library();
+        for (&id, bar) in &circuit.bars {
+            let Some(item) = bar.item else { continue };
+            if item == Item::Capacitor {
+                if let [low, high] = bar.volts[..] {
+                    // Ce qui tombe aux bornes de la résistance série n'est pas chargé.
+                    let held = circuit.charge.entry(id).or_default();
+                    let stored = TIME_STEP / bar.farads();
+                    *held += (high - low - *held) * stored / (stored + SERIES);
+                }
+                // Tant qu'il se charge, le circuit est refait à chaque pas.
+                circuit.switched |= bar.current > NOTHING;
+                continue;
+            }
+            if bar.volts.len() != CHIP_NODES {
+                continue;
+            }
+            let supply = bar.volts[VCC] - bar.volts[GND];
+            let memories = circuit.memories.get(&id).copied().unwrap_or_default();
+            let state = circuit.chips.entry(id).or_default();
+            state.burnt |= supply > MOST;
+            let powered = !state.burnt && supply >= LEAST;
+            let before = (state.powered, state.cpu.pins);
+            state.powered = powered;
+            state.supply = supply;
+            if powered {
+                // Un microprocesseur n'a ni programme ni mémoire à lui.
+                let program = match item {
+                    Item::Microcontroller => Some(id),
+                    _ => memories[0],
+                };
+                let program = program.and_then(|holder| {
+                    let rank = circuit.programs.get(&holder).copied().unwrap_or(0);
+                    library.0.get(rank % library.0.len())
+                });
+                let volts = std::array::from_fn(|pin| bar.volts[pin] - bar.volts[GND]);
+                let memory: &mut [f64] = match memories[1] {
+                    Some(ram) => {
+                        let cells = circuit.ram.entry(ram).or_default();
+                        cells.resize(CELLS, 0.0);
+                        cells
+                    }
+                    None if item == Item::Microcontroller => {
+                        state.own.resize(OWN, 0.0);
+                        &mut state.own
+                    }
+                    None => &mut [],
+                };
+                if let Some(program) = program {
+                    let clock = item.clock();
+                    (state.cpu).run(program, TIME_STEP, clock, supply, volts, memory);
+                }
+            } else {
+                // Sans courant, le processeur repart de zéro et la RAM s'efface.
+                state.cpu = Processor::default();
+                state.own.clear();
+                if let Some(ram) = memories[1] {
+                    circuit.ram.remove(&ram);
+                }
+            }
+            circuit.switched |= before != (state.powered, state.cpu.pins);
+        }
+    }
+
+    /// Change le programme d'une puce ou d'une flash ; rien pour une autre pièce.
+    pub(super) fn next_program(&mut self, id: PartId) -> Option<&'static str> {
+        let name = self.objects.get(&id)?.visual.material?.name;
+        if name != FLASH_CHIP && Item::named(name) != Some(Item::Microcontroller) {
+            return None;
+        }
+        let rank = self.circuit.programs.entry(id).or_default();
+        *rank = (*rank + 1) % chip::library().0.len();
+        // Les puces qui lisent ce programme repartent du début ; une grillée le reste.
+        let circuit = &mut self.circuit;
+        for (&chip, state) in &mut circuit.chips {
+            let flash = circuit.memories.get(&chip).and_then(|found| found[0]);
+            if chip == id || flash == Some(id) {
+                state.cpu = Processor::default();
+            }
+        }
+        self.circuit.switched = true;
+        Some("PROGRAMME SUIVANT   (U ENCORE: LE SUIVANT)")
     }
 
     /// Une étincelle allume la nappe de combustible toute proche : il suffit de 0,2 mJ.
@@ -2251,7 +3008,15 @@ impl Scene {
     pub(super) fn conductors(&self) -> BTreeMap<PartId, (DVec3, DQuat)> {
         (self.objects.iter())
             .filter(|(_, o)| {
-                let conducts = |m: &Material| metal(m).is_some() || m.name == BATTERY;
+                // Les isolants de grille comptent aussi : les déplacer change le circuit.
+                let conducts = |m: &Material| {
+                    metal(m).is_some()
+                        || m.name == BATTERY
+                        || INSULATORS.contains(&m.name)
+                        || Item::named(m.name).is_some()
+                        || m.name == RAM
+                        || m.name == FLASH_CHIP
+                };
                 o.visual.material.is_some_and(conducts)
             })
             .filter_map(|(&id, _)| Some((id, self.placed(id)?)))
@@ -2267,6 +3032,59 @@ impl Scene {
                     position.distance(*x) > MOVED || turn.angle_between(*q) > MOVED
                 })
             })
+    }
+
+    /// Les grilles : sur une base, une plaque isolante mince, et de l'autre côté un métal.
+    fn find_gates(
+        &self,
+        bars: &BTreeMap<PartId, Bar>,
+        links: &[Link],
+        poses: &BTreeMap<PartId, (DVec3, DQuat)>,
+    ) -> Vec<Gate> {
+        let insulates = |id: &PartId| {
+            (self.objects.get(id).and_then(|o| o.visual.material))
+                .is_some_and(|m| INSULATORS.contains(&m.name))
+        };
+        let touching = |id: PartId| {
+            let (position, turn) = poses[&id];
+            (self.structures).touching(&self.simulation, &*self.objects[&id].shape, position, turn)
+        };
+        let mut gates = Vec::new();
+        for (_, body, _) in bases(bars, links) {
+            for under in touching(body) {
+                let Support::Part(plate) = under.support else {
+                    continue;
+                };
+                if !insulates(&plate) || !poses.contains_key(&plate) {
+                    continue;
+                }
+                let [.., normal] = under.axes();
+                // Le métal d'en face : un autre contact de la plaque, à peine plus loin.
+                let metal = (touching(plate).into_iter()).find_map(|over| {
+                    let Support::Part(metal) = over.support else {
+                        return None;
+                    };
+                    let bar = bars.get(&metal)?;
+                    let across = (over.center() - under.center()).dot(normal).abs();
+                    (metal != body
+                        && bar.doped.is_none()
+                        && bar.metal.is_some()
+                        // Sans aucun contact, elle n'a pas de tension dans le circuit.
+                        && !bar.ports.is_empty()
+                        && (1e-4..=BASE).contains(&across))
+                    .then_some(metal)
+                });
+                if let Some(metal) = metal {
+                    gates.push(Gate {
+                        body,
+                        metal,
+                        area: under.area(),
+                    });
+                    break;
+                }
+            }
+        }
+        gates
     }
 
     /// Une pièce traversée, à la place `pose`.
@@ -2384,13 +3202,18 @@ impl Scene {
                     _ => Hold::Resting(9.81 * lightest),
                 };
                 let places = pair.map(|bar| bar.local(touch.center()));
-                // Le boîtier d'une batterie isole, sauf à ses deux bouts.
-                let insulated = pair.iter().zip(places).any(|(bar, place)| {
-                    bar.metal.is_none() && place.dot(bar.axis).abs() < 0.5 * bar.length() - POLE
+                // Un boîtier isole, sauf à ses bornes.
+                let terminals = [0, 1].map(|k| {
+                    if pair[k].metal.is_some() {
+                        Some(0)
+                    } else {
+                        pair[k].terminal(places[k])
+                    }
                 });
-                if insulated {
+                let [Some(first_terminal), Some(second_terminal)] = terminals else {
                     continue;
-                }
+                };
+                let terminals = [first_terminal, second_terminal];
                 if let Some(bar) = new {
                     bars.insert(other, bar);
                     reached.push(other);
@@ -2425,7 +3248,7 @@ impl Scene {
                             bar.ports.push(bar.port(center, [u, v, out], half));
                             bar.ports.len() - 1
                         } else {
-                            usize::from(places[k].dot(bar.axis) > 0.0)
+                            terminals[k]
                         };
                     }
                     // Toujours dans le même ordre, pour retrouver l'ancien contact.
@@ -2451,10 +3274,15 @@ impl Scene {
                         normal: if other < id { -normal } else { normal },
                         volts: wider.map_or(0.0, |link| link.volts),
                         sun: 0.0,
+                        lamp: 0.0,
+                        warmth: 0.0,
+                        amplifies: false,
                     });
                 }
             }
         }
+        self.circuit.gates = self.find_gates(&bars, &links, &poses);
+        self.circuit.memories = self.find_memories(&bars, &poses);
         let circuit = &mut self.circuit;
         // Ce qui ne se touche plus et portait un courant.
         let mut arcs: Vec<Link> = Vec::new();
@@ -2502,7 +3330,7 @@ impl Scene {
         }
         links.append(&mut arcs);
         circuit.batteries.retain(|id, _| bars.contains_key(id));
-        for (&id, bar) in bars.iter().filter(|(_, bar)| bar.metal.is_none()) {
+        for (&id, bar) in bars.iter().filter(|(_, bar)| bar.name == BATTERY) {
             if !circuit.batteries.contains_key(&id)
                 && let Ok(battery) = Battery::new(bar.length(), bar.section(), bar.mass, AMBIENT)
             {
@@ -2577,6 +3405,23 @@ impl Scene {
             let heat = passed * (hot - cold);
             fire.draw(parts[0], heat);
             fire.draw(parts[1], -heat);
+        }
+        // La lumière absorbée chauffe la face d'une cellule, moins ce qu'elle rend en courant.
+        let warmed: Vec<(PartId, f64)> = (self.circuit.links.iter())
+            .filter(|link| link.warmth > DARK)
+            .filter_map(|link| {
+                let (p, n) = junction(&self.circuit.bars, link)?;
+                let forward = if p == 0 { link.current } else { -link.current };
+                let given = (-link.volts * forward).max(0.0);
+                Some((link.parts[n], (link.warmth - given).max(0.0)))
+            })
+            .collect();
+        for (id, heat) in warmed {
+            if self.follow_heat(id)
+                && let Some(fire) = &mut self.fire
+            {
+                fire.draw(id, -heat * hasty);
+            }
         }
         let mut gone = Vec::new();
         let hot: Vec<PartId> = (self.circuit.bars.iter())
@@ -2676,6 +3521,66 @@ pub fn pieces() -> Result<Vec<super::Spawn>, SimulationError> {
     .collect()
 }
 
+/// La scène `transistor` : une DEL bleue commandée par la base d'un transistor, une rouge par la
+/// grille d'un transistor à effet de champ.
+pub fn transistor_pieces() -> Result<Vec<super::Spawn>, SimulationError> {
+    [
+        (BATTERY, [0.0, -1.2, 0.1], [0.25, 0.17, 0.20]),
+        ("CUIVRE", [-0.1405, -0.75, 0.015], [0.03, 1.07, 0.03]),
+        ("CUIVRE", [0.1405, -0.75, 0.015], [0.03, 1.07, 0.03]),
+        // Du rail `+` (à droite) au rail `−` : la DEL, puis le transistor N, P mince, N.
+        ("INGAN P", [0.1105, -0.6, 0.015], [0.03, 0.03, 0.03]),
+        ("INGAN N", [0.0805, -0.6, 0.015], [0.03, 0.03, 0.03]),
+        ("SILICIUM N", [0.0205, -0.6, 0.015], [0.09, 0.03, 0.03]),
+        ("SILICIUM P", [-0.0295, -0.585, 0.015], [0.01, 0.06, 0.03]),
+        ("SILICIUM N", [-0.08, -0.6, 0.015], [0.091, 0.03, 0.03]),
+        // La commande de la base : une patte, l'interrupteur à retirer, et une fine barre de
+        // silicium qui ne laisse passer qu'un petit courant.
+        ("CUIVRE", [-0.0145, -0.54, 0.015], [0.04, 0.03, 0.03]),
+        ("CUIVRE", [0.0205, -0.54, 0.015], [0.03, 0.03, 0.03]),
+        ("SILICIUM N", [0.0805, -0.54, 0.0025], [0.09, 0.005, 0.005]),
+        // À effet de champ, avec une DEL rouge : la même base, et sur son bout une plaque de
+        // silice puis la grille, reliée au `+` par un autre interrupteur.
+        ("ALINGAP P", [0.1105, -0.85, 0.015], [0.03, 0.03, 0.03]),
+        ("ALINGAP N", [0.0805, -0.85, 0.015], [0.03, 0.03, 0.03]),
+        ("SILICIUM N", [0.0205, -0.85, 0.015], [0.09, 0.03, 0.03]),
+        ("SILICIUM P", [-0.0295, -0.865, 0.015], [0.01, 0.06, 0.03]),
+        ("SILICIUM N", [-0.08, -0.85, 0.015], [0.091, 0.03, 0.03]),
+        (
+            "SILICE FONDUE",
+            [-0.0295, -0.8975, 0.015],
+            [0.01, 0.005, 0.03],
+        ),
+        ("CUIVRE", [-0.0145, -0.915, 0.015], [0.04, 0.03, 0.03]),
+        ("CUIVRE", [0.0205, -0.915, 0.015], [0.03, 0.03, 0.03]),
+        ("CUIVRE", [0.0805, -0.915, 0.015], [0.09, 0.03, 0.03]),
+    ]
+    .into_iter()
+    .map(|(name, center, size)| block(name, center, size))
+    .collect()
+}
+
+/// La scène `puce` : un microcontrôleur alimenté par ses deux bouts, une DEL sur la broche 0
+/// et une sur la broche 4, et un bloc de cuivre qui met la broche 3 au `+`.
+pub fn chip_pieces() -> Result<Vec<super::Spawn>, SimulationError> {
+    [
+        (BATTERY, [0.0, -1.2, 0.1], [0.25, 0.17, 0.20]),
+        ("CUIVRE", [-0.1405, -0.75, 0.015], [0.03, 1.07, 0.03]),
+        ("CUIVRE", [0.1405, -0.75, 0.015], [0.03, 1.07, 0.03]),
+        ("MICROCONTROLEUR", [0.0, -0.6, 0.015], [0.251, 0.06, 0.03]),
+        // Chaque DEL : le côté P sur la broche, le côté N plus loin, jusqu'au rail `−`.
+        ("INGAN P", [-0.0805, -0.645, 0.015], [0.03, 0.03, 0.03]),
+        ("INGAN N", [-0.0955, -0.675, 0.015], [0.06, 0.03, 0.03]),
+        ("ALINGAP P", [-0.0805, -0.555, 0.015], [0.03, 0.03, 0.03]),
+        ("ALINGAP N", [-0.0955, -0.525, 0.015], [0.06, 0.03, 0.03]),
+        // Le bouton : du rail `+` à la broche 3.
+        ("CUIVRE", [0.0955, -0.645, 0.015], [0.06, 0.03, 0.03]),
+    ]
+    .into_iter()
+    .map(|(name, center, size)| block(name, center, size))
+    .collect()
+}
+
 /// La scène `diode` : une DEL bleue et une rouge, chacune avec une barre de silicium qui limite
 /// son courant, une diode montée à l'envers, et à côté une cellule au soleil.
 pub fn junction_pieces() -> Result<Vec<super::Spawn>, SimulationError> {
@@ -2711,10 +3616,266 @@ pub fn junction_pieces() -> Result<Vec<super::Spawn>, SimulationError> {
         .collect()
 }
 
+/// Scène `solaire` : cinq cellules en série allument une DEL rouge, dont la lumière fait
+/// débiter un capteur au silicium que le soleil ne voit pas.
+pub fn solar_pieces() -> Result<Vec<super::Spawn>, SimulationError> {
+    const Y: f64 = -0.6;
+    let mut list = Vec::new();
+    for k in 0..6 {
+        let x = -0.4 + 0.2 * f64::from(k);
+        if k < 5 {
+            list.push(("CUIVRE", [x - 0.015, Y, 0.005], [0.15, 0.15, 0.01]));
+            list.push(("SILICIUM P", [x, Y, 0.015], [0.12, 0.12, 0.01]));
+            list.push(("SILICIUM N", [x, Y, 0.025], [0.12, 0.12, 0.01]));
+        } else {
+            list.push(("CUIVRE", [x - 0.07, Y, 0.005], [0.04, 0.15, 0.01]));
+        }
+        if k > 0 {
+            // Du dessus de la cellule d'avant à la semelle de celle-ci, par un plot.
+            list.push(("CUIVRE", [x - 0.08, Y, 0.02], [0.02, 0.03, 0.02]));
+            list.push(("CUIVRE", [x - 0.125, Y, 0.0375], [0.11, 0.03, 0.015]));
+        }
+    }
+    // La DEL, entre les deux bouts de la série, et le capteur devant elle, en court-circuit.
+    let (led, eye) = (Y - 0.255, Y - 0.36);
+    list.extend([
+        ("CUIVRE", [-0.475, Y - 0.175, 0.005], [0.03, 0.20, 0.01]),
+        ("CUIVRE", [0.53, Y - 0.175, 0.005], [0.03, 0.20, 0.01]),
+        ("ALINGAP P", [-0.445, led, 0.005], [0.03, 0.03, 0.01]),
+        ("ALINGAP N", [-0.415, led, 0.005], [0.03, 0.03, 0.01]),
+        ("CUIVRE", [0.0575, led, 0.005], [0.915, 0.03, 0.01]),
+        ("SILICIUM N", [-0.43, eye, 0.015], [0.08, 0.01, 0.03]),
+        ("SILICIUM P", [-0.43, eye - 0.01, 0.015], [0.06, 0.01, 0.03]),
+        ("CUIVRE", [-0.415, eye - 0.02, 0.015], [0.10, 0.01, 0.03]),
+        ("CUIVRE", [-0.38, eye - 0.005, 0.015], [0.02, 0.02, 0.03]),
+    ]);
+    list.into_iter()
+        .map(|(name, center, size)| block(name, center, size))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scene::Kind;
+
+    /// Les cinq cellules allument la DEL, qui fait débiter le capteur ; une planche sur une
+    /// cellule éteint la DEL, et le capteur avec elle.
+    #[test]
+    fn cells_in_series_light_a_led_that_a_sensor_sees() {
+        let mut scene = Scene::new(Kind::Solar).unwrap();
+        run(&mut scene, 0.5);
+        let read = |scene: &Scene| {
+            let lit = (scene.circuit.junctions()).find(|w| w.matter.name() == "DEL ROUGE");
+            let sensor = (scene.circuit.junctions())
+                .find(|w| w.lamp > 0.0 && w.matter.name() == "SILICIUM" && w.sun == 0.0);
+            (
+                lit.map_or(0.0, |w| w.current),
+                sensor.map_or(0.0, |w| -w.current),
+            )
+        };
+        let (led, sensor) = read(&scene);
+        println!("{}", scene.circuit.lines().join("\n"));
+        assert!(led > 1.0, "{led} A dans la DEL");
+        assert!((0.002..0.1).contains(&sensor), "{sensor} A au capteur");
+        assert!(
+            scene.circuit.lines().join("\n").contains("ECLAIREE"),
+            "capteur"
+        );
+        // Une planche juste au soleil de la troisième cellule.
+        let shade = crate::sun::direction() * 0.5 + DVec3::new(0.0, -0.6, 0.03);
+        put(&mut scene, "PIN", shade.to_array(), [0.30, 0.30, 0.02]);
+        run(&mut scene, 1.0);
+        let (led, sensor) = read(&scene);
+        assert!(led < 0.01 && sensor < 1e-4, "{led} A, {sensor} A");
+    }
+
+    /// Une planche sur un bord d'une cellule n'en cache qu'une partie ; au soleil, la cellule
+    /// chauffe.
+    #[test]
+    fn a_cell_is_partly_shaded_and_warms_in_the_sun() {
+        let mut scene = Scene::new(Kind::Solar).unwrap();
+        run(&mut scene, 0.5);
+        let suns =
+            |scene: &Scene| -> Vec<f64> { (scene.circuit.junctions()).map(|w| w.sun).collect() };
+        let before = suns(&scene);
+        let shade = crate::sun::direction() * 0.5 + DVec3::new(0.0, -0.51, 0.03);
+        put(&mut scene, "PIN", shade.to_array(), [0.30, 0.10, 0.02]);
+        run(&mut scene, 20.0);
+        let after = suns(&scene);
+        let partly = (before.iter().zip(&after)).any(|(a, b)| *b > 0.0 && *b < 0.9 * a);
+        assert!(partly, "{before:?} {after:?}");
+        let warmest = (scene.circuit.junctions())
+            .flat_map(|w| w.parts)
+            .filter_map(|id| scene.fire.as_ref()?.surface(id))
+            .fold(0.0, f64::max);
+        assert!((303.0..343.0).contains(&warmest), "{warmest} K");
+    }
+
+    /// Une barre de métal au rouge donne du courant à une cellule qui la regarde.
+    #[test]
+    fn a_red_hot_bar_lights_a_cell() {
+        let mut scene = Scene::new(Kind::Circuit).unwrap();
+        run(&mut scene, 8.0);
+        let fire = scene.fire.as_ref().expect("la barre chauffe");
+        let glow = (fire.glows())
+            .max_by(|a, b| a.power.total_cmp(&b.power))
+            .expect("au rouge");
+        println!("{} K, {} W", glow.temperature, glow.power);
+        // Une cellule debout, côté N vers la barre, loin du circuit.
+        let at = glow.place + DVec3::new(0.0, 0.0, 0.25);
+        put(&mut scene, "SILICIUM N", at.to_array(), [0.2, 0.2, 0.01]);
+        let back = at + DVec3::new(0.0, 0.0, 0.01);
+        put(&mut scene, "SILICIUM P", back.to_array(), [0.2, 0.2, 0.01]);
+        run(&mut scene, 0.3);
+        let lamp = (scene.circuit.junctions())
+            .map(|w| w.lamp)
+            .fold(0.0, f64::max);
+        assert!(lamp > 0.0, "{lamp}");
+    }
+
+    /// Courant (A) dans la DEL bleue (broche 0) et dans la rouge (broche 4).
+    fn leds(scene: &Scene) -> [f64; 2] {
+        ["DEL BLEUE", "DEL ROUGE"].map(|name| {
+            (scene.circuit.junctions())
+                .filter(|w| w.matter.name() == name)
+                .map(|w| w.current)
+                .sum()
+        })
+    }
+
+    #[test]
+    fn a_chip_runs_its_program_and_drives_its_pins() {
+        let mut scene = Scene::new(Kind::Chip).unwrap();
+        // Le clignotant : une DEL, puis l'autre, une demi-seconde chacune.
+        run(&mut scene, 0.25);
+        let [blue, red] = leds(&scene);
+        println!("{}", scene.circuit.lines().join("\n"));
+        assert!(blue > 0.1 && red < 1e-3, "{blue} A, {red} A");
+        run(&mut scene, 0.5);
+        let [blue, red] = leds(&scene);
+        assert!(blue < 1e-3 && red > 0.1, "{blue} A, {red} A");
+        // Au programme suivant, le bouton choisit la DEL.
+        let chip = find(&scene, "MICROCONTROLEUR")[0];
+        assert!(scene.circuit.programs.is_empty());
+        scene.drive(chip);
+        run(&mut scene, 0.3);
+        let [blue, red] = leds(&scene);
+        assert!(blue > 0.1 && red < 1e-3, "appuyé : {blue} A, {red} A");
+        let button = (find(&scene, "CUIVRE").into_iter())
+            .find(|&id| (scene.placed(id).unwrap().0.x - 0.0955).abs() < 0.005)
+            .expect("bouton");
+        scene.remove_part(button).unwrap();
+        run(&mut scene, 0.3);
+        let [blue, red] = leds(&scene);
+        assert!(blue < 1e-3 && red > 0.1, "relâché : {blue} A, {red} A");
+    }
+
+    #[test]
+    fn a_processor_needs_its_memory_chips() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        let rail = [0.03, 1.07, 0.03];
+        put(&mut scene, BATTERY, [0.0, -1.2, 0.1], [0.25, 0.17, 0.20]);
+        put(&mut scene, "CUIVRE", [-0.1405, -0.75, 0.015], rail);
+        put(&mut scene, "CUIVRE", [0.1405, -0.75, 0.015], rail);
+        let chip = [0.251, 0.06, 0.03];
+        put(&mut scene, "MICROPROCESSEUR", [0.0, -0.6, 0.015], chip);
+        run(&mut scene, 0.2);
+        let lines = scene.circuit.lines().join("\n");
+        assert!(lines.contains("AUCUN PROGRAMME"), "{lines}");
+        // La flash posée dessus donne le programme ; le compteur est le troisième.
+        let flash = put(
+            &mut scene,
+            FLASH_CHIP,
+            [0.0, -0.6, 0.04],
+            [0.06, 0.06, 0.02],
+        );
+        scene.drive(flash);
+        scene.drive(flash);
+        run(&mut scene, 1.5);
+        let lines = scene.circuit.lines().join("\n");
+        assert!(lines.contains("PROGRAMME COMPTEUR"), "{lines}");
+        assert!(lines.contains("LA PUCE AFFICHE: 2"), "{lines}");
+    }
+
+    #[test]
+    fn a_capacitor_charges_through_a_resistor() {
+        let mut scene = Scene::new(Kind::Wall).unwrap();
+        let rail = [0.03, 1.07, 0.03];
+        put(&mut scene, BATTERY, [0.0, -1.2, 0.1], [0.25, 0.17, 0.20]);
+        put(&mut scene, "CUIVRE", [-0.1405, -0.75, 0.015], rail);
+        put(&mut scene, "CUIVRE", [0.1405, -0.75, 0.015], rail);
+        let size = [0.06, 0.03, 0.03];
+        let condenser = put(&mut scene, "CONDENSATEUR", [-0.0955, -0.6, 0.015], size);
+        let size = [0.191, 0.03, 0.03];
+        put(&mut scene, "CARBONE", [0.03, -0.6, 0.015], size);
+        // `τ = R C`, avec 0,1 Ω·m et 500 F/m³.
+        let tau = 0.1 * 0.191 / 9e-4 * 500.0 * 0.06 * 9e-4;
+        run(&mut scene, tau);
+        let volts = scene.circuit.charge[&condenser].abs();
+        let expected = 12.7 * (1.0 - (-1.0_f64).exp());
+        assert!(
+            (volts - expected).abs() < 0.3,
+            "{volts} au lieu de {expected}"
+        );
+        run(&mut scene, 5.0 * tau);
+        let volts = scene.circuit.charge[&condenser].abs();
+        assert!((volts - 12.7).abs() < 0.2, "{volts}");
+    }
+
+    #[test]
+    fn a_small_current_in_the_base_drives_a_large_one() {
+        let mut scene = Scene::new(Kind::Transistor).unwrap();
+        run(&mut scene, 3.0);
+        let lines = scene.circuit.lines();
+        println!("{}", lines.join("\n"));
+        let [amplifier, field] = &scene.circuit.amplifiers[..] else {
+            panic!("deux transistors");
+        };
+        // La grille ouvre le canal sans prendre de courant.
+        let gate = field.gate.expect("effet de champ");
+        assert!(
+            gate > 4.0 && field.current > 2.0,
+            "{gate} V, {} A",
+            field.current
+        );
+        assert!(field.drive < 1e-3, "{}", field.drive);
+        assert!(
+            amplifier.npn && amplifier.current > 3.0,
+            "{}",
+            amplifier.current
+        );
+        assert!(
+            amplifier.drive < 0.1 * amplifier.current,
+            "{}",
+            amplifier.drive
+        );
+        let lit = |scene: &Scene, name: &str| {
+            (scene.circuit.junctions())
+                .filter(|w| w.matter.name() == name)
+                .map(|w| w.current)
+                .sum::<f64>()
+        };
+        let (blue, red) = (lit(&scene, "DEL BLEUE"), lit(&scene, "DEL ROUGE"));
+        assert!(blue > 3.0 && red > 2.0, "{blue} A, {red} A");
+        // Retirer l'interrupteur : plus rien à la base, la DEL s'éteint.
+        let remove = |scene: &mut Scene, y: f64| {
+            let switch = (find(scene, "CUIVRE").into_iter())
+                .find(|&id| {
+                    let at = scene.placed(id).unwrap().0;
+                    (at - DVec3::new(0.0205, y, 0.015)).length() < 0.005
+                })
+                .expect("interrupteur");
+            scene.remove_part(switch).unwrap();
+            run(scene, 1.0);
+        };
+        remove(&mut scene, -0.54);
+        assert!(lit(&scene, "DEL BLEUE") < 1e-3);
+        assert!(lit(&scene, "DEL ROUGE") > 2.0);
+        remove(&mut scene, -0.915);
+        let red = lit(&scene, "DEL ROUGE");
+        assert!(red < 1e-3, "{red}");
+    }
 
     #[test]
     fn junctions_light_block_and_generate() {

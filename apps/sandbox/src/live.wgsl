@@ -138,8 +138,10 @@ fn see(eye: vec3<f32>, look: vec3<f32>) -> Seen {
             seen.first = hit.t;
             seen.first_body = seen.body;
         }
+        // Film d'air en réflexion surtout : le trajet repart sans voir le support.
+        let mirrored = filmed(hit) && mirror(cosine, inside, 1.0, 0.0) >= 0.5;
         var beyond = 1.0;
-        if hit.beyond != NOTHING {
+        if hit.beyond != NOTHING && !mirrored {
             let found = bodies[hit.beyond];
             if found.kind.x == MATTE {
                 seen.tint *= found.second.xyz;
@@ -235,7 +237,9 @@ fn radiance_together(eye: vec3<f32>, look: vec3<f32>) -> vec3<f32> {
         let cosine = clamp(-dot(direction, normal), 0.0, 1.0);
         counted = 0.0;
         var kept = vec3<f32>(1.0);
-        if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == MATTE {
+        if filmed(hit) && uniform_draw() < mirror(cosine, inside, 1.0, 0.0) {
+            direction = normalize(reflect(direction, normal));
+        } else if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == MATTE {
             kept = bodies[hit.beyond].second.xyz;
             let sun = toward_sun();
             let slope = dot(normal, sun);
@@ -243,11 +247,12 @@ fn radiance_together(eye: vec3<f32>, look: vec3<f32>) -> vec3<f32> {
                 lit += carried * params.sun_light.xyz * solid * kept * slope / PI;
             }
             counted = 1.0;
-            let z = 2.0 * uniform_draw() - 1.0;
-            let angle = 2.0 * PI * uniform_draw();
-            let r = sqrt(max(1.0 - z * z, 0.0));
-            let out = normal + vec3<f32>(r * cos(angle), r * sin(angle), z);
-            direction = select(normal, normalize(out), dot(out, out) > 1e-8);
+            direction = lambert(normal);
+            if filmed(hit) {
+                let film = through_film(direction, normal, inside, bodies[hit.beyond].second.xyz);
+                kept *= film.kept;
+                direction = film.direction;
+            }
         } else if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == METAL {
             let metal = bodies[hit.beyond];
             if metal.finish.x > 0.0 {

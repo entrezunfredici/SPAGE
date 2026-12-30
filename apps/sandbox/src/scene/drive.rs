@@ -318,6 +318,10 @@ impl Scene {
 
     /// Voir [`Self::motor`].
     pub(super) fn drive(&mut self, id: PartId) -> &'static str {
+        // Sur une puce, la même touche change de programme.
+        if let Some(message) = self.next_program(id) {
+            return message;
+        }
         let whole = self.structures.whole(id);
         if let Some(rank) = (self.drives.motors.iter()).position(|m| whole.contains(&m.part)) {
             let motor = &mut self.drives.motors[rank];

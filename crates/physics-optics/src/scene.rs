@@ -86,12 +86,14 @@ struct Body {
     surface: Surface,
     orientation: DQuat,
     temperature: f64,
+    /// Film d'air entre ce corps et les corps opaques qu'il touche.
+    film: bool,
 }
 
 /// Corps plongés dans un milieu ambiant transparent et sans absorption.
 ///
 /// Deux corps qui se recouvrent : le premier ajouté l'emporte. Deux corps en
-/// contact sont collés optiquement (pas de film d'air entre eux).
+/// contact sont collés optiquement, sauf film d'air ([`Scene::set_air_film`]).
 #[derive(Debug, Clone)]
 pub struct Scene {
     ambient: f64,
@@ -272,6 +274,7 @@ impl Scene {
             surface,
             orientation,
             temperature: 0.0,
+            film: false,
         });
         self.pieces
             .extend(pieces.into_iter().map(|piece| (body, piece)));
@@ -289,6 +292,22 @@ impl Scene {
             .ok_or(OpticsError::InvalidInput("corps inconnu"))?
             .temperature = temperature;
         Ok(())
+    }
+
+    /// Garde un film d'air entre ce corps transparent et les corps opaques qu'il
+    /// touche : un solide posé ne colle pas à son support, un liquide si. Sans
+    /// interférences : le film est bien plus épais qu'une longueur d'onde.
+    pub fn set_air_film(&mut self, body: usize) -> Result<(), OpticsError> {
+        self.bodies
+            .get_mut(body)
+            .ok_or(OpticsError::InvalidInput("corps inconnu"))?
+            .film = true;
+        Ok(())
+    }
+
+    /// Vrai si [`Self::set_air_film`] a été demandé pour ce corps.
+    pub fn air_film(&self, body: usize) -> bool {
+        self.bodies.get(body).is_some_and(|b| b.film)
     }
 
     /// Volumes des corps, dans l'ordre d'ajout : de quoi refaire le calcul ailleurs.
@@ -443,6 +462,18 @@ impl Scene {
             };
             let draw = random.uniform();
             let beyond = crossing.to.map(|body| (body, &self.bodies[body].surface));
+            // Du transparent vers l'opaque à travers un film d'air : réflexion, totale
+            // en incidence rasante, avant d'atteindre le corps.
+            let film = here.is_some_and(|body| self.air_film(body))
+                && matches!(
+                    beyond,
+                    Some((_, Surface::Matte { .. } | Surface::Metal { .. }))
+                );
+            if film && random.uniform() < mirror(self.ambient, 0.0) {
+                visit(origin, None);
+                direction = reflect(direction, normal);
+                continue;
+            }
             let scatter = match beyond {
                 Some((_, Surface::Matte { albedo })) => Some(Scatter::Matte {
                     normal,
@@ -477,7 +508,25 @@ impl Scene {
                     if draw >= albedo.at(wavelength) {
                         return Outcome::Absorbed(body);
                     }
-                    random.lambert(normal)
+                    let mut out = random.lambert(normal);
+                    if film {
+                        // Depuis le film, la lumière rentre dans le corps transparent,
+                        // ou en est renvoyée vers la surface mate.
+                        loop {
+                            let cosine = out.dot(normal).clamp(0.0, 1.0);
+                            let (s, p) = reflectance(cosine, self.ambient, inside, 0.0);
+                            if random.uniform() >= 0.5 * (s + p) {
+                                break;
+                            }
+                            if random.uniform() >= albedo.at(wavelength) {
+                                return Outcome::Absorbed(body);
+                            }
+                            out = random.lambert(normal);
+                        }
+                        refract(out, -normal, self.ambient, inside).unwrap_or(out)
+                    } else {
+                        out
+                    }
                 }
                 Some((
                     body,

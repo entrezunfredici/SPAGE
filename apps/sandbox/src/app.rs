@@ -29,7 +29,7 @@ use crate::mesh::Vertex;
 use crate::objects::{self, Gadget};
 use crate::pace::Pace;
 use crate::photo::{Engine, Photo};
-use crate::physics::{Lost, Worker};
+use crate::physics::{BATCH, Lost, Worker};
 use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
 use crate::replay::{Playback, Recording};
@@ -42,15 +42,13 @@ use crate::sound::{Ear, Speaker};
 use crate::spectacle::Spectacle;
 use crate::storage::{self, Saved, Scenario};
 
-/// Au-delà, la simulation ralentit au lieu de bloquer l'affichage.
+/// Pas lancés à la fois quand la physique ne suit pas le temps réel : la simulation
+/// ralentit au lieu de bloquer l'affichage.
 const MAX_STEPS_PER_FRAME: u32 = 3;
 /// Au-delà de ce temps de calcul d'un pas, en s, un seul pas est lancé à la
 /// fois : l'image suit chaque pas au lieu d'un sur trois.
 const SLOW_STEP: f64 = 0.05;
 const FLOOD: Mesh = Mesh::Fragment(FLOOD_MESH);
-/// Si l'image est lente mais pas la physique, plus de pas par image, tant qu'ils tiennent
-/// dans ce temps (s) : sinon le jeu tournerait au ralenti sous 40 images par seconde.
-const CATCH_UP: f64 = 0.03;
 /// Le chalumeau tenu donne un coup tous les tant de secondes.
 const TORCH_PAUSE: f64 = 0.25;
 /// Au laboratoire, pas demandés à chaque envoi ; le fil rend la scène plus tôt
@@ -176,9 +174,13 @@ impl Graphics {
                 ..Default::default()
             }))?;
         let size = window.inner_size();
-        let config = surface
+        let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("surface incompatible avec la carte graphique")?;
+        // Le mode par défaut d'un pilote peut dépasser le rythme de l'écran : ces images que
+        // personne ne voit ralentissent la physique, surtout si la carte graphique est dans
+        // le processeur.
+        config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &config);
         let renderer = Renderer::new(&device, &queue, config.format, config.width, config.height);
         Ok(Self {
@@ -371,12 +373,10 @@ struct App {
     last: Instant,
     /// Temps réel pas encore simulé.
     pending: f64,
-    /// Pas qui tiennent dans [`CATCH_UP`], d'après les derniers.
-    quick: u32,
+    /// Durée de calcul d'un pas, en s, d'après les derniers.
+    cost: f64,
     /// Temps depuis le dernier coup du chalumeau tenu, en s.
     torched: f64,
-    /// Les derniers pas ont dépassé [`SLOW_STEP`] chacun.
-    slow: bool,
     frames: u64,
     /// Arrêt automatique, pour les essais.
     frame_limit: Option<u64>,
@@ -883,10 +883,8 @@ impl App {
         if let Some(report) = self.physics.collect()? {
             let mut report = report;
             changed = true;
-            self.slow = report.seconds > SLOW_STEP * f64::from(report.steps);
             if report.steps > 0 {
-                let step = (report.seconds / f64::from(report.steps)).max(1e-4);
-                self.quick = (CATCH_UP / step) as u32;
+                self.cost = report.seconds / f64::from(report.steps);
             }
             self.step_time += report.seconds;
             self.steps += report.steps;
@@ -960,20 +958,8 @@ impl App {
             self.pending = 0.0;
             return self.physics.start(steps);
         }
-        let most = if self.slow {
-            1
-        } else {
-            MAX_STEPS_PER_FRAME.max(self.quick)
-        };
-        let mut steps = 0;
-        while self.pending >= TIME_STEP && steps < most {
-            self.pending -= TIME_STEP;
-            steps += 1;
-        }
-        if steps == most {
-            self.pending = 0.0;
-        }
-        self.physics.start(steps)
+        self.physics
+            .start(due(&mut self.pending, self.cost, self.speed))
     }
 
     fn update(&mut self) {
@@ -1017,7 +1003,8 @@ impl App {
             (false, true) => elapsed * self.speed,
             (false, false) => elapsed,
         };
-        let speed = if running { 6.0 } else { 3.0 } * time;
+        let vigor = if self.solid { self.view.vigor() } else { 1.0 };
+        let speed = if running { 6.0 } else { 3.0 } * vigor * time;
         let from = self.camera.eye;
         self.camera.walk(
             (self.pressed(KeyCode::KeyW) - self.pressed(KeyCode::KeyS)) * speed,
@@ -1811,6 +1798,31 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Pas à lancer pour le temps `pending` (s) pas encore simulé, qui en est retiré. `cost` :
+/// durée de calcul d'un pas (s) ; `speed` : temps simulé voulu par seconde réelle.
+///
+/// Entre deux envois, le calcul attend l'image suivante. Une physique assez rapide reçoit donc
+/// tout ce qui est dû, tant que cela tient dans [`BATCH`] : ce retard se rattrape. Une
+/// physique trop lente l'oublie.
+fn due(pending: &mut f64, cost: f64, speed: f64) -> u32 {
+    let most = if cost > SLOW_STEP {
+        1
+    } else if cost * speed < TIME_STEP {
+        ((BATCH / cost.max(1e-4)) as u32).max(MAX_STEPS_PER_FRAME)
+    } else {
+        MAX_STEPS_PER_FRAME
+    };
+    let mut steps = 0;
+    while *pending >= TIME_STEP && steps < most {
+        *pending -= TIME_STEP;
+        steps += 1;
+    }
+    if steps == most {
+        *pending = 0.0;
+    }
+    steps
+}
+
 pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -1860,9 +1872,8 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         paused: false,
         last: Instant::now(),
         pending: 0.0,
-        quick: 0,
+        cost: 0.0,
         torched: 0.0,
-        slow: false,
         frames: 0,
         frame_limit,
         report: Instant::now(),
@@ -1875,5 +1886,42 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
     match app.failure {
         Some(failure) => Err(failure.into()),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Part du temps réel simulée quand un pas se calcule en `cost` s et une image dure
+    /// `frame` s : le calcul ne reprend qu'à l'image qui suit sa fin.
+    fn pace(cost: f64, frame: f64) -> f64 {
+        let (mut pending, mut free, mut done) = (0.0, 0.0, 0);
+        let frames = (20.0 / frame) as u32;
+        for k in 0..frames {
+            let now = f64::from(k) * frame;
+            pending += frame;
+            if now >= free {
+                let steps = due(&mut pending, cost, 1.0);
+                done += steps;
+                free = now + f64::from(steps) * cost;
+            }
+        }
+        f64::from(done) * TIME_STEP / (f64::from(frames) * frame)
+    }
+
+    #[test]
+    fn a_physics_faster_than_time_keeps_up_at_any_frame_rate() {
+        for frame in [1.0 / 160.0, 1.0 / 60.0, 1.0 / 30.0, 1.0 / 13.0] {
+            for cost in [1e-3, 4e-3, 7e-3] {
+                let pace = pace(cost, frame);
+                assert!(pace > 0.95, "{pace} pour {cost} s et {frame} s");
+            }
+        }
+        // Trop lente, elle ralentit sans allonger ses envois.
+        let mut pending = 1.0;
+        assert_eq!(due(&mut pending, 0.02, 1.0), MAX_STEPS_PER_FRAME);
+        assert_eq!(pending, 0.0);
+        assert_eq!(due(&mut 1.0, 0.06, 1.0), 1);
     }
 }

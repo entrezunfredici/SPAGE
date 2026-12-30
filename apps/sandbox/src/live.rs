@@ -298,7 +298,8 @@ impl Live {
         let solids = solids(&scene)?;
         let surfaces: Vec<[Row; 5]> = scene
             .surfaces()
-            .map(|(surface, orientation)| body(surface, orientation))
+            .enumerate()
+            .map(|(i, (surface, orientation))| body(surface, orientation, scene.air_film(i)))
             .collect();
 
         // Ce qui a bougé depuis l'image précédente. Corps 0 : le sol.
@@ -576,6 +577,33 @@ mod tests {
         let photo = Photo::new(bodies, fragments, camera, SIZE, Engine::Card, compute()).unwrap();
         photo.wait(n);
         photo.image().0
+    }
+
+    #[test]
+    #[ignore]
+    fn tmp_glass() {
+        let glass = physics_structures::Material::named("VERRE").unwrap();
+        let bodies = vec![Drawn {
+            position: DVec3::new(0.0, 0.0, 0.5),
+            orientation: DQuat::IDENTITY,
+            visual: crate::scene::Visual {
+                mesh: Mesh::Cube,
+                scale: DVec3::splat(0.5),
+                color: glass.color,
+                opacity: glass.opacity(),
+                material: Some(glass),
+            },
+        }];
+        let camera = Camera::facing(DVec3::new(0.3, -1.3, 2.0), DVec3::new(0.0, 0.0, 0.5));
+        let mut studio = Studio::new();
+        for _ in 0..150 {
+            studio.frame(&bodies, &BTreeMap::new(), &camera);
+        }
+        write("verre-direct", &studio.picture(&camera, None));
+        write(
+            "verre-photo",
+            &photograph(&bodies, &BTreeMap::new(), &camera, 3000),
+        );
     }
 
     /// L'aperçu d'une pose passe derrière ce qui le cache, et devant le reste.

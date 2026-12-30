@@ -23,5 +23,6 @@ Le courant passe par les pièces qui se touchent ([ADR 0047](0047-current-throug
 ## Conséquences
 
 - En vrai, deux morceaux posés l'un contre l'autre ne font pas une jonction : il faut un seul cristal. Le jeu l'ignore.
-- Pas encore de transistor : il lui faut le courant qui traverse une base mince, que deux jonctions côte à côte ne donnent pas.
+- Transistor (ajouté le même jour) : une pièce de silicium de 12 mm au plus entre deux pièces du type contraire est une base, et le courant la traverse (Ebers et Moll). Les transistors sont résolus ensemble à chaque tour de Newton. Le gain dépend de l'épaisseur de la base et du dopage des côtés (`N+`, `P+`).
+- Effet de champ (ajouté ensuite) : sur une base, une plaque isolante et un métal font une grille, qui ouvre un canal entre les deux côtés (Shichman et Hodges), avec les valeurs d'une puce et non celles de la plaque posée.
 - La jonction n'a ni capacité ni claquage à rebours. Près d'une bobine coupée, elle est linéarisée autour de son courant du pas.

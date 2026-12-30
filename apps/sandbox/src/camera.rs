@@ -32,7 +32,25 @@ impl Camera {
         match kind {
             Kind::Circuit => Self::facing(DVec3::new(0.0, -2.3, 1.3), DVec3::new(-0.6, -0.75, 0.0)),
             Kind::Magnets => Self::facing(DVec3::new(0.2, -2.6, 1.6), DVec3::new(-0.7, -0.4, 0.0)),
+            Kind::Solar => Self::facing(DVec3::new(-1.1, -2.6, 1.7), DVec3::new(-1.1, -0.75, 0.0)),
+            Kind::Chip => Self::facing(DVec3::new(-0.2, -1.5, 1.0), DVec3::new(-0.3, -0.6, 0.0)),
+            Kind::Transistor => {
+                Self::facing(DVec3::new(-0.2, -1.6, 1.0), DVec3::new(-0.35, -0.55, 0.0))
+            }
             Kind::Diode => Self::facing(DVec3::new(-0.3, -2.4, 2.0), DVec3::new(-0.6, -0.35, 0.0)),
+            Kind::Radioactivity => {
+                Self::facing(DVec3::new(-0.2, -1.9, 1.3), DVec3::new(-0.5, 0.2, 0.2))
+            }
+            // Le texte est en haut : le dessin passe dessous.
+            Kind::Reactor | Kind::Chicago => {
+                Self::facing(DVec3::new(-0.1, -0.85, 1.15), DVec3::new(-0.1, 0.0, 0.7))
+            }
+            Kind::Fusion | Kind::Plasma => {
+                Self::facing(DVec3::new(-0.6, -2.9, 2.2), DVec3::new(-0.6, 0.0, 1.3))
+            }
+            Kind::Instability => {
+                Self::facing(DVec3::new(-0.3, -2.9, 1.6), DVec3::new(-0.3, 0.0, 1.6))
+            }
             Kind::Coil => Self::facing(DVec3::new(0.0, -1.5, 1.1), DVec3::new(-0.6, 0.0, 0.0)),
             Kind::Wheel => Self::facing(DVec3::new(-0.1, -0.9, 1.1), DVec3::new(-0.45, 0.05, 0.1)),
             Kind::Engine => Self::facing(DVec3::new(2.6, -2.2, 2.3), DVec3::Z * 1.4),

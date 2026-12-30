@@ -846,6 +846,10 @@ Essais non gardés comme tests : axe en PTFE lancé, freiné à 10,8 rad/s² pou
 | Trois corps libres, un aimant entre deux plaques ou l'inverse | Somme des forces nulle, ils finissent ensemble, élan gardé pendant 100 pas | `1e-9` N ; `1e-3` de l'élan (mesuré : `1e-4`) |
 | Quarante aimants et cubes d'acier en tas, huit départs (essai long) | Tout se calme | Moins de 0,1 m/s après 12 s |
 | Source, résistance et diode ; cellule en court-circuit et à vide | Loi de Shockley résolue par dichotomie | 10⁻⁶ V ; 0,01 A |
+| Courant solaire du silicium, de l'AlInGaP et de l'InGaN sur 100 cm² | 4,0, 1,55 et 0,32 A (spectre ASTM G173) | 0,01 A |
+| Transistor en émetteur commun, NPN et PNP ; deux en cascade | Ebers et Moll résolu par dichotomies ; `β² + 2β` | 10⁻⁵ V ; 0,15 % |
+| Canal à effet de champ N et P, dans les deux sens | Loi quadratique résolue à la main | 10⁻⁵ A |
+| Condensateur chargé à travers une résistance au carbone | `U (1 − e^(−t/RC))` | 0,3 V sur 12,7 V |
 | Aimant calé de biais sur un bloc d'acier | Tenu par son arête, sans traverser | Plus de 20 fois son poids (mesuré : 52) ; 1 mm |
 | Boule d'acier sur un aimant | Tenue par un seul point, sans traverser | Plus de 7 fois son poids au lieu de 5,9 ; 0,5 mm |
 | Barre rouillée de 10 µm sur une batterie de 12 V | Aucun courant ; il passe à 0,3 µm | Exact |
@@ -883,3 +887,11 @@ Fiches [mélanges](../knowledge/physics/chemistry/mixtures.md), [corrosion](../k
 | Batterie au phosphate au four | Moins de 50 K à 185 °C ; environ 150 K à 218 °C | 75 à 180 K à 218 °C (calculé : 96) |
 | Usure du lithium-fer-phosphate | Loi en `Ah^0,55` | `1e-9` |
 | 100 g de sodium près de boîtes de 60 g | Poussées de plus de 2 cm | Mesuré : 1 à 38 cm |
+
+## Radioactivité
+
+Cas, références et tolérances : [fiche](../knowledge/physics/nuclear/radioactivity.md), section « Vérification ». Cobalt 60, 1 g, à 1 m : `12,6 Gy/h` sans écran, environ `0,96` derrière 5 cm de plomb, `2,3` derrière 20 cm de béton (photons diffusés compris).
+
+## Neutrons, fission, plasmas et fusion
+
+Cas, références et tolérances : sections « Vérification » des fiches [neutrons](../knowledge/physics/nuclear/neutronics.md) et [plasmas](../knowledge/physics/plasma/plasmas-and-fusion.md).

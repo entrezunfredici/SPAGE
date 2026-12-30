@@ -8,6 +8,7 @@ mod attack;
 mod beaker;
 mod burst;
 mod chamber;
+mod chip;
 mod circuit;
 mod drive;
 mod fire;
@@ -19,7 +20,10 @@ mod machine;
 mod magnet;
 mod magnetism;
 mod noise;
+mod nuclear;
 mod pile;
+mod plasma;
+mod radiation;
 mod relativity;
 mod states;
 pub mod water;
@@ -62,7 +66,10 @@ use flood::Flood;
 use gravitation::Gravitation;
 use machine::Machine;
 use magnet::Neighbour;
+use nuclear::{Criticality, Reactor};
 use pile::Pile;
+use plasma::{FusionBench, Instability, PlasmaBench};
+use radiation::Radiation;
 use relativity::Relativity;
 use states::Samples;
 use water::{Hot, Liquid, Tank};
@@ -190,14 +197,32 @@ pub enum Kind {
     Wheel,
     /// Des DEL, une diode bloquée et une cellule au soleil.
     Diode,
+    /// Un petit courant qui en commande un gros.
+    Transistor,
+    /// Une puce qui exécute un programme et commande des DEL.
+    Chip,
+    /// Des cellules en série, une DEL et un capteur qui la voit.
+    Solar,
     /// Des astres qui s'attirent.
     Gravitation,
     /// Trou noir, lumière et vitesses proches de celle de la lumière.
     Relativity,
+    /// Une source radioactive, des écrans et des détecteurs.
+    Radioactivity,
+    /// Un cœur à eau qu'on pilote avec ses barres.
+    Reactor,
+    /// La première pile de Chicago : uranium naturel et graphite.
+    Chicago,
+    /// Un plasma simulé particule par particule.
+    Instability,
+    /// Un tokamak.
+    Fusion,
+    /// Des plasmas courants et leurs grandeurs.
+    Plasma,
 }
 
 impl Kind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 39] = [
         Self::Wall,
         Self::Tower,
         Self::Shapes,
@@ -226,8 +251,17 @@ impl Kind {
         Self::Coil,
         Self::Wheel,
         Self::Diode,
+        Self::Transistor,
+        Self::Chip,
+        Self::Solar,
         Self::Gravitation,
         Self::Relativity,
+        Self::Radioactivity,
+        Self::Reactor,
+        Self::Chicago,
+        Self::Instability,
+        Self::Fusion,
+        Self::Plasma,
     ];
 
     pub fn name(self) -> &'static str {
@@ -241,8 +275,17 @@ impl Kind {
             Self::Coil => "bobine",
             Self::Wheel => "roue",
             Self::Diode => "diode",
+            Self::Transistor => "transistor",
+            Self::Chip => "puce",
+            Self::Solar => "solaire",
             Self::Gravitation => "gravitation",
             Self::Relativity => "relativite",
+            Self::Radioactivity => "radioactivite",
+            Self::Reactor => "reacteur",
+            Self::Chicago => "chicago",
+            Self::Instability => "instabilite",
+            Self::Fusion => "fusion",
+            Self::Plasma => "plasma",
             Self::Wall => "mur",
             Self::Tower => "tour",
             Self::Shapes => "formes",
@@ -585,6 +628,12 @@ pub struct Scene {
     machine: Option<Machine>,
     gravitation: Option<Gravitation>,
     relativity: Option<Relativity>,
+    radiation: Radiation,
+    criticality: Criticality,
+    reactor: Option<Reactor>,
+    instability: Option<Instability>,
+    fusion: Option<FusionBench>,
+    plasma: Option<PlasmaBench>,
     pile: Option<Pile>,
     bath: Option<Bath>,
     beaker: Option<Beaker>,
@@ -832,8 +881,14 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
         | Kind::Machine
         | Kind::Gravitation
         | Kind::Relativity
+        | Kind::Reactor
+        | Kind::Chicago
+        | Kind::Instability
+        | Kind::Fusion
+        | Kind::Plasma
         | Kind::Cell
         | Kind::Mixture => {}
+        Kind::Radioactivity => spawns = radiation::contents()?,
         // Des boîtes en carton (60 g) autour du bac, pour voir le souffle.
         Kind::Alkali => {
             let mut light = |x: f64, y: f64, z: f64| -> Result<(), SimulationError> {
@@ -976,6 +1031,9 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
         Kind::Circuit => spawns.extend(circuit::pieces()?),
         Kind::Magnets => spawns.extend(magnetism::pieces()?),
         Kind::Diode => spawns.extend(circuit::junction_pieces()?),
+        Kind::Transistor => spawns.extend(circuit::transistor_pieces()?),
+        Kind::Chip => spawns.extend(circuit::chip_pieces()?),
+        Kind::Solar => spawns.extend(circuit::solar_pieces()?),
         Kind::Boiling => {
             spawns.push(cube(DVec3::new(-0.5, 0.2, 0.85), 0.35, BRICK)?);
             let at = DVec3::new(0.6, -0.2, 0.9);
@@ -1121,6 +1179,19 @@ impl Scene {
             machine: (kind == Kind::Machine).then(Machine::new),
             gravitation: (kind == Kind::Gravitation).then(Gravitation::new),
             relativity: (kind == Kind::Relativity).then(Relativity::new),
+            radiation: match kind {
+                Kind::Radioactivity => Radiation::bench(),
+                _ => Radiation::default(),
+            },
+            criticality: Criticality::default(),
+            reactor: match kind {
+                Kind::Reactor => Some(Reactor::water()),
+                Kind::Chicago => Some(Reactor::graphite()),
+                _ => None,
+            },
+            instability: (kind == Kind::Instability).then(Instability::new),
+            fusion: (kind == Kind::Fusion).then(FusionBench::new),
+            plasma: (kind == Kind::Plasma).then(PlasmaBench::new),
             pile: (kind == Kind::Cell).then(Pile::new),
             bath: (kind == Kind::Alkali).then(Bath::new),
             beaker: (kind == Kind::Mixture).then(Beaker::new),
@@ -1148,6 +1219,10 @@ impl Scene {
         scene.set_precision(Precision::default());
         for spawn in contents(kind)? {
             scene.add(spawn, &[])?;
+        }
+        // La source d’essai est la première pièce de sa scène.
+        if let Some(&source) = scene.objects.keys().next() {
+            scene.radiation.hold(source);
         }
         if let Some(water) = match kind {
             Kind::Piston => Some(0.0),
@@ -1316,6 +1391,19 @@ impl Scene {
         }
         if let Some(tank) = &mut self.tank {
             tank.heat(tighter);
+        }
+        self.radiation.adjust(warmer, tighter);
+        if let Some(instability) = &mut self.instability {
+            instability.adjust(warmer, tighter);
+        }
+        if let Some(reactor) = &mut self.reactor {
+            reactor.adjust(warmer, tighter);
+        }
+        if let Some(fusion) = &mut self.fusion {
+            fusion.adjust(warmer, tighter);
+        }
+        if let Some(plasma) = &mut self.plasma {
+            plasma.adjust(warmer, tighter);
         }
         self.stoke(tighter);
     }
@@ -2235,6 +2323,13 @@ impl Scene {
         self.electrify()?;
         self.burn()?;
         self.corrode()?;
+        self.irradiate();
+        self.fission()?;
+        self.run_reactor();
+        if let Some(instability) = &mut self.instability {
+            instability.step();
+        }
+        self.run_plasmas();
         self.listen(&motions);
         self.falls(&motions);
         for broke in report.broken {
@@ -2739,6 +2834,25 @@ impl Scene {
         notes.extend(self.attack.lines());
         extras.extend(self.attack.climate.as_ref().and_then(Climate::drawn));
         extras.extend(self.attack.drawn());
+        if let Some(instability) = &self.instability {
+            extras.extend(instability.drawn());
+            notes = instability.lines();
+        }
+        if let Some(reactor) = &self.reactor {
+            extras.extend(reactor.drawn());
+            notes = reactor.lines();
+        }
+        if let Some(fusion) = &self.fusion {
+            extras.extend(fusion.drawn());
+            notes = fusion.lines();
+        }
+        if let Some(plasma) = &self.plasma {
+            extras.extend(plasma.drawn());
+            notes = plasma.lines();
+        }
+        notes.extend(self.criticality.lines());
+        notes.extend(self.radiation.lines());
+        extras.extend(self.radiation.drawn());
         if let Some(fire) = &self.fire {
             extras.extend(fire.drawn());
             notes.extend(fire.lines());
@@ -2793,6 +2907,11 @@ impl Scene {
                 .keys()
                 .filter(|&&id| self.structures.anchored(id))
                 .count(),
+            vigor: self.radiation.vigor(),
+            showcase: self.reactor.is_some()
+                || self.fusion.is_some()
+                || self.plasma.is_some()
+                || self.instability.is_some(),
             player: self.player.as_ref().and_then(|player| {
                 Some((
                     player.eye(&self.simulation)?,
@@ -2868,6 +2987,10 @@ pub struct View {
     fixed: usize,
     /// Yeux du corps du joueur, et s'il touche quelque chose.
     player: Option<(DVec3, bool)>,
+    /// Part de sa vitesse qu'il reste au joueur irradié.
+    vigor: f64,
+    /// Scène qui se regarde : l'écran ne montre que ce qu'elle a à dire.
+    showcase: bool,
     /// Échauffement maximal du bloc mou (K) au-dessus de l'ambiante.
     warming: Option<f64>,
     /// Lignes propres à la scène, pour l'affichage.
@@ -2917,6 +3040,16 @@ impl View {
     /// Pièces endormies.
     pub fn asleep(&self) -> usize {
         self.asleep
+    }
+
+    /// Vrai si la scène se regarde plus qu'elle ne se construit.
+    pub fn showcase(&self) -> bool {
+        self.showcase
+    }
+
+    /// Part de sa vitesse que sa dose laisse au joueur.
+    pub fn vigor(&self) -> f64 {
+        self.vigor
     }
 
     /// Yeux du corps du joueur, et s'il touche quelque chose.

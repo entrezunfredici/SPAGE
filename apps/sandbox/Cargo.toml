@@ -20,6 +20,9 @@ physics-electromagnetism = { path = "../../crates/physics-electromagnetism" }
 physics-thermal = { path = "../../crates/physics-thermal" }
 physics-gravitation = { path = "../../crates/physics-gravitation" }
 physics-relativity = { path = "../../crates/physics-relativity" }
+physics-radioactivity = { path = "../../crates/physics-radioactivity" }
+physics-neutronics = { path = "../../crates/physics-neutronics" }
+physics-plasma = { path = "../../crates/physics-plasma" }
 glam.workspace = true
 wgpu = "30"
 winit = "0.30"

@@ -42,7 +42,8 @@ use scene::{Kind, Scene, TIME_STEP};
 const USAGE: &str = "\
 Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition
                 | feu | petrole | explosion | machine | pile | sodium
-                | gravitation | relativite
+                | gravitation | relativite | radioactivite | reacteur | fusion | plasma
+                | chicago | instabilite
                 | rouille | melange | piston | vapeur | moteur | mecanismes
                 | circuit | aimant | bobine | roue] [options]
 
@@ -90,7 +91,9 @@ Commandes dans la fenêtre :
                   (toutes sont aussi dans le menu, ligne SCENE, avec
                   machine, pile, sodium, rouille, melange, piston,
                   vapeur, moteur, mecanismes, circuit, aimant,
-                  bobine, roue, diode, gravitation et relativite)
+                  bobine, roue, diode, transistor, puce, solaire,
+                  gravitation, relativite, radioactivite, reacteur,
+                  fusion, plasma, chicago et instabilite)
   flèches         scène etats : température (gauche, droite), pression (haut, bas) ;
                   fonte et ebullition : chaleur du fond (haut, bas) ;
                   machine : cycle (gauche, droite), source chaude (haut, bas) ;
@@ -100,7 +103,12 @@ Commandes dans la fenêtre :
                   melange : mélange (gauche, droite), ce qu'on verse (haut, bas) ;
                   moteur : brûleur (haut, bas) ;
                   gravitation : essai (gauche, droite), vitesse de départ (haut, bas) ;
-                  relativite : essai (gauche, droite), réglage (haut, bas)
+                  relativite : essai (gauche, droite), réglage (haut, bas) ;
+                  radioactivite : source (gauche, droite), temps (haut, bas) ;
+                  reacteur, chicago : barres (gauche, droite), temps (haut, bas) ;
+                  instabilite : essai (gauche, droite), vitesse du temps (haut, bas) ;
+                  fusion : machine (gauche, droite), densité (haut, bas) ;
+                  plasma : plasma (gauche, droite), température (haut, bas)
   Y               inventaire d'objets : poser un objet, enregistrer les siens
   Retour / P / H  recommencer / pause / aide
 
@@ -195,6 +203,30 @@ fn main() -> ExitCode {
                 kind = Kind::Relativity;
                 true
             }
+            "radioactivite" => {
+                kind = Kind::Radioactivity;
+                true
+            }
+            "reacteur" => {
+                kind = Kind::Reactor;
+                true
+            }
+            "chicago" => {
+                kind = Kind::Chicago;
+                true
+            }
+            "instabilite" => {
+                kind = Kind::Instability;
+                true
+            }
+            "fusion" => {
+                kind = Kind::Fusion;
+                true
+            }
+            "plasma" => {
+                kind = Kind::Plasma;
+                true
+            }
             "machine" => {
                 kind = Kind::Machine;
                 true
@@ -249,6 +281,18 @@ fn main() -> ExitCode {
             }
             "diode" => {
                 kind = Kind::Diode;
+                true
+            }
+            "transistor" => {
+                kind = Kind::Transistor;
+                true
+            }
+            "puce" => {
+                kind = Kind::Chip;
+                true
+            }
+            "solaire" => {
+                kind = Kind::Solar;
                 true
             }
             "--screenshot" => {

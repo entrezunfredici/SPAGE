@@ -1,0 +1,10 @@
+[package]
+name = "physics-radioactivity"
+description = "Radioactivité : chaînes de désintégration, chaleur et rayonnement à travers des écrans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

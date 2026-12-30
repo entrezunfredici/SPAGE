@@ -84,7 +84,7 @@ fn substance(name: &str) -> Option<&'static str> {
         "MANGANESE" => "Mn",
         "FER" | "ACIER" | "ACIER CR-MO" | "FONTE" => "Fe",
         "ACIER INOX" => "inox",
-        "COBALT" => "Co",
+        "COBALT" | "COBALT 60" => "Co",
         "NICKEL" => "Ni",
         "CUIVRE" => "Cu",
         "LAITON" => "CuZn30",
@@ -99,7 +99,7 @@ fn substance(name: &str) -> Option<&'static str> {
         "PALLADIUM" => "Pd",
         "ARGENT" => "Ag",
         "INDIUM" => "In",
-        "CESIUM" => "Cs",
+        "CESIUM" | "CESIUM 137" => "Cs",
         "LANTHANE" => "La",
         "PRASEODYME" => "Pr",
         "NEODYME" => "Nd",
@@ -124,10 +124,11 @@ fn substance(name: &str) -> Option<&'static str> {
         "PLOMB" => "Pb",
         "BISMUTH" => "Bi",
         "THORIUM" => "Th",
-        "URANIUM" => "U",
+        "URANIUM" | "URANIUM ENRICHI" => "U",
         "AMERICIUM" => "Am",
-        "VERRE" | "VERRE TREMPE" => "verre",
-        "BOROSILICATE" => "borosilicate",
+        // Le verre à vitres du catalogue (`"verre"`) contient du fer : sur un bloc d'un
+        // mètre il est presque noir. Un bloc se montre en verre clair.
+        "VERRE" | "VERRE TREMPE" | "BOROSILICATE" => "borosilicate",
         "SILICE FONDUE" => "silice",
         "QUARTZ" | "AMETHYSTE" => "quartz",
         "RUBIS" | "SAPHIR" => "corindon",
@@ -241,15 +242,25 @@ pub fn optics(
             Mesh::Fragment(WATER_MESH | FLOOD_MESH) if look.opacity < 1.0 => pool(&look)?,
             _ => surface(&look)?,
         };
+        // Un solide posé ne colle pas à son support ; liquides et flammes, sans
+        // matière, restent en contact.
+        let dry = look.material.is_some() && matches!(surface, Surface::Transparent { .. });
+
         let vertices: Arc<[Vertex]> = match look.mesh {
             Mesh::Sphere | Mesh::Puff => {
-                scene.add(&Sphere::new(scale.x)?, at, turn, surface)?;
+                let added = scene.add(&Sphere::new(scale.x)?, at, turn, surface)?;
+                if dry {
+                    scene.set_air_film(added)?;
+                }
                 placed.push(index);
                 continue;
             }
             Mesh::Cylinder => {
                 let shape = engine_core::Cylinder::new(scale.z, scale.x)?;
-                scene.add(&shape, at, turn, surface)?;
+                let added = scene.add(&shape, at, turn, surface)?;
+                if dry {
+                    scene.set_air_film(added)?;
+                }
                 placed.push(index);
                 continue;
             }
@@ -264,7 +275,12 @@ pub fn optics(
         };
         // Un éclat réduit à une surface ne se voit pas, il n'arrête pas la photo.
         match scene.add_mesh(&triangles(&vertices, scale), at, turn, surface) {
-            Ok(_) => placed.push(index),
+            Ok(added) => {
+                if dry {
+                    scene.set_air_film(added)?;
+                }
+                placed.push(index);
+            }
             Err(error) => eprintln!("corps absent de la photo : {error}"),
         }
     }
@@ -866,7 +882,7 @@ pub mod tests {
             }
         }
         // Aucune faute de frappe dans les noms de `substance`.
-        assert_eq!(measured, 74);
+        assert_eq!(measured, 77);
     }
 
     #[test]

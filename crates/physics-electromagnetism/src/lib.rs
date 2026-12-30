@@ -25,4 +25,7 @@ pub use conductor::{Conductor, constriction, contact_voltage, heat_conductance};
 pub use error::ElectricError;
 pub use magnet::{Couplings, MU_0, Magnetism, Response, Slab, current_field, magnetize, pull};
 pub use network::{Branch, Flow, solve};
-pub use semiconductor::{Diode, Junction, Semiconductor, solve_junctions};
+pub use semiconductor::{
+    BASE_REFERENCE, Channel, Diode, GAIN, HEAVY, Junction, Semiconductor, Transistor, gain,
+    injected, solve_junctions,
+};

@@ -521,6 +521,42 @@ fn facet_toward(f: Facets, toward: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(facets * facet_mirror(f, m) / (seen + hidden(f.finish, w)), facets / seen);
 }
 
+// Un solide transparent posé ne colle pas à son support : un film d'air les sépare.
+fn filmed(hit: Crossing) -> bool {
+    return hit.here != NOTHING && bodies[hit.here].kind.y != 0u
+        && hit.beyond != NOTHING && bodies[hit.beyond].kind.x != TRANSPARENT;
+}
+
+// Direction renvoyée par une surface mate, également dans toutes les directions.
+fn lambert(normal: vec3<f32>) -> vec3<f32> {
+    let z = 2.0 * uniform_draw() - 1.0;
+    let angle = 2.0 * PI * uniform_draw();
+    let r = sqrt(max(1.0 - z * z, 0.0));
+    let out = normal + vec3<f32>(r * cos(angle), r * sin(angle), z);
+    return select(normal, normalize(out), dot(out, out) > 1e-8);
+}
+
+struct Film {
+    direction: vec3<f32>,
+    kept: vec3<f32>,
+}
+
+// Depuis le film d'air, la lumière d'une surface mate rentre dans le corps d'indice
+// `index`, après d'éventuels retours sur elle (quatre au plus, le processeur sans limite).
+fn through_film(out: vec3<f32>, normal: vec3<f32>, index: f32, albedo: vec3<f32>) -> Film {
+    var direction = out;
+    var kept = vec3<f32>(1.0);
+    for (var back = 0u; back < 4u; back++) {
+        let cosine = clamp(dot(direction, normal), 0.0, 1.0);
+        if uniform_draw() >= mirror(cosine, 1.0, index, 0.0) {
+            break;
+        }
+        kept *= albedo;
+        direction = lambert(normal);
+    }
+    return Film(refract(direction, -normal, 1.0 / index), kept);
+}
+
 fn toward_sun() -> vec3<f32> {
     let z = 1.0 - uniform_draw() * params.sun_light.w / (2.0 * PI);
     let angle = 2.0 * PI * uniform_draw();
@@ -584,7 +620,9 @@ fn radiance(eye: vec3<f32>, look: vec3<f32>, colour: u32) -> f32 {
         let cosine = clamp(-dot(direction, normal), 0.0, 1.0);
         rough = false;
         counted = 0.0;
-        if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == MATTE {
+        if filmed(hit) && uniform_draw() < mirror(cosine, inside, 1.0, 0.0) {
+            direction = normalize(reflect(direction, normal));
+        } else if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == MATTE {
             let albedo = bodies[hit.beyond].second[colour];
             let sun = toward_sun();
             let slope = dot(normal, sun);
@@ -595,11 +633,12 @@ fn radiance(eye: vec3<f32>, look: vec3<f32>, colour: u32) -> f32 {
                 return lit;
             }
             counted = 1.0;
-            let z = 2.0 * uniform_draw() - 1.0;
-            let angle = 2.0 * PI * uniform_draw();
-            let r = sqrt(max(1.0 - z * z, 0.0));
-            let out = normal + vec3<f32>(r * cos(angle), r * sin(angle), z);
-            direction = select(normal, normalize(out), dot(out, out) > 1e-8);
+            direction = lambert(normal);
+            if filmed(hit) {
+                let film = through_film(direction, normal, inside, vec3<f32>(albedo));
+                weight *= film.kept.x;
+                direction = film.direction;
+            }
         } else if hit.beyond != NOTHING && bodies[hit.beyond].kind.x == METAL {
             let index = bodies[hit.beyond].index[colour];
             let extinction = bodies[hit.beyond].second[colour];

@@ -1167,7 +1167,7 @@ impl Chamber {
         let [low, high] = [self.span[0] - margin, self.span[1] + margin];
         let trace = |near: &[&Side]| {
             let walls: Vec<Wall> = near.iter().map(|s| s.wall.clone()).collect();
-            enclosure(&walls, self.cavity.side).trace(&self.cavity.inside)
+            enclosure(&walls, self.cavity.side).follow(&self.cavity)
         };
         let mut near: Vec<&Side> = (sides.iter())
             .filter(|s| s.wall.low.cmplt(high).all() && s.wall.high.cmpgt(low).all())

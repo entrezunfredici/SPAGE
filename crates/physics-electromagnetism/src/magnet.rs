@@ -59,7 +59,7 @@ impl Magnetism {
             // Trempé et revenu, 2 000 à 4 000 A/m : il garde bien mieux son aimantation.
             "ACIER CR-MO" => (2.0, 1043.0, 2400.0),
             "FONTE" => (1.6, 1043.0, 500.0),
-            "COBALT" => (1.8, 1400.0, 800.0),
+            "COBALT" | "COBALT 60" => (1.8, 1400.0, 800.0),
             "NICKEL" => (0.61, 627.0, 100.0),
             _ => return None,
         };

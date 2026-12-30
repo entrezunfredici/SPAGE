@@ -95,7 +95,102 @@ pub struct Cavity {
     pub cells: Vec<DVec3>,
     /// Côté des mailles, en m.
     pub side: f64,
+    memory: Box<Memory>,
 }
+
+/// Ce qu'une mesure laisse à la suivante.
+#[derive(Debug, Clone)]
+struct Memory {
+    walls: Vec<Wall>,
+    ground: Option<f64>,
+    grid: Grid,
+    /// Par maille de `grid` : [`UNSEEN`], [`CORE`], [`SOLID`], ou [`EDGE`] plus son rang dans
+    /// `edges`, et [`SOLID`] plus ce rang si elle touche une maille franchissable par une face.
+    marks: Vec<u32>,
+    edges: Vec<Edge>,
+    /// Faces avant [`balance`].
+    faces: Vec<Face>,
+    slits: Vec<Slit>,
+}
+
+/// Deux mesures du même volume sont égales, d'où qu'elles viennent.
+impl PartialEq for Memory {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Boîte de mailles.
+#[derive(Debug, Clone, Copy)]
+struct Grid {
+    from: Cell,
+    size: Cell,
+}
+
+impl Grid {
+    fn place(&self, c: Cell) -> Option<usize> {
+        let [x, y, z]: Cell = std::array::from_fn(|a| c[a] - self.from[a]);
+        let inside = |k: i32, a: usize| (0..self.size[a]).contains(&k);
+        (inside(x, 0) && inside(y, 1) && inside(z, 2))
+            .then(|| (x + self.size[0] * (y + self.size[1] * z)) as usize)
+    }
+}
+
+/// Mesure d'une maille du bord.
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    /// Parts libres (m³), une par côté d'où elle est vue : trois directions deux à deux à
+    /// plus de 120° au plus.
+    parts: [f64; 3],
+    /// Distance (m) au-delà de laquelle un corps n'y change rien.
+    reach: f64,
+    /// Mailles franchissables autour, un bit chacune.
+    around: u32,
+    /// Fin de ses faces et de ses fentes ; elles commencent où finissent celles d'avant.
+    ends: [usize; 2],
+}
+
+/// Mailles mesurées ensemble.
+#[derive(Default)]
+struct Block {
+    edges: Vec<Edge>,
+    faces: Vec<Face>,
+    slits: Vec<Slit>,
+}
+
+/// Mesure précédente, et ce qui a bougé depuis.
+struct Before<'a> {
+    memory: &'a Memory,
+    /// Boîtes des corps apparus, partis ou déplacés, avant et après.
+    changed: Vec<[DVec3; 2]>,
+    /// Nouveau rang de chaque corps resté en place.
+    ranks: Vec<Option<usize>>,
+}
+
+impl Before<'_> {
+    /// Vrai si aucun corps à `reach` (m) de `x` au plus n'a changé.
+    fn is_quiet(&self, x: DVec3, reach: f64) -> bool {
+        (self.changed.iter())
+            .all(|&[low, high]| x.clamp(low, high).distance_squared(x) > reach * reach)
+    }
+
+    fn renamed(&self, wall: Option<usize>) -> Option<usize> {
+        wall.and_then(|rank| self.ranks[rank])
+    }
+}
+
+/// Voisines d'une maille, elle comprise.
+fn around(c: Cell) -> impl Iterator<Item = Cell> {
+    (0..27).map(move |k| [c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1])
+}
+
+const UNSEEN: u32 = 0;
+/// Maille franchissable.
+const CORE: u32 = 1;
+/// Maille du bord : ce nombre plus son rang.
+const EDGE: u32 = 2;
+/// Bit d'une maille du bord dont on sait qu'elle n'est pas franchissable.
+const SOLID: u32 = 1 << 31;
 
 impl Cavity {
     /// Aire des fentes entre les corps, en m².
@@ -273,13 +368,13 @@ impl<'a> Enclosure<'a> {
             if known.contains(&self.cell(x)) {
                 continue;
             }
-            let (cells, closed, escaped) = self.fill(&[x], &outside);
+            let (cells, closed, escaped) = self.fill(&[x], &outside, None);
             known.extend(cells.iter().copied());
             if escaped {
                 outside.extend(cells.iter().copied());
             }
             if closed && !cells.is_empty() {
-                found.push(self.measure(&cells));
+                found.push(self.measure(&cells, None));
             }
         }
         found
@@ -287,21 +382,75 @@ impl<'a> Enclosure<'a> {
 
     /// Suit un volume dont on connaît des points `inside`.
     pub fn trace(&self, inside: &[DVec3]) -> Trace {
-        match self.fill(inside, &HashSet::new()) {
+        self.retrace(inside, None)
+    }
+
+    /// Mesure de nouveau un volume : même résultat que [`Self::trace`] depuis ses points, en
+    /// ne recalculant que les mailles proches d'un corps qui a bougé.
+    pub fn follow(&self, cavity: &Cavity) -> Trace {
+        let memory = &cavity.memory;
+        let same = |a: &Wall, b: &Wall| {
+            Arc::ptr_eq(&a.panels, &b.panels)
+                && (a.position, a.orientation, a.low, a.high)
+                    == (b.position, b.orientation, b.low, b.high)
+        };
+        if cavity.side != self.side || memory.ground != self.ground {
+            return self.trace(&cavity.inside);
+        }
+        // Les corps restés en place gardent leur ordre : à distance égale, il décide.
+        let mut ranks = vec![None; memory.walls.len()];
+        let mut changed = Vec::new();
+        let mut next = 0;
+        for (rank, wall) in self.walls.iter().enumerate() {
+            match (next..ranks.len()).find(|&old| same(&memory.walls[old], wall)) {
+                Some(old) => {
+                    ranks[old] = Some(rank);
+                    next = old + 1;
+                }
+                None => changed.push([wall.low, wall.high]),
+            }
+        }
+        let gone = memory.walls.iter().zip(&ranks).filter(|(_, r)| r.is_none());
+        changed.extend(gone.map(|(wall, _)| [wall.low, wall.high]));
+        let before = Before {
+            memory,
+            changed,
+            ranks,
+        };
+        self.retrace(&cavity.inside, Some(&before))
+    }
+
+    fn retrace(&self, inside: &[DVec3], before: Option<&Before<'_>>) -> Trace {
+        match self.fill(inside, &HashSet::new(), before) {
             (_, false, _) => Trace::Open,
             (cells, true, _) if cells.is_empty() => Trace::Lost,
-            (cells, true, _) => Trace::Closed(self.measure(&cells)),
+            (cells, true, _) => Trace::Closed(self.measure(&cells, before)),
         }
+    }
+
+    /// [`Self::is_free`], repris de la mesure précédente quand rien n'a bougé là.
+    fn is_open(&self, cell: Cell, before: Option<&Before<'_>>) -> bool {
+        let known = before.and_then(|before| {
+            let mark = before.memory.marks[before.memory.grid.place(cell)?];
+            let known = mark == CORE || mark & SOLID != 0;
+            (known && before.is_quiet(self.center(cell), self.side)).then_some(mark == CORE)
+        });
+        known.unwrap_or_else(|| self.is_free(cell))
     }
 
     /// Mailles franchissables reliées au premier départ qui en est une, et vrai si le
     /// volume est fermé. Le dernier vrai : il communique avec le dehors, ce qui vaut pour
     /// tout départ, à la différence d'un volume trop grand pour la grille. `outside` : mailles
     /// dont on sait déjà qu'elles y communiquent.
-    fn fill(&self, from: &[DVec3], outside: &HashSet<Cell>) -> (Vec<Cell>, bool, bool) {
+    fn fill(
+        &self,
+        from: &[DVec3],
+        outside: &HashSet<Cell>,
+        before: Option<&Before<'_>>,
+    ) -> (Vec<Cell>, bool, bool) {
         let Some(start) = (from.iter())
             .map(|&x| self.cell(x))
-            .find(|&cell| self.is_free(cell))
+            .find(|&cell| self.is_open(cell, before))
         else {
             return (Vec::new(), true, false);
         };
@@ -332,7 +481,7 @@ impl<'a> Enclosure<'a> {
                     if outside.contains(&beside) {
                         return (cells, false, true);
                     }
-                    if !self.is_free(beside) {
+                    if !self.is_open(beside, before) {
                         continue;
                     }
                     let x = self.center(beside);
@@ -347,50 +496,77 @@ impl<'a> Enclosure<'a> {
         (cells, true, false)
     }
 
-    fn measure(&self, cells: &[Cell]) -> Cavity {
+    fn measure(&self, cells: &[Cell], before: Option<&Before<'_>>) -> Cavity {
         let h = self.side;
         // Mailles du bord, et les mailles franchissables d'où on les voit.
         // Dans une boîte pleine : bien plus rapide qu'une table de hachage.
         let from: Cell = std::array::from_fn(|a| cells.iter().map(|c| c[a]).min().unwrap_or(0) - 1);
         let size: Cell =
             std::array::from_fn(|a| cells.iter().map(|c| c[a]).max().unwrap_or(0) + 2 - from[a]);
+        let grid = Grid { from, size };
         let place = |c: Cell| {
-            let [x, y, z]: [usize; 3] = std::array::from_fn(|a| (c[a] - from[a]) as usize);
-            x + size[0] as usize * (y + size[1] as usize * z)
+            let [x, y, z]: Cell = std::array::from_fn(|a| c[a] - from[a]);
+            (x + size[0] * (y + size[1] * z)) as usize
         };
-        let around = |c: Cell| {
-            (0..27).map(move |k| [c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1])
-        };
-        /// Maille franchissable, et maille du bord déjà notée.
-        const CORE: u8 = 1;
-        const EDGE: u8 = 2;
-        let mut marks = vec![0; size.iter().map(|&s| s as usize).product()];
+        let mut marks = vec![UNSEEN; size.iter().map(|&s| s as usize).product()];
         for &cell in cells {
             marks[place(cell)] = CORE;
         }
         let mut border = Vec::new();
         for &cell in cells {
-            for beside in around(cell) {
+            for (k, beside) in around(cell).enumerate() {
                 let mark = &mut marks[place(beside)];
-                if *mark == 0 {
-                    *mark = EDGE;
+                if *mark == UNSEEN {
+                    *mark = EDGE + border.len() as u32;
                     border.push(beside);
+                }
+                // Le remplissage l'a essayée : elle touche par une face.
+                if *mark != CORE && matches!(k, 4 | 10 | 12 | 14 | 16 | 22) {
+                    *mark |= SOLID;
                 }
             }
         }
-        let mut volume = cells.len() as f64 * h.powi(3);
-        let mut faces = Vec::new();
-        let mut slits = Vec::new();
-        let inside = |c: &Cell| {
-            (0..3).all(|a| (0..size[a]).contains(&(c[a] - from[a]))) && marks[place(*c)] == CORE
+        let inside = |c: &Cell| grid.place(*c).is_some_and(|k| marks[k] == CORE);
+        let pattern = |c: Cell| {
+            (around(c).enumerate()).fold(0, |bits, (k, c)| bits | u32::from(inside(&c)) << k)
         };
-        let blocks: Vec<&[Cell]> = border.chunks(BLOCK).collect();
-        let parts = (self.compute).map_from(2, blocks.len(), |k| self.edges(blocks[k], inside));
-        for (part, touched, open) in parts {
-            volume += part;
-            faces.extend(touched);
-            slits.extend(open);
+        // Mesure précédente de chaque maille, si elle vaut encore.
+        let kept: Vec<Option<usize>> = (border.iter())
+            .map(|&cell| {
+                let before = before?;
+                let memory = before.memory;
+                let mark = memory.marks[memory.grid.place(cell)?] & !SOLID;
+                let rank = mark.checked_sub(EDGE)? as usize;
+                let edge = &memory.edges[rank];
+                (before.is_quiet(self.center(cell), edge.reach) && edge.around == pattern(cell))
+                    .then_some(rank)
+            })
+            .collect();
+        let new: Vec<Cell> = (border.iter().zip(&kept))
+            .filter(|(_, kept)| kept.is_none())
+            .map(|(&cell, _)| cell)
+            .collect();
+        let blocks: Vec<&[Cell]> = new.chunks(BLOCK).collect();
+        let blocks =
+            (self.compute).map_from(2, blocks.len(), |k| self.edges(blocks[k], inside, pattern));
+        let mut measured =
+            (blocks.iter()).flat_map(|block| (0..block.edges.len()).map(move |k| (block, k)));
+        let mut all = Block::default();
+        for kept in &kept {
+            if let (Some(rank), Some(before)) = (*kept, before) {
+                let memory = before.memory;
+                all.take(&memory.edges, &memory.faces, &memory.slits, rank, |wall| {
+                    before.renamed(wall)
+                });
+            } else if let Some((block, rank)) = measured.next() {
+                all.take(&block.edges, &block.faces, &block.slits, rank, |wall| wall);
+            }
         }
+        // Par paquets fixes : la somme ne dépend pas de ce qui est repris.
+        let volume = (all.edges.chunks(BLOCK))
+            .map(|edges| edges.iter().flat_map(|e| e.parts).fold(0.0, |a, b| a + b))
+            .fold(cells.len() as f64 * h.powi(3), |a, b| a + b);
+        let (mut faces, slits) = (all.faces.clone(), all.slits.clone());
         balance(&mut faces);
         let mut centers: Vec<DVec3> = cells.iter().map(|&cell| self.center(cell)).collect();
         centers.sort_by(|a, b| a.z.total_cmp(&b.z));
@@ -406,23 +582,28 @@ impl<'a> Enclosure<'a> {
             inside,
             cells: centers,
             side: h,
+            memory: Box::new(Memory {
+                walls: self.walls.to_vec(),
+                ground: self.ground,
+                grid,
+                marks,
+                edges: all.edges,
+                faces: all.faces,
+                slits: all.slits,
+            }),
         }
     }
 
-    /// Part libre (m³) de ces mailles du bord, leurs faces et leurs fentes. `inside` : vrai pour
-    /// une maille franchissable.
+    /// Part libre de ces mailles du bord, leurs faces et leurs fentes. `inside` : vrai pour
+    /// une maille franchissable ; `pattern` : celles qui entourent une maille.
     fn edges(
         &self,
         border: &[Cell],
         inside: impl Fn(&Cell) -> bool,
-    ) -> (f64, Vec<Face>, Vec<Slit>) {
+        pattern: impl Fn(Cell) -> u32,
+    ) -> Block {
         let h = self.side;
-        let around = |c: Cell| {
-            (0..27).map(move |k| [c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1])
-        };
-        let mut volume = 0.0;
-        let mut faces = Vec::new();
-        let mut slits = Vec::new();
+        let mut out = Block::default();
         // Corps vus de chaque maille franchissable : plusieurs mailles du bord s'en servent.
         let mut seen: HashMap<Cell, Vec<Gap>> = HashMap::new();
         let mut gaps = Vec::new();
@@ -434,6 +615,9 @@ impl<'a> Enclosure<'a> {
             eyes.sort_by_key(|eye| (far(eye), *eye));
             // Une maille coupée par une cloison mince est vue de ses deux côtés.
             let mut sides: Vec<DVec3> = Vec::new();
+            let mut parts = [0.0; 3];
+            // Ce que la mesure de cette maille a regardé.
+            let mut reach = h;
             for eye in eyes {
                 if sides.len() == 1 && far(&eye) > 1 {
                     break;
@@ -447,6 +631,7 @@ impl<'a> Enclosure<'a> {
                 });
                 gaps.clone_from(known);
                 let eye = self.center(eye);
+                reach = reach.max(x.distance(eye) + 2.6 * h);
                 for gap in &mut gaps {
                     gap.distance += gap.normal.dot(x - eye);
                 }
@@ -464,7 +649,7 @@ impl<'a> Enclosure<'a> {
                 let Some(first) = around.first() else {
                     // Rien ici : la maille est tout entière dans le volume.
                     if sides.is_empty() {
-                        volume += h.powi(3);
+                        parts[0] = h.powi(3);
                     }
                     break;
                 };
@@ -477,7 +662,7 @@ impl<'a> Enclosure<'a> {
                         .map(|gap| (DEEP - gap.distance).max(0.0) * gap.normal)
                         .sum::<DVec3>();
                 let share = |gap: &Gap| (0.5 + gap.distance / h).clamp(0.0, 1.0);
-                volume += h.powi(3) * around.iter().map(share).product::<f64>();
+                parts[sides.len() - 1] = h.powi(3) * around.iter().map(share).product::<f64>();
                 let edge = |gap: &Gap| gap.distance > -0.5 * h && gap.distance <= 0.5 * h;
                 for (k, gap) in around.iter().enumerate() {
                     let others = |skip: &[usize]| -> f64 {
@@ -497,7 +682,7 @@ impl<'a> Enclosure<'a> {
                             .filter(|(i, gap)| *i != k && edge(gap))
                             .map(|(_, gap)| 0.5 * (0.5 * h - gap.distance) * gap.normal)
                             .sum();
-                        faces.push(Face {
+                        out.faces.push(Face {
                             wall: gap.wall,
                             point: x + middle - gap.distance * gap.normal,
                             area: -area * gap.normal,
@@ -510,13 +695,15 @@ impl<'a> Enclosure<'a> {
                                 continue;
                             }
                             // Du côté où elle est ouverte.
-                            let wide = |on, past, probe: &mut Vec<Gap>| {
-                                (self.slit(front, on, past, probe), on, past)
+                            let mut wide = |on, past| {
+                                let (width, point) = self.slit(front, on, past, &mut probe);
+                                reach = reach.max(x.distance(point) + 1.1 * h);
+                                (width, on, past)
                             };
-                            let one = wide(gap, other, &mut probe);
-                            let two = wide(other, gap, &mut probe);
+                            let one = wide(gap, other);
+                            let two = wide(other, gap);
                             let (width, on, past) = if two.0 > one.0 { two } else { one };
-                            slits.push(Slit {
+                            out.slits.push(Slit {
                                 point: front - on.distance.max(DEEP) * on.normal,
                                 walls: [on.wall, past.wall],
                                 normal: on.normal,
@@ -528,23 +715,57 @@ impl<'a> Enclosure<'a> {
                     }
                 }
             }
+            out.edges.push(Edge {
+                parts,
+                reach,
+                around: pattern(cell),
+                ends: [out.faces.len(), out.slits.len()],
+            });
         }
-        (volume, faces, slits)
+        out
     }
 
     /// Jeu (m) entre le corps `past` et la face de `on`, le long de l'arête qu'ils forment.
-    /// `front` : point du volume devant leurs deux faces.
-    fn slit(&self, front: DVec3, on: &Gap, past: &Gap, gaps: &mut Vec<Gap>) -> f64 {
+    /// `front` : point du volume devant leurs deux faces. Rend aussi le point sondé.
+    fn slit(&self, front: DVec3, on: &Gap, past: &Gap, gaps: &mut Vec<Gap>) -> (f64, DVec3) {
         // Sur la face de `on`, un peu au-delà de celle de `past` : dans la fente s'il y en a.
         let point = front
             - on.distance.max(DEEP) * on.normal
             - (past.distance.max(DEEP) + DEEP) * past.normal;
         gaps.clear();
         gaps.extend(self.within(point, 1.0));
-        (gaps.iter())
+        let width = (gaps.iter())
             .filter(|gap| gap.wall != on.wall)
             .map(|gap| gap.distance)
-            .fold(self.side, f64::min)
+            .fold(self.side, f64::min);
+        (width, point)
+    }
+}
+
+impl Block {
+    /// Ajoute la maille `rank` d'une autre mesure, dont les corps changent de rang.
+    fn take(
+        &mut self,
+        edges: &[Edge],
+        faces: &[Face],
+        slits: &[Slit],
+        rank: usize,
+        renamed: impl Fn(Option<usize>) -> Option<usize>,
+    ) {
+        let edge = edges[rank];
+        let from = rank.checked_sub(1).map_or([0, 0], |k| edges[k].ends);
+        (self.faces).extend(faces[from[0]..edge.ends[0]].iter().map(|face| Face {
+            wall: renamed(face.wall),
+            ..*face
+        }));
+        (self.slits).extend(slits[from[1]..edge.ends[1]].iter().map(|slit| Slit {
+            walls: slit.walls.map(&renamed),
+            ..*slit
+        }));
+        self.edges.push(Edge {
+            ends: [self.faces.len(), self.slits.len()],
+            ..edge
+        });
     }
 }
 

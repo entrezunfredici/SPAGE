@@ -1802,8 +1802,41 @@ impl Structures {
             .into_iter()
             .filter_map(|j| Some((j, self.link(assembly, states, j)?)))
             .unzip();
+        // Dans le repère d'un corps libre, ses pièces et ses liaisons ne bougent jamais : la
+        // factorisation sert à tous les pas, même s'il tourne.
+        let turn = (!assembly.anchored)
+            .then(|| states[0].orientation * self.pieces[&assembly.parts[0]].rotation.inverse());
+        if let Some(turn) = turn {
+            let back = turn.inverse();
+            for (load, id) in loads.iter_mut().zip(&assembly.parts) {
+                *load = Load {
+                    center: self.pieces[id].offset,
+                    force: back * load.force,
+                    moment: back * load.moment,
+                };
+            }
+        }
+        let place = |link: &Link, j: usize| -> Link {
+            if turn.is_none() {
+                return *link;
+            }
+            let (joint, piece) = (&self.joints[j], &self.pieces[&assembly.parts[link.a]]);
+            Link {
+                center: piece.offset + piece.rotation * joint.center,
+                axes: joint.axes.map(|axis| piece.rotation * axis),
+                ..*link
+            }
+        };
         let efforts = loop {
-            let efforts = solve_kept(&mut assembly.factors.borrow_mut(), &loads, &links);
+            let placed: Vec<Link> = (links.iter().zip(&joints))
+                .map(|(link, &j)| place(link, j))
+                .collect();
+            let mut efforts = solve_kept(&mut assembly.factors.borrow_mut(), &loads, &placed);
+            if let Some(turn) = turn {
+                for effort in &mut efforts {
+                    (effort.force, effort.moment) = (turn * effort.force, turn * effort.moment);
+                }
+            }
             let before = joints.len();
             (joints, links) = joints
                 .iter()

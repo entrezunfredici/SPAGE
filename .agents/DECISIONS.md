@@ -55,6 +55,9 @@
 | [ADR 0052 — Élan gardé par les contacts, fer mieux coupé et vitesse](design/adr/0052-shared-momentum-and-finer-iron.md) | Accepté, implémenté |
 | [ADR 0053 — Gravitation et relativité en domaines à part](design/adr/0053-gravitation-and-relativity.md) | Accepté, implémenté |
 | [ADR 0054 — Jonctions P-N entre les pièces](design/adr/0054-junctions-and-semiconductors.md) | Accepté, implémenté |
+| [ADR 0055 — Radioactivité portée par les matières](design/adr/0055-radioactivity-from-materials.md) | Accepté, implémenté |
+| [ADR 0056 — Puces programmables](design/adr/0056-programmable-chips.md) | Accepté, implémenté |
+| [ADR 0057 — Neutrons en flux, fission, fusion et plasmas](design/adr/0057-neutron-flux-fission-plasmas.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

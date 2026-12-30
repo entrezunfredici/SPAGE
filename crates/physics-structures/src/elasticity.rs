@@ -34,7 +34,7 @@ impl Material {
             "FONTE" => (5e-3, true),
             // Métaux mous.
             "ETAIN" | "INDIUM" | "THALLIUM" | "BISMUTH" | "LITHIUM" | "SODIUM" | "POTASSIUM"
-            | "RUBIDIUM" | "CESIUM" => (2e-2, true),
+            | "RUBIDIUM" | "CESIUM" | "CESIUM 137" => (2e-2, true),
             "PIN" | "CHENE" => (1e-2, true),
             _ => match self.family {
                 Family::Wood | Family::Stone => (1e-2, true),
@@ -92,13 +92,13 @@ fn modulus(name: &str) -> (f64, f64, bool) {
         "CHROME" => read(279.0, 0.21),
         "MANGANESE" => guess(198.0, 0.25),
         "FER" => read(211.0, 0.29),
-        "COBALT" => read(209.0, 0.31),
+        "COBALT" | "COBALT 60" => read(209.0, 0.31),
         "NICKEL" => read(200.0, 0.31),
         "CUIVRE" => read(130.0, 0.34),
         "ZINC" => read(108.0, 0.25),
         "GALLIUM" => guess(10.0, 0.45),
         "RUBIDIUM" => guess(2.4, 0.35),
-        "STRONTIUM" => guess(16.0, 0.28),
+        "STRONTIUM" | "STRONTIUM 90" => guess(16.0, 0.28),
         "YTTRIUM" => read(63.5, 0.243),
         "ZIRCONIUM" => read(68.0, 0.34),
         "NIOBIUM" => read(105.0, 0.40),
@@ -112,7 +112,7 @@ fn modulus(name: &str) -> (f64, f64, bool) {
         "CADMIUM" => read(50.0, 0.30),
         "INDIUM" => guess(11.0, 0.45),
         "ETAIN" => read(50.0, 0.36),
-        "CESIUM" => guess(1.7, 0.35),
+        "CESIUM" | "CESIUM 137" => guess(1.7, 0.35),
         "BARYUM" => guess(13.0, 0.28),
         "LANTHANE" => read(36.6, 0.280),
         "CERIUM" => read(33.6, 0.24),
@@ -141,7 +141,7 @@ fn modulus(name: &str) -> (f64, f64, bool) {
         "PLOMB" => read(16.0, 0.44),
         "BISMUTH" => read(32.0, 0.33),
         "THORIUM" => read(79.0, 0.27),
-        "URANIUM" => read(208.0, 0.23),
+        "URANIUM" | "URANIUM ENRICHI" => read(208.0, 0.23),
         "PLUTONIUM" => read(96.0, 0.21),
         "POLONIUM" | "RADIUM" => guess(20.0, 0.3),
         "ACTINIUM" | "AMERICIUM" | "CURIUM" | "BERKELIUM" | "CALIFORNIUM" | "EINSTEINIUM" => {
@@ -165,11 +165,18 @@ fn modulus(name: &str) -> (f64, f64, bool) {
         "SEL GEMME" => guess(37.0, 0.25),
         "BRONZE HUILE" => guess(60.0, 0.25),
         // Silicium polycristallin, et les cristaux des DEL (ordre de grandeur).
-        "SILICIUM P" | "SILICIUM N" => guess(160.0, 0.22),
+        "SILICIUM P" | "SILICIUM N" | "SILICIUM P+" | "SILICIUM N+" => guess(160.0, 0.22),
         "ALINGAP P" | "ALINGAP N" => guess(100.0, 0.3),
         "INGAN P" | "INGAN N" => guess(290.0, 0.18),
         "PTFE" => guess(0.5, 0.46),
         "BATTERIE" => guess(1.5, 0.4),
+        "MICROCONTROLEUR" | "MICROPROCESSEUR" | "MEMOIRE RAM" | "MEMOIRE FLASH" => {
+            guess(20.0, 0.25)
+        }
+        "CONDENSATEUR" => guess(2.0, 0.35),
+        "CARBONE" => guess(10.0, 0.2),
+        "GRAPHITE" => guess(10.0, 0.2),
+        "CARBURE DE BORE" => guess(450.0, 0.17),
         "AIMANT NEODYME" => guess(160.0, 0.24),
         "AIMANT FERRITE" => guess(180.0, 0.28),
         _ => guess(50.0, 0.3),

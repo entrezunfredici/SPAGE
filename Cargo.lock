@@ -1513,11 +1513,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "physics-neutronics"
+version = "0.1.0"
+
+[[package]]
 name = "physics-optics"
 version = "0.1.0"
 dependencies = [
  "engine-core",
 ]
+
+[[package]]
+name = "physics-plasma"
+version = "0.1.0"
+
+[[package]]
+name = "physics-radioactivity"
+version = "0.1.0"
 
 [[package]]
 name = "physics-relativity"
@@ -1837,7 +1849,10 @@ dependencies = [
  "physics-electromagnetism",
  "physics-fluids",
  "physics-gravitation",
+ "physics-neutronics",
  "physics-optics",
+ "physics-plasma",
+ "physics-radioactivity",
  "physics-relativity",
  "physics-structures",
  "physics-thermal",

@@ -173,3 +173,61 @@ fn openings_and_crushed_volumes_are_told() {
         Trace::Lost
     );
 }
+
+#[test]
+fn following_a_volume_gives_the_same_bits_as_a_fresh_measure() {
+    let turn = DQuat::from_rotation_z(0.2);
+    let size = DVec3::new(0.7, 0.6, 0.5);
+    let mut walls = chest(size, 0.05, DVec3::ZERO, turn, 5e-4);
+    let block = wall(
+        &Cuboid::new(DVec3::splat(0.05)).unwrap(),
+        DVec3::new(0.1, 0.05, -0.1),
+        DQuat::from_rotation_x(0.4),
+    );
+    let ball = wall(
+        &Cylinder::new(0.06, 0.05).unwrap(),
+        DVec3::new(-0.15, 0.1, 0.05),
+        DQuat::IDENTITY,
+    );
+    walls.insert(2, block);
+    let mut cavity = closed(&walls, 0.03, DVec3::ZERO);
+    let mut changes = 0;
+    for step in 0..60_u32 {
+        let wave = f64::from(step);
+        match step {
+            // Une pièce apparaît au milieu de la liste, puis une autre s'en va.
+            20 => walls.insert(1, ball.clone()),
+            40 => drop(walls.remove(3)),
+            _ => {}
+        }
+        // Un corps glisse, le couvercle se soulève un peu, tout le reste est immobile.
+        let slid = walls.len().min(8) - 1;
+        let shift = match step % 3 {
+            0 => DVec3::Z * 2e-4 * wave.sin(),
+            1 => DVec3::ZERO,
+            _ => DVec3::X * 1e-3 * wave.cos(),
+        };
+        for rank in [slid, 2] {
+            let wall = &mut walls[rank];
+            wall.position += shift;
+            wall.low += shift;
+            wall.high += shift;
+        }
+        let around = Enclosure::new(&walls, None, 0.03);
+        let fresh = around.trace(&cavity.inside);
+        let followed = around.follow(&cavity);
+        assert_eq!(fresh, followed, "pas {step}");
+        let Trace::Closed(next) = followed else {
+            panic!("ouvert au pas {step}");
+        };
+        changes += u32::from(next.volume.to_bits() != cavity.volume.to_bits());
+        cavity = next;
+    }
+    assert!(changes > 30, "{changes}");
+    // Le couvercle ôté, le suivi le voit aussi.
+    walls.pop();
+    assert_eq!(
+        Enclosure::new(&walls, None, 0.03).follow(&cavity),
+        Trace::Open
+    );
+}

@@ -1,0 +1,10 @@
+[package]
+name = "physics-plasma"
+description = "Plasmas : grandeurs caractéristiques, ionisation, claquage et fusion thermonucléaire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

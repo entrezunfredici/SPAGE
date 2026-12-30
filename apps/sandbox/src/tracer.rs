@@ -132,7 +132,7 @@ pub fn solids(scene: &Scene) -> Result<Solids, String> {
     })
 }
 
-pub fn body(surface: &Surface, orientation: DQuat) -> [Row; 5] {
+pub fn body(surface: &Surface, orientation: DQuat, film: bool) -> [Row; 5] {
     let nothing = [0.0; 4];
     let (kind, index, second, finish) = match surface {
         Surface::Transparent { index, absorption } => {
@@ -154,7 +154,7 @@ pub fn body(surface: &Surface, orientation: DQuat) -> [Row; 5] {
         second,
         turn(orientation),
         finish,
-        words([kind, 0, 0, 0]),
+        words([kind, u32::from(film), 0, 0]),
     ]
 }
 
@@ -210,7 +210,8 @@ impl Tracer {
         }
         let bodies: Vec<[Row; 5]> = scene
             .surfaces()
-            .map(|(surface, orientation)| body(surface, orientation))
+            .enumerate()
+            .map(|(i, (surface, orientation))| body(surface, orientation, scene.air_film(i)))
             .collect();
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());

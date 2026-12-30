@@ -198,6 +198,14 @@ pub fn lines(scene: &View, status: &Status<'_>) -> Vec<String> {
         lines.push(status.message.to_string());
         return lines;
     }
+    // Une scène de démonstration ne montre que ses lignes, pour laisser voir le
+    // dessin ; poser et bouger restent possibles.
+    if scene.showcase() && status.placing.is_none() && status.sizes.is_none() {
+        lines.extend_from_slice(scene.notes());
+        lines.push(status.message.to_string());
+        lines.push("CLIC DROIT: POSER   ZQSD: BOUGER   O: MENU".into());
+        return lines;
+    }
     if status.drilling {
         lines.push("MODE TROU: CLIC DROIT PERCE, HAUTEUR = PROFONDEUR   (B: QUITTER)".into());
     }

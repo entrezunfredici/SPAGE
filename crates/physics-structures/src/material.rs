@@ -229,6 +229,10 @@ pub const MATERIALS: &[Material] = &[
     m("MARBRE", Family::Stone, 2600.0, [3.2, 64.4, 5.4], false, [0.86, 0.86, 0.88]),
     m("ARDOISE", Family::Stone, 2750.0, [3.5, 95.0, 3.2], false, [0.28, 0.32, 0.38]),
     m("BETON", Family::Stone, 2700.0, [2.8, 43.0, 2.8], true, [0.62, 0.62, 0.60]),
+    // Carbone aggloméré : la matière des résistances.
+    m("CARBONE", Family::Stone, 2000.0, [5.0, 40.0, 5.0], true, [0.35, 0.24, 0.16]),
+    m("GRAPHITE", Family::Stone, 1700.0, [30.0, 100.0, 15.0], true, [0.16, 0.16, 0.17]),
+    m("CARBURE DE BORE", Family::Stone, 2520.0, [300.0, 2000.0, 200.0], true, [0.10, 0.10, 0.12]),
     // Une céramique, comme la brique, mais aimantée.
     m("AIMANT FERRITE", Family::Stone, 4900.0, [34.0, 700.0, 34.0], true, [0.22, 0.22, 0.24]),
     m("BRIQUE", Family::Stone, 1900.0, [2.8, 80.0, 2.8], true, [0.70, 0.30, 0.22]),
@@ -260,12 +264,14 @@ pub const MATERIALS: &[Material] = &[
     m("MANGANESE", Family::Metal, 7210.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("FER", Family::Metal, 7860.0, [350.0, 350.0, 210.0], false, [0.42, 0.40, 0.40]),
     m("COBALT", Family::Metal, 8900.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
+    m("COBALT 60", Family::Metal, 8900.0, [50.0, 50.0, 30.0], true, [0.45, 0.62, 0.42]),
     m("NICKEL", Family::Metal, 8908.0, [160.0, 160.0, 96.0], false, [0.60, 0.62, 0.66]),
     m("CUIVRE", Family::Metal, 8960.0, [210.0, 210.0, 126.0], false, [0.80, 0.46, 0.30]),
     m("ZINC", Family::Metal, 7140.0, [200.0, 200.0, 120.0], false, [0.60, 0.62, 0.66]),
     m("GALLIUM", Family::Metal, 5910.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("RUBIDIUM", Family::Metal, 1532.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("STRONTIUM", Family::Metal, 2640.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
+    m("STRONTIUM 90", Family::Metal, 2640.0, [50.0, 50.0, 30.0], true, [0.45, 0.62, 0.42]),
     m("YTTRIUM", Family::Metal, 4472.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("ZIRCONIUM", Family::Metal, 6520.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("NIOBIUM", Family::Metal, 8570.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
@@ -279,6 +285,7 @@ pub const MATERIALS: &[Material] = &[
     m("INDIUM", Family::Metal, 7310.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("ETAIN", Family::Metal, 7265.0, [15.0, 15.0, 9.0], false, [0.60, 0.62, 0.66]),
     m("CESIUM", Family::Metal, 1930.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
+    m("CESIUM 137", Family::Metal, 1930.0, [50.0, 50.0, 30.0], true, [0.45, 0.62, 0.42]),
     m("BARYUM", Family::Metal, 3510.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("LANTHANE", Family::Metal, 6162.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("CERIUM", Family::Metal, 6770.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
@@ -312,6 +319,7 @@ pub const MATERIALS: &[Material] = &[
     m("THORIUM", Family::Metal, 11700.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("PROTACTINIUM", Family::Metal, 15370.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("URANIUM", Family::Metal, 19100.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
+    m("URANIUM ENRICHI", Family::Metal, 18750.0, [50.0, 50.0, 30.0], true, [0.45, 0.62, 0.42]),
     m("NEPTUNIUM", Family::Metal, 20200.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("PLUTONIUM", Family::Metal, 19816.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
     m("AMERICIUM", Family::Metal, 12000.0, [50.0, 50.0, 30.0], true, [0.60, 0.62, 0.66]),
@@ -338,6 +346,8 @@ pub const MATERIALS: &[Material] = &[
     // Semi-conducteurs dopés : silicium, et les deux cristaux des DEL.
     brittle("SILICIUM P", Family::Mineral, 2330.0, 120.0, [0.30, 0.32, 0.45]),
     brittle("SILICIUM N", Family::Mineral, 2330.0, 120.0, [0.42, 0.42, 0.48]),
+    brittle("SILICIUM P+", Family::Mineral, 2330.0, 120.0, [0.20, 0.22, 0.40]),
+    brittle("SILICIUM N+", Family::Mineral, 2330.0, 120.0, [0.30, 0.30, 0.38]),
     brittle("ALINGAP P", Family::Mineral, 4400.0, 100.0, [0.45, 0.12, 0.10]),
     brittle("ALINGAP N", Family::Mineral, 4400.0, 100.0, [0.62, 0.22, 0.16]),
     brittle("INGAN P", Family::Mineral, 6100.0, 300.0, [0.10, 0.16, 0.42]),
@@ -345,6 +355,12 @@ pub const MATERIALS: &[Material] = &[
     m("PTFE", Family::Plastic, 2170.0, [25.0, 25.0, 15.0], true, [0.94, 0.94, 0.92]),
     // Batterie au plomb de voiture, vue comme une matière : 17 kg pour 8,5 L, boîtier de plastique.
     m("BATTERIE", Family::Plastic, 2000.0, [30.0, 30.0, 18.0], true, [0.13, 0.13, 0.15]),
+    // Composants : puces et condensateur, dans leurs boîtiers.
+    m("MICROCONTROLEUR", Family::Plastic, 1900.0, [60.0, 100.0, 36.0], true, [0.08, 0.08, 0.09]),
+    m("MICROPROCESSEUR", Family::Plastic, 2300.0, [60.0, 100.0, 36.0], true, [0.20, 0.22, 0.24]),
+    m("MEMOIRE RAM", Family::Plastic, 1900.0, [60.0, 100.0, 36.0], true, [0.06, 0.22, 0.10]),
+    m("MEMOIRE FLASH", Family::Plastic, 1900.0, [60.0, 100.0, 36.0], true, [0.22, 0.08, 0.22]),
+    m("CONDENSATEUR", Family::Plastic, 1400.0, [30.0, 30.0, 18.0], true, [0.10, 0.20, 0.45]),
 ];
 
 #[cfg(test)]

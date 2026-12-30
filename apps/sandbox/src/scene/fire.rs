@@ -59,6 +59,11 @@ const PARTS: u32 = 4;
 const TO_AIR: f64 = 15.0;
 const TO_LIQUID: f64 = 1000.0;
 const EMISSIVITY: f64 = 0.9;
+const STEFAN: f64 = 5.670_374e-8;
+/// Température (K) des suies qui éclairent dans une flamme, et celle au-dessus de laquelle
+/// une pièce éclaire assez pour compter.
+const SOOT: f64 = 1400.0;
+const GLOWING: f64 = 900.0;
 /// Chaleur pour chauffer 1 kg d'eau de 20 à 100 °C et la faire bouillir, en J/kg.
 const STEAMING: f64 = 2.59e6;
 /// Chalumeau : durée d'un coup (s), et flux (W/m²).
@@ -233,6 +238,10 @@ impl Piece {
             (_, "MAGNESIUM") => [156.0, 1020.0],
             (_, "LITHIUM") => [85.0, 3580.0],
             (_, "SODIUM") => [142.0, 1230.0],
+            // Les cristaux des semi-conducteurs conduisent bien la chaleur.
+            (_, name) if name.starts_with("SILICIUM") => [148.0, 700.0],
+            (_, name) if name.starts_with("INGAN") => [130.0, 490.0],
+            (_, name) if name.starts_with("ALINGAP") => [10.0, 400.0],
             (Family::Alloy | Family::Metal, _) => [45.0, 500.0],
             (Family::Plastic, _) => [0.25, 1000.0],
             _ => [1.5, 850.0],
@@ -823,6 +832,39 @@ impl Fires {
         }
     }
 
+    /// Ce qui rayonne assez pour compter : les flammes, et les pièces au rouge.
+    pub fn glows(&self) -> impl Iterator<Item = Glow> + '_ {
+        let flames: Vec<(usize, DVec3, f64)> = (self.gas.iter())
+            .flat_map(|gas| {
+                let share = RADIATED / (1.0 - RADIATED) * gas.side.powi(3);
+                let powers = gas.flow.flames().unwrap_or_default();
+                (powers.iter().enumerate().filter(|(_, p)| **p > 0.0))
+                    .map(move |(i, p)| (i, gas.origin + gas.flow.grid().cell_center(i), p * share))
+            })
+            .collect();
+        let side = self.gas.as_ref().map_or(0.0, |gas| gas.side);
+        let flames = grouped(&flames)
+            .into_iter()
+            .map(move |(place, cells)| Glow {
+                part: None,
+                place,
+                power: cells.iter().map(|(.., power)| power).sum(),
+                area: 6.0 * side * side,
+                temperature: SOOT,
+            });
+        let red = (self.pieces.iter()).filter_map(|(id, piece)| {
+            let t = piece.skin.surface();
+            (t > GLOWING).then(|| Glow {
+                part: Some(*id),
+                place: piece.place.0,
+                power: EMISSIVITY * STEFAN * t.powi(4) * piece.area,
+                area: piece.area,
+                temperature: t,
+            })
+        });
+        flames.chain(red)
+    }
+
     /// Couleur d'une pièce que le feu a changée : noircie, ou rougeoyante.
     pub fn color(&self, id: PartId, plain: [f32; 3]) -> Option<[f32; 3]> {
         let piece = self.pieces.get(&id)?;
@@ -1055,6 +1097,16 @@ impl Fires {
         }
         drawn
     }
+}
+
+/// Une source de rayonnement : flamme ou pièce au rouge.
+pub struct Glow {
+    pub part: Option<PartId>,
+    pub place: DVec3,
+    /// Puissance (W), surface (m²) et température (K).
+    pub power: f64,
+    pub area: f64,
+    pub temperature: f64,
 }
 
 /// Couleur de la flamme d'un métal : rouge vif, jaune ou blanche.

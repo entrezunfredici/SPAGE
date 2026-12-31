@@ -4,6 +4,7 @@ mod app;
 mod backdrop;
 mod build;
 mod camera;
+mod creations;
 mod enlarge;
 mod glide;
 mod hud;
@@ -30,6 +31,7 @@ mod spectacle;
 mod storage;
 mod sun;
 mod tracer;
+mod workshop;
 mod zones;
 
 use std::path::PathBuf;
@@ -42,7 +44,7 @@ use scene::{Kind, Scene, TIME_STEP};
 const USAGE: &str = "\
 Usage : sandbox [mur | tour | formes | chantier | mou | eau | lave | air | etats | fonte | ebullition
                 | feu | petrole | explosion | machine | pile | sodium
-                | gravitation | relativite | radioactivite | reacteur | fusion | plasma
+                | gravitation | relativite | radioactivite | reacteur | fusion | plasma | molecule
                 | chicago | instabilite
                 | rouille | melange | piston | vapeur | moteur | mecanismes
                 | circuit | aimant | bobine | roue] [options]
@@ -93,7 +95,7 @@ Commandes dans la fenêtre :
                   vapeur, moteur, mecanismes, circuit, aimant,
                   bobine, roue, diode, transistor, puce, solaire,
                   gravitation, relativite, radioactivite, reacteur,
-                  fusion, plasma, chicago et instabilite)
+                  fusion, plasma, chicago, instabilite et molecule)
   flèches         scène etats : température (gauche, droite), pression (haut, bas) ;
                   fonte et ebullition : chaleur du fond (haut, bas) ;
                   machine : cycle (gauche, droite), source chaude (haut, bas) ;
@@ -108,8 +110,14 @@ Commandes dans la fenêtre :
                   reacteur, chicago : barres (gauche, droite), temps (haut, bas) ;
                   instabilite : essai (gauche, droite), vitesse du temps (haut, bas) ;
                   fusion : machine (gauche, droite), densité (haut, bas) ;
-                  plasma : plasma (gauche, droite), température (haut, bas)
+                  plasma : plasma (gauche, droite), température (haut, bas) ;
+                  molecule : atome (gauche, droite), élément (haut, bas), puis
+                  N accrocher, F atome libre, B liaison, V marquer, L lier,
+                  X retirer, T température, G modèle, C vider, U charge,
+                  E hydrogènes d'office, R réactions, Entrée créer la matière
   Y               inventaire d'objets : poser un objet, enregistrer les siens
+                  L'atelier (menu, ligne ATELIER) modélise des pièces et les
+                  assemble en objets ; ses commandes sont écrites à l'écran
   Retour / P / H  recommencer / pause / aide
 
 Options :
@@ -120,16 +128,20 @@ Options :
   --objet <nom>               pose cet objet de l'inventaire avant la capture
   --seconds <s>               temps simulé avant la capture (défaut 0)
   --son <fichier.wav>         son des chocs pendant --seconds, sans fenêtre
+  --atelier                   ouvrir l'atelier : modéliser et assembler des pièces
   --direct                    commencer avec la lumière en direct
   --frames <n>                fermer après n images
 ";
 
 fn main() -> ExitCode {
+    // Les matières créées d’abord : les sauvegardes les désignent par leur nom.
+    creations::load(std::path::Path::new(creations::FOLDER));
     let mut args = std::env::args().skip(1);
     let mut kind = Kind::Site;
     let mut track = None::<PathBuf>;
     let (mut picture, mut passes) = (None::<PathBuf>, 64_u32);
     let mut live = false;
+    let mut atelier = false;
     let mut wanted = None::<String>;
     let mut engine = photo::Engine::Card;
     let (mut image, mut seconds, mut frames) = (None::<PathBuf>, 0.0_f64, None::<u64>);
@@ -193,6 +205,10 @@ fn main() -> ExitCode {
             }
             "explosion" => {
                 kind = Kind::Blast;
+                true
+            }
+            "molecule" => {
+                kind = Kind::Molecule;
                 true
             }
             "gravitation" => {
@@ -317,6 +333,10 @@ fn main() -> ExitCode {
                 .filter(|&value| value > 0)
                 .map(|value| passes = value)
                 .is_some(),
+            "--atelier" => {
+                atelier = true;
+                true
+            }
             "--direct" => {
                 live = true;
                 true
@@ -344,7 +364,7 @@ fn main() -> ExitCode {
     }
 
     let result = if image.is_none() && picture.is_none() && track.is_none() {
-        app::run(kind, frames, live)
+        app::run(kind, frames, live, atelier)
     } else {
         Scene::new(kind).map_err(Into::into).and_then(|mut scene| {
             let camera = Camera::for_scene(kind);

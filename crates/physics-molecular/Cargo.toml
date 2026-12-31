@@ -1,0 +1,13 @@
+[package]
+name = "physics-molecular"
+description = "Atomes et molécules : structure électronique élémentaire et dynamique moléculaire classique (UFF)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+
+[lints]
+workspace = true

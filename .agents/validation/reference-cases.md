@@ -895,3 +895,27 @@ Cas, références et tolérances : [fiche](../knowledge/physics/nuclear/radioact
 ## Neutrons, fission, plasmas et fusion
 
 Cas, références et tolérances : sections « Vérification » des fiches [neutrons](../knowledge/physics/nuclear/neutronics.md) et [plasmas](../knowledge/physics/plasma/plasmas-and-fusion.md).
+
+## Atomes et molécules
+
+[Fiche](../knowledge/physics/molecular/molecules.md). Tests : `crates/physics-molecular/src/tests.rs`. Les valeurs mesurées sont écrites de mémoire.
+
+| Cas | Référence | Tolérance |
+| --- | --- | --- |
+| H2 : fréquence, et période de la dynamique | `ω = √(k/μ)`, solution exacte | `1e-4` ; écart après une période sous 1 % de l'amplitude |
+| Gradient analytique | Différences finies (glycine, benzène, H2SO4, PH3) | `1e-5` relatif |
+| Longueurs : eau, méthane, ammoniac, CO2, éthane, éthylène, acétylène, benzène | Mesures | `0,04` Å (CO2 : `0,05`) |
+| Angles : eau, ammoniac, méthane, CO2, SF6 | Mesures ou géométrie idéale | 0,5 à 3 degrés |
+| Barrière de rotation de l'éthane | 2,9 kcal/mol mesurés | `0,4` kcal/mol |
+| Vibrations de l'eau | 1595, 3657, 3756 cm⁻¹ mesurés | 25 % (pliage), 15 % (liaisons) |
+| Glycine à 300 K, 5 ps | Énergie totale conservée | 1 % de l'énergie apportée |
+| Dimère de l'eau | `O···O` 2,98 Å, 5 kcal/mol mesurés | 0,3 Å ; 2,5 kcal/mol |
+| CO, ozone, ammonium | 1,128 Å ; 116,8° ; 109,47° | 0,08 Å ; 8° ; 2° |
+| PF5, XeF4 | Bipyramide trigonale, plan carré | 4° ; 6° sur la somme |
+| NaCl, MgO : densité et fusion | 2165 et 3580 kg/m³ ; 1074 et 3125 K | 200 et 300 kg/m³ ; 80 et 400 K (fusion calée sur ces deux sels) |
+| Éthanol (Joback et Zhao) | Ébullition 351 K, 789 kg/m³ | 25 K ; 80 kg/m³ |
+| Méthane : combustion | 50 MJ/kg | 2 MJ/kg |
+| Eau oxygénée : tenue | Calculée 411 K | 5 K |
+| Chaleur et liaisons | Eau à 300 K intacte ; H2O2 à 5000 K se rompt | Exact |
+
+Matières créées dans le monde (`cargo test -p sandbox created`) : un alliage d'étain fond au chalumeau, le trinitrobenzène détone, la glycine brûle, l'éthanol se verse sans mouiller. Ce sont des vérifications de comportement, pas des comparaisons à des mesures.

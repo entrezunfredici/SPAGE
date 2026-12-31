@@ -58,6 +58,8 @@
 | [ADR 0055 — Radioactivité portée par les matières](design/adr/0055-radioactivity-from-materials.md) | Accepté, implémenté |
 | [ADR 0056 — Puces programmables](design/adr/0056-programmable-chips.md) | Accepté, implémenté |
 | [ADR 0057 — Neutrons en flux, fission, fusion et plasmas](design/adr/0057-neutron-flux-fission-plasmas.md) | Accepté, implémenté |
+| [ADR 0058 — Atelier : pièces modélisées et assemblées](design/adr/0058-workshop-parts-and-assemblies.md) | Accepté, implémenté |
+| [ADR 0059 — Atomes et molécules dans leur propre référentiel](design/adr/0059-molecules-in-their-own-frame.md) | Accepté, implémenté |
 | [Pas fixe et export CSV pour la V0.1](design/simulation-loop.md) | Retenu et implémenté en V0.1 |
 | [Euler semi-implicite comme premier intégrateur](knowledge/physics/numerical-methods/time-integration.md) | Retenu en V0.1, vérifié sur les cas de translation |
 

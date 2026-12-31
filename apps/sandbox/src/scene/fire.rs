@@ -3,6 +3,7 @@
 //! dans une boîte d'air ouverte. L'air et les flammes contournent les pièces, sans les
 //! pousser. Voir `.agents/knowledge/physics/chemistry/fire.md`.
 
+use crate::creations;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -197,6 +198,14 @@ struct Piece {
     pose: (DVec3, DQuat),
     name: &'static str,
     wood: bool,
+    /// Matière qui brûle : température où elle se décompose (K), chaleur que cela coûte
+    /// et chaleur que ses gaz rendent en brûlant (J/kg). Bois, ou matière créée.
+    burns: Option<[f64; 3]>,
+    /// La matière fond au lieu de brûler : `burns` donne alors sa fusion et sa chaleur
+    /// latente, sans gaz combustible.
+    melts: bool,
+    /// Explosif créé : température où il détone (K) et énergie libérée (J/kg).
+    blast: Option<[f64; 2]>,
     metal: bool,
     /// Le métal, s'il peut brûler en bloc.
     fuel: Option<MetalFire>,
@@ -251,10 +260,22 @@ impl Piece {
         let skin = Skin::new(conductivity, near.material.density, capacity, depth, ROOM).ok()?;
         let ready = std::f64::consts::PI * conductivity * near.material.density * capacity;
         let wood = near.material.family == Family::Wood;
-        let skin = if wood {
-            skin.with_pyrolysis(PYROLYSIS, PYROLYSIS_HEAT).ok()?
+        let fate = creations::fate(near.material.name);
+        // Un combustible qui fond avant de s'allumer prend feu dès sa fusion, comme une
+        // bougie ; ce qui ne brûle pas fond seulement.
+        let melting = fate.melts.filter(|_| fate.burns.is_none());
+        let flaming = fate.burns.map(|[start, cost, heat]| {
+            let soonest = fate.melts.map_or(start, |[t, _]| t.min(start));
+            [soonest, cost, heat]
+        });
+        let burns = if wood {
+            Some([PYROLYSIS, PYROLYSIS_HEAT, WOOD_HEAT])
         } else {
-            skin
+            flaming.or(melting.map(|[t, latent]| [t, latent, 0.0]))
+        };
+        let skin = match burns {
+            Some([start, cost, _]) => skin.with_pyrolysis(start, cost).ok()?,
+            None => skin,
         };
         Some(Self {
             cold: skin.clone(),
@@ -263,6 +284,9 @@ impl Piece {
             pose: (near.position, near.orientation),
             name: near.material.name,
             wood,
+            burns,
+            melts: melting.is_some(),
+            blast: fate.blast,
             metal: matches!(near.material.family, Family::Alloy | Family::Metal),
             fuel: match near.material.name {
                 "LITHIUM" => Some(MetalFire::Lithium),
@@ -460,9 +484,10 @@ impl Fires {
         // Une pièce déjà en feu, ou en métal qui brûle, chauffe d'un bloc.
         let whole = |p: &Piece| p.area < LOCAL || p.lit || p.fuel.is_some();
         let spot = spot.filter(|_| !self.pieces.get(&near.id).is_none_or(whole));
-        let wood = near.material.family == Family::Wood;
+        // Ce qui flambe a besoin d'air ; ce qui fond ou chauffe seulement, non.
+        let flames = (self.pieces.get(&near.id)).is_some_and(|p| p.burns.is_some() && !p.melts);
         let center = spot.map_or(0.5 * (near.low + near.high), |(x, _)| x);
-        if wood && !self.surround(center, SMALL) {
+        if flames && !self.surround(center, SMALL) {
             return false;
         }
         self.aimed = Some(near.id);
@@ -604,7 +629,7 @@ impl Fires {
                 if spot.torch > 0.0 {
                     spot.torch -= dt;
                     absorbed += TIP;
-                    spot.lit |= piece.wood;
+                    spot.lit |= piece.burns.is_some() && !piece.melts;
                 }
                 if spot.lit {
                     absorbed += OWN_FLAME;
@@ -642,7 +667,9 @@ impl Fires {
                     let cells = air.free(cells.iter().copied().filter(close).collect());
                     let volume = cells.len() as f64 * air.side.powi(3);
                     for &i in &cells {
-                        supply[i] += lost / (haste * dt) * WOOD_HEAT / self.heat / volume;
+                        supply[i] += lost / (haste * dt) * piece.burns.map_or(WOOD_HEAT, |b| b[2])
+                            / self.heat
+                            / volume;
                         sparks[i] |= spot.lit;
                     }
                 }
@@ -676,7 +703,7 @@ impl Fires {
                 // Sur la part mouillée, le chalumeau sèche d'abord l'eau.
                 let share = near.wet.map_or(0.0, |(_, share)| share);
                 piece.boiled += share * TORCHED * piece.area * haste * dt / STEAMING;
-                piece.lit |= piece.wood;
+                piece.lit |= piece.burns.is_some() && !piece.melts;
             }
             let mut gas = ROOM;
             if let (Some(air), false) = (&self.gas, cells.is_empty()) {
@@ -728,7 +755,7 @@ impl Fires {
                 continue;
             }
             // Le gaz du bois prend feu au contact d'une flamme.
-            piece.lit = lost > 0.0 && (piece.lit || own);
+            piece.lit = !piece.melts && lost > 0.0 && (piece.lit || own);
             if lost == 0.0 {
                 continue;
             }
@@ -738,7 +765,9 @@ impl Fires {
                 let cells = air.free(cells);
                 let volume = cells.len() as f64 * air.side.powi(3);
                 for &i in &cells {
-                    supply[i] += lost / (haste * dt) * WOOD_HEAT / self.heat / volume;
+                    supply[i] += lost / (haste * dt) * piece.burns.map_or(WOOD_HEAT, |b| b[2])
+                        / self.heat
+                        / volume;
                     sparks[i] |= piece.lit;
                 }
             }
@@ -933,6 +962,20 @@ impl Fires {
     /// Masse qui reste d'une pièce suivie, en kg.
     pub fn mass(&self, id: PartId) -> Option<f64> {
         self.pieces.get(&id).map(|piece| piece.mass * piece.left())
+    }
+
+    /// Explosifs arrivés à leur température de détonation : la pièce et son énergie par
+    /// kilogramme.
+    pub fn take_detonated(&mut self) -> Vec<(PartId, f64)> {
+        (self.pieces.iter_mut())
+            .filter_map(|(id, piece)| {
+                let [at, energy] = piece.blast?;
+                (piece.hottest() >= at).then(|| {
+                    piece.blast = None;
+                    (*id, energy)
+                })
+            })
+            .collect()
     }
 
     /// Eau que chaque pièce mouillée a fait bouillir depuis la dernière fois, en kg.

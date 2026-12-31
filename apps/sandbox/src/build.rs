@@ -404,13 +404,12 @@ impl Brush {
             Mode::TurnZ => self.angles.z = turned(self.angles.z, notches),
             Mode::Family => {
                 let family = neighbour(&Family::ALL, self.material.family, notches);
-                if let Some(first) = MATERIALS.iter().find(|m| m.family == family) {
+                if let Some(first) = Material::all().find(|m| m.family == family) {
                     self.material = first;
                 }
             }
             Mode::Material => {
-                let same: Vec<&'static Material> = MATERIALS
-                    .iter()
+                let same: Vec<&'static Material> = Material::all()
                     .filter(|m| m.family == self.material.family)
                     .collect();
                 let index = same

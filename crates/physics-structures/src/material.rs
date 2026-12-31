@@ -2,6 +2,8 @@
 //! Sources et réserves : `.agents/knowledge/physics/mechanics/structures.md`.
 //! Table générée : modifier le générateur ou la table avec la fiche.
 
+use std::sync::Mutex;
+
 use engine_core::DVec3;
 
 use crate::Strength;
@@ -179,10 +181,49 @@ impl Material {
         }
     }
 
-    /// Matériau de ce nom.
+    /// Matériau de ce nom, de la table ou créé en cours de route.
     pub fn named(name: &str) -> Option<&'static Material> {
-        MATERIALS.iter().find(|material| material.name == name)
+        Self::all().find(|material| material.name == name)
     }
+
+    /// La table, puis les matériaux créés.
+    pub fn all() -> impl Iterator<Item = &'static Material> {
+        MATERIALS.iter().chain(created())
+    }
+
+    /// Inscrit un matériau créé pendant l'exécution (résistances en Pa) ; il vit jusqu'à
+    /// la fin du programme. Un nom déjà pris rend le matériau existant, inchangé.
+    pub fn register(
+        name: &str,
+        family: Family,
+        density: f64,
+        strength: Strength,
+        color: [f32; 3],
+    ) -> &'static Material {
+        if let Some(existing) = Self::named(name) {
+            return existing;
+        }
+        let material = Box::leak(Box::new(Material {
+            name: Box::leak(name.into()),
+            family,
+            density,
+            strength,
+            estimated: true,
+            color,
+        }));
+        CREATED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(material);
+        material
+    }
+}
+
+/// Les matériaux créés, dans l'ordre de leur création.
+static CREATED: Mutex<Vec<&'static Material>> = Mutex::new(Vec::new());
+
+fn created() -> Vec<&'static Material> {
+    CREATED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// `strengths` : traction, compression, cisaillement en MPa.

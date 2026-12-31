@@ -41,6 +41,8 @@ pub enum Choice {
     Capture,
     /// L'objet de ce rang.
     Object(usize),
+    /// Modéliser et assembler des pièces.
+    Workshop,
     Back,
     Resume,
     Home,
@@ -74,6 +76,7 @@ pub enum Outcome {
     Take(usize),
     /// Effacer l'objet de ce rang.
     Discard(usize),
+    Workshop,
     Back,
     Resume,
     Home,
@@ -183,6 +186,7 @@ impl Menu {
                 Choice::Start(Play::Lab),
                 Choice::Scene,
                 Choice::Browse,
+                Choice::Workshop,
                 Choice::Settings,
                 Choice::Quit,
             ],
@@ -214,6 +218,7 @@ impl Menu {
                 Choice::SaveScenario,
                 Choice::SaveReplay,
                 Choice::Browse,
+                Choice::Workshop,
                 Choice::Resume,
                 Choice::Home,
                 Choice::Quit,
@@ -330,6 +335,7 @@ impl Menu {
             Choice::File(rank) => Outcome::Open(self.files[rank].clone()),
             Choice::Capture => Outcome::Capture,
             Choice::Object(rank) => Outcome::Take(rank),
+            Choice::Workshop => Outcome::Workshop,
             Choice::Back => Outcome::Back,
             // Au bout du curseur, on repart du début.
             Choice::Precision if settings.precision.level() == Precision::LEVELS => {
@@ -428,6 +434,7 @@ impl Menu {
                     let item = &self.objects[rank];
                     format!("{:<12}{}", item.family, item.name)
                 }
+                Choice::Workshop => "ATELIER: MODELISER ET ASSEMBLER".to_string(),
                 Choice::Back => "RETOUR".to_string(),
                 Choice::Resume => "REPRENDRE".to_string(),
                 Choice::Home => "MENU PRINCIPAL".to_string(),

@@ -1,6 +1,7 @@
 //! Forme sur mesure : un contour épaissi, dont chaque face peut être découpée et
 //! percée par ses propres dessins.
 
+use std::f64::consts::{PI, TAU};
 use std::fmt::Write;
 use std::sync::{Mutex, PoisonError};
 
@@ -394,6 +395,142 @@ fn tools(face: &Face, cut: &Cut, nodes: &[Node]) -> Vec<Vec<DVec3>> {
     left
 }
 
+/// Tronçons au plus d'une pièce tournée : percée, chacun donne au moins 8 morceaux.
+pub const MOST_SECTIONS: usize = 8;
+/// Côtés du rond d'une pièce tournée. L'enveloppe convexe coûtant en `n⁴`, en mettre
+/// davantage ralentit vite.
+const SIDES: u32 = 24;
+/// Diamètres permis d'un tronçon, en mm.
+pub const DIAMETERS: std::ops::RangeInclusive<u32> = 10..=2000;
+/// Longueurs permises d'un tronçon, en mm.
+pub const LENGTHS: std::ops::RangeInclusive<u32> = 5..=2000;
+
+/// Pièce tournée : des tronçons empilés le long de `z`, cylindres ou cônes, avec un
+/// alésage traversant éventuel. Le rond est un polygone à vingt-quatre côtés.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lathe {
+    /// Diamètre en bas, diamètre en haut et longueur de chaque tronçon, de bas en haut,
+    /// en mm.
+    pub sections: Vec<[u32; 3]>,
+    /// Diamètre de l'alésage, en mm ; 0 : pièce pleine.
+    pub bore: u32,
+}
+
+impl Default for Lathe {
+    /// Un axe à épaulement.
+    fn default() -> Self {
+        Self {
+            sections: vec![[200, 200, 50], [100, 100, 300]],
+            bore: 0,
+        }
+    }
+}
+
+impl Lathe {
+    /// Plus grand diamètre et longueur totale, en m.
+    pub fn size(&self) -> DVec3 {
+        let wide = self.sections.iter().map(|s| s[0].max(s[1])).max();
+        let wide = f64::from(wide.unwrap_or(0)) * 1e-3;
+        let long: u32 = self.sections.iter().map(|s| s[2]).sum();
+        DVec3::new(wide, wide, f64::from(long) * 1e-3)
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        if self.sections.is_empty() {
+            return Err("AU MOINS UN TRONCON");
+        }
+        if self.sections.len() > MOST_SECTIONS {
+            return Err("TROP DE TRONCONS");
+        }
+        let fine = |s: &[u32; 3]| {
+            DIAMETERS.contains(&s[0]) && DIAMETERS.contains(&s[1]) && LENGTHS.contains(&s[2])
+        };
+        if !self.sections.iter().all(fine) {
+            return Err("DIAMETRE OU LONGUEUR HORS LIMITES");
+        }
+        let thinnest = self.sections.iter().map(|s| s[0].min(s[1])).min();
+        // Il reste au moins 2 mm de paroi entre l'alésage et le tour, qui sont des polygones.
+        let wall = f64::from(thinnest.unwrap_or(0)) * (PI / f64::from(SIDES)).cos()
+            - f64::from(self.bore) / (PI / f64::from(self.sectors())).cos();
+        if self.bore > 0 && (self.bore < 5 || wall < 4.0) {
+            return Err("ALESAGE TROP GRAND OU TROP PETIT");
+        }
+        Ok(())
+    }
+
+    /// Côtés de l'alésage, et morceaux d'un tronçon percé : autant que le permettent les
+    /// 64 morceaux d'une pièce.
+    fn sectors(&self) -> u32 {
+        match self.sections.len() {
+            0..=2 => 24,
+            3..=5 => 12,
+            _ => 8,
+        }
+    }
+
+    /// Morceaux convexes, en m, la base du premier tronçon en `z = 0`.
+    fn pieces(&self) -> Vec<Vec<DVec3>> {
+        let at = |angle: f64, radius: f64, z: f64| {
+            DVec3::new(radius * angle.cos(), radius * angle.sin(), z)
+        };
+        let sectors = self.sectors();
+        let step = TAU / f64::from(sectors);
+        // Arcs du tour dans un secteur de l'alésage.
+        let arcs = SIDES / sectors;
+        let side = TAU / f64::from(SIDES);
+        // Côtés tangents au rond voulu : une tige du même diamètre y entre.
+        let inner = f64::from(self.bore) * 0.5e-3 / (0.5 * step).cos();
+        let mut pieces = Vec::new();
+        let mut low = 0.0;
+        for &[bottom, top, long] in &self.sections {
+            let high = low + f64::from(long) * 1e-3;
+            let ends = [
+                (low, f64::from(bottom) * 0.5e-3),
+                (high, f64::from(top) * 0.5e-3),
+            ];
+            if self.bore == 0 {
+                let ring = |&(z, radius): &(f64, f64)| {
+                    (0..SIDES).map(move |k| at(side * f64::from(k), radius, z))
+                };
+                pieces.push(ends.iter().flat_map(ring).collect());
+            } else {
+                for k in 0..sectors {
+                    let from = step * f64::from(k);
+                    let sector = |&(z, radius): &(f64, f64)| {
+                        let inside = [at(from, inner, z), at(from + step, inner, z)];
+                        let outside = (0..=arcs).map(|j| at(from + side * f64::from(j), radius, z));
+                        inside.into_iter().chain(outside).collect::<Vec<_>>()
+                    };
+                    pieces.push(ends.iter().flat_map(sector).collect());
+                }
+            }
+            low = high;
+        }
+        pieces
+    }
+
+    /// `TOUR|alésage|bas,haut,long;…`
+    fn text(&self) -> String {
+        let sections: Vec<String> = (self.sections.iter())
+            .map(|[a, b, c]| format!("{a},{b},{c}"))
+            .collect();
+        format!("TOUR|{}|{}", self.bore, sections.join(";"))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (bore, sections) = text.strip_prefix("TOUR|")?.split_once('|')?;
+        let sections = sections.split(';').map(|section| {
+            let mut numbers = section.split(',').map(|n| n.parse().ok());
+            let found = [numbers.next()??, numbers.next()??, numbers.next()??];
+            numbers.next().is_none().then_some(found)
+        });
+        Some(Self {
+            sections: sections.collect::<Option<_>>()?,
+            bore: bore.parse().ok()?,
+        })
+    }
+}
+
 /// Forme sur mesure valable. Une simple référence : chaque forme différente est
 /// gardée une fois pour toute la partie, ce qui laisse le pinceau copiable.
 #[derive(Debug, Clone, Copy)]
@@ -402,6 +539,8 @@ pub struct Outline(&'static Made);
 #[derive(Debug)]
 struct Made {
     plan: Plan,
+    /// Pièce tournée ; `plan` n'est alors qu'un carré d'attente.
+    lathe: Option<Lathe>,
     /// Morceaux dans une boîte unité, autour de leur centre de masse.
     pieces: Vec<Vec<DVec3>>,
 }
@@ -435,16 +574,46 @@ impl Outline {
     }
 
     pub fn made(mut plan: Plan) -> Result<Self, &'static str> {
-        static KNOWN: Mutex<Vec<&'static Made>> = Mutex::new(Vec::new());
         plan.base = tidy(&plan.base).ok_or("LE CONTOUR DU DESSUS N EST PAS FERME")?;
+        Self::kept(plan, None)
+    }
+
+    /// Pièce tournée.
+    pub fn turned(lathe: Lathe) -> Result<Self, &'static str> {
+        lathe.check()?;
+        let plan = Plan {
+            base: vec![(0, 0), (CASE, 0), (CASE, CASE), (0, CASE)],
+            height: CASE,
+            cuts: Vec::new(),
+            fixed: true,
+            cell: CELL,
+        };
+        Self::kept(plan, Some(lathe))
+    }
+
+    /// La forme déjà connue, ou construite une fois pour toute la partie.
+    fn kept(plan: Plan, lathe: Option<Lathe>) -> Result<Self, &'static str> {
+        static KNOWN: Mutex<Vec<&'static Made>> = Mutex::new(Vec::new());
         let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(made) = known.iter().find(|made| made.plan == plan) {
+        if let Some(made) = known
+            .iter()
+            .find(|made| made.plan == plan && made.lathe == lathe)
+        {
             return Ok(Self(made));
         }
-        let mut pieces = plan.pieces()?;
-        let (low, (x, y)) = extent(&plan.base);
-        let low = flat(low).extend(0.0) * UNIT;
-        let size = DVec3::new(x.into(), y.into(), plan.height.into()) * UNIT;
+        let (mut pieces, low, size) = match &lathe {
+            Some(lathe) => {
+                let size = lathe.size();
+                let low = DVec3::new(-0.5 * size.x, -0.5 * size.y, 0.0);
+                (lathe.pieces(), low, size)
+            }
+            None => {
+                let (low, (x, y)) = extent(&plan.base);
+                let low = flat(low).extend(0.0) * UNIT;
+                let size = DVec3::new(x.into(), y.into(), plan.height.into()) * UNIT;
+                (plan.pieces()?, low, size)
+            }
+        };
         let (mut volume, mut moment) = (0.0, DVec3::ZERO);
         for point in pieces.iter_mut().flatten() {
             *point = (*point - low) / size;
@@ -458,13 +627,27 @@ impl Outline {
         for point in pieces.iter_mut().flatten() {
             *point -= moment / volume;
         }
-        let made: &'static Made = Box::leak(Box::new(Made { plan, pieces }));
+        let made: &'static Made = Box::leak(Box::new(Made {
+            plan,
+            lathe,
+            pieces,
+        }));
         known.push(made);
         Ok(Self(made))
     }
 
     pub fn plan(&self) -> &'static Plan {
         &self.0.plan
+    }
+
+    /// Ses tronçons, si c'est une pièce tournée.
+    pub fn lathe(&self) -> Option<&'static Lathe> {
+        self.0.lathe.as_ref()
+    }
+
+    /// Dimensions hors tout telles que dessinées, en m.
+    pub fn size(&self) -> DVec3 {
+        self.lathe().map_or_else(|| self.plan().size(), Lathe::size)
     }
 
     /// Sommets des morceaux convexes du solide de ces dimensions hors tout,
@@ -478,7 +661,11 @@ impl Outline {
 
     /// `contour|hauteur|case en mm|LIBRE ou FIXE`, puis un `face,TROU ou
     /// BORD,profondeur,contour` par dessin, séparés par `|`.
+    /// Une pièce tournée : voir [`Lathe`].
     pub fn text(&self) -> String {
+        if let Some(lathe) = self.lathe() {
+            return lathe.text();
+        }
         let plan = self.plan();
         let list = |nodes: &[Node]| {
             let nodes: Vec<String> = nodes.iter().map(|(x, y)| format!("{x},{y}")).collect();
@@ -504,6 +691,9 @@ impl Outline {
                 })
                 .collect()
         };
+        if text.starts_with("TOUR|") {
+            return Self::turned(Lathe::parse(text)?).ok();
+        }
         let mut words = text.split('|');
         let base = words.next()?;
         let Some(height) = words.next() else {
@@ -551,6 +741,39 @@ impl Outline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turned_part_has_its_exact_volume_and_is_read_back() {
+        for bore in [0, 40] {
+            let lathe = Lathe {
+                sections: vec![[200, 200, 50], [200, 100, 100], [100, 100, 300]],
+                bore,
+            };
+            let outline = Outline::turned(lathe.clone()).unwrap();
+            // Tronc de cône à vingt-quatre côtés, moins l'alésage à douze côtés.
+            let expected: f64 = (lathe.sections.iter())
+                .map(|&[a, b, long]| {
+                    let [a, b, long, hole] = [a, b, long, bore].map(|v| f64::from(v) * 1e-3);
+                    let (a, b, hole) = (0.5 * a, 0.5 * b, 0.5 * hole);
+                    let outer = 12.0 * (PI / 12.0).sin() * (a * a + a * b + b * b) / 3.0;
+                    (outer - 12.0 * (PI / 12.0).tan() * hole * hole) * long
+                })
+                .sum();
+            let solids = outline.solids(outline.size());
+            assert_eq!(solids.len(), if bore == 0 { 3 } else { 36 });
+            let volume: f64 = (solids.iter())
+                .map(|p| ConvexHull::new(p.clone()).unwrap().volume().unwrap())
+                .sum();
+            assert!((volume - expected).abs() <= 1e-9, "{volume} {expected}");
+            assert_eq!(Outline::parse(&outline.text()), Some(outline));
+        }
+        let thin = Lathe {
+            sections: vec![[100, 100, 50]],
+            bore: 95,
+        };
+        assert!(Outline::turned(thin).is_err());
+        assert!(Outline::parse("TOUR|0|100,100").is_none());
+    }
 
     #[test]
     fn hollow_outlines_are_cut_into_convex_pieces_of_the_same_area() {

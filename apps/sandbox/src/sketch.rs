@@ -4,6 +4,7 @@
 use std::f64::consts::{PI, TAU};
 
 use engine_core::{DVec2, DVec3};
+use winit::keyboard::KeyCode;
 
 use crate::build::{Brush, Form, metres};
 use crate::hud::Quad;
@@ -11,6 +12,7 @@ use crate::outline::{
     CASE, CELL, CELLS, Cut, Face, MOST, MOST_CUTS, Node, Outline, Plan, SPAN, away, extent, simple,
     tidy,
 };
+use crate::sizes::{Answer, typed};
 
 /// Pas de la souris avec le pas fin, en unités du dessin.
 const FINE: u16 = CASE / 10;
@@ -259,10 +261,43 @@ fn closed(line: &[Node], hole: bool) -> Vec<Node> {
 }
 
 impl Drawing {
+    /// Une touche du tableau : terminer et abandonner reviennent à l'appelant.
+    pub fn key(&mut self, key: KeyCode) -> Answer {
+        match key {
+            KeyCode::Enter | KeyCode::NumpadEnter if self.is_typing() => {
+                self.close_entry();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => return Answer::Finish,
+            KeyCode::Escape if self.is_typing() => self.cancel_entry(),
+            KeyCode::Backspace => self.erase(),
+            KeyCode::Tab => self.tab(),
+            KeyCode::KeyT => self.sizes(),
+            _ if self.is_typing() => {
+                if let Some(c) = typed(key) {
+                    self.write(c);
+                }
+            }
+            KeyCode::KeyN => self.command('N'),
+            KeyCode::KeyU => self.command('U'),
+            KeyCode::KeyG => self.command('G'),
+            KeyCode::KeyF => self.command('F'),
+            KeyCode::Escape => return Answer::Cancel,
+            _ => {
+                let digit = typed(key).and_then(|c| c.to_digit(10));
+                let rank = digit.and_then(|d| (d as usize).checked_sub(1));
+                if let Some(&tool) = rank.and_then(|rank| Tool::ALL.get(rank)) {
+                    self.choose(tool);
+                }
+            }
+        }
+        Answer::Stay
+    }
+
     /// Reprend la forme du pinceau si elle est déjà sur mesure.
     pub fn new(brush: &Brush) -> Self {
         let plan = match brush.form {
-            Form::Custom => brush.outline.plan().clone(),
+            // Une pièce tournée se règle au tour, pas au tableau.
+            Form::Custom if brush.outline.lathe().is_none() => brush.outline.plan().clone(),
             _ => Plan {
                 base: Vec::new(),
                 height: ((brush.size.z * 1e3).round() as u16).clamp(1, SPAN),

@@ -23,6 +23,7 @@ physics-relativity = { path = "../../crates/physics-relativity" }
 physics-radioactivity = { path = "../../crates/physics-radioactivity" }
 physics-neutronics = { path = "../../crates/physics-neutronics" }
 physics-plasma = { path = "../../crates/physics-plasma" }
+physics-molecular = { path = "../../crates/physics-molecular" }
 glam.workspace = true
 wgpu = "30"
 winit = "0.30"

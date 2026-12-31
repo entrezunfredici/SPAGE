@@ -21,6 +21,7 @@ use physics_structures::Fixing;
 
 use crate::build::{Brush, Mesh, Mode};
 use crate::camera::Camera;
+use crate::creations::{Created, Poured};
 use crate::glide::Glide;
 use crate::hud;
 use crate::live::Live;
@@ -34,13 +35,16 @@ use crate::player::{self, LOWEST_EYE};
 use crate::render::{Frame, Renderer};
 use crate::replay::{Playback, Recording};
 use crate::scene::flood::FLOOD_MESH;
-use crate::scene::{Drawn, Kind, NOTCH, Pending, Refusal, Scene, TIME_STEP, View, Visual, compute};
+use crate::scene::{
+    Drawn, Kind, MoleculeEdit, NOTCH, Pending, Refusal, Scene, TIME_STEP, View, Visual, compute,
+};
 use crate::settings::{Play, Precision, Settings};
-use crate::sizes::Sizes;
-use crate::sketch::{Drawing, Tool};
+use crate::sizes::{Answer, Sizes};
+use crate::sketch::Drawing;
 use crate::sound::{Ear, Speaker};
 use crate::spectacle::Spectacle;
 use crate::storage::{self, Saved, Scenario};
+use crate::workshop::{Atelier, Exit, PIECES};
 
 /// Pas lancés à la fois quand la physique ne suit pas le temps réel : la simulation
 /// ralentit au lieu de bloquer l'affichage.
@@ -126,6 +130,7 @@ enum Action {
     TrueHeat(bool),
     /// Crans de température et de pression des échantillons.
     Adjust(i32, i32),
+    Molecule(MoleculeEdit),
     /// Commencer à enregistrer, s'il n'y a pas déjà un enregistrement.
     Record,
     SaveScenario,
@@ -325,6 +330,8 @@ struct App {
     /// Vitesse du temps à la dernière image.
     speed: f64,
     brush: Brush,
+    /// Ce que verse la lance : de l'eau, ou le dernier liquide créé.
+    liquid: Poured,
     mode: Mode,
     /// Pose en attente du choix de la fixation.
     placing: Option<Pending>,
@@ -338,6 +345,10 @@ struct App {
     drawing: Option<Drawing>,
     /// Inventaire ouvert en dernier : chaque objet, et son fichier s'il est du joueur.
     shelf: Vec<(Arc<Gadget>, Option<String>)>,
+    /// L'atelier, gardé tel qu'on l'a laissé.
+    atelier: Option<Box<Atelier>>,
+    /// L'atelier est à l'écran : la partie attend.
+    modeling: bool,
     /// Objet en main, et son angle autour de la verticale.
     carried: Option<(Arc<Gadget>, f64)>,
     /// Objet du joueur en attente de son nom.
@@ -533,6 +544,15 @@ impl App {
             Action::Eco(eco) => scene.set_eco(eco),
             Action::TrueHeat(real) => scene.set_true_heat(real),
             Action::Adjust(warmer, tighter) => scene.adjust(warmer, tighter),
+            Action::Molecule(edit) => {
+                let (message, created) = scene.molecule(edit);
+                self.message = message;
+                match created {
+                    Some(Created::Solid(material)) => self.brush.material = material,
+                    Some(Created::Liquid(liquid)) => self.liquid = liquid,
+                    None => {}
+                }
+            }
             Action::Record => scene.record(),
             Action::SaveScenario => {
                 let scenario = scene.scenario(self.settings.precision);
@@ -801,6 +821,7 @@ impl App {
                 }
             }
             Outcome::Settings => self.open(Page::Settings),
+            Outcome::Workshop => self.open_workshop(),
             Outcome::Open(file) => self.open_file(&file),
             Outcome::Home => {
                 self.entered = false;
@@ -808,6 +829,127 @@ impl App {
             }
             Outcome::Quit => event_loop.exit(),
         }
+    }
+
+    fn open_workshop(&mut self) {
+        self.capture(false);
+        self.keys.clear();
+        self.placing = None;
+        self.drawing = None;
+        self.sizes = None;
+        self.menu = None;
+        self.modeling = true;
+        self.atelier
+            .get_or_insert_with(|| Box::new(Atelier::new(PIECES.into(), storage::OBJECTS.into())));
+    }
+
+    /// Revient à la partie, l'objet enregistré en main, ou à l'accueil s'il n'y en a pas.
+    fn close_workshop(&mut self) {
+        self.modeling = false;
+        self.keys.clear();
+        if let Some(gadget) = self.atelier.as_mut().and_then(|a| a.take_saved()) {
+            self.carried = Some((Arc::new(gadget), 0.0));
+            self.drilling = false;
+        }
+        if self.entered {
+            self.message.clear();
+        } else {
+            self.open(Page::Home);
+        }
+    }
+
+    /// Les entrées de la fenêtre quand l'atelier est à l'écran ; vrai si elles sont prises.
+    fn workshop_event(&mut self, event: &WindowEvent) -> bool {
+        let Some(atelier) = &mut self.atelier else {
+            return false;
+        };
+        let size = self.graphics.as_ref().map_or((1.0, 1.0), |graphics| {
+            (graphics.config.width as f32, graphics.config.height as f32)
+        });
+        match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                let PhysicalKey::Code(key) = event.physical_key else {
+                    return true;
+                };
+                if event.state != ElementState::Pressed {
+                    self.keys.remove(&key);
+                    return true;
+                }
+                if *is_synthetic {
+                    return true;
+                }
+                self.keys.insert(key);
+                // Une flèche tenue continue de déplacer ou de régler.
+                let repeated = matches!(
+                    key,
+                    KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                        | KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::Space
+                        | KeyCode::ShiftLeft
+                        | KeyCode::Backspace
+                );
+                if (!event.repeat || repeated)
+                    && atelier.key(key, event.text.as_deref(), &self.keys) == Exit::Leave
+                {
+                    self.close_workshop();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if *state == ElementState::Pressed {
+                    atelier.press(*button);
+                } else {
+                    atelier.release(*button);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+                atelier.point(self.cursor, size);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let turn = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                    MouseScrollDelta::PixelDelta(position) => position.y,
+                };
+                if turn != 0.0 {
+                    atelier.wheel(if turn > 0.0 { 1 } else { -1 }, &self.keys);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let picture = atelier.picture();
+                if let Some(graphics) = &mut self.graphics {
+                    graphics.show(None);
+                    graphics.light = false;
+                    let text = (&picture.lines[..], false);
+                    if let Err(error) = graphics.draw(
+                        &picture.bodies,
+                        &picture.fragments,
+                        &picture.camera,
+                        (&picture.ghosts, Vec::new()),
+                        text,
+                        atelier.drawing.as_ref(),
+                    ) {
+                        eprintln!("atelier : {error}");
+                    }
+                    graphics.window.request_redraw();
+                }
+                // Le temps de la partie ne s'écoule pas.
+                self.last = Instant::now();
+                self.pending = 0.0;
+                self.frames += 1;
+                if self.frame_limit.is_some_and(|limit| self.frames >= limit) {
+                    println!("{} images affichées", self.frames);
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn menu_key(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
@@ -945,6 +1087,7 @@ impl App {
             && let Some(scene) = self.physics.scene()
         {
             scene.steer(self.camera.eye);
+            scene.fill_hose(self.liquid);
             scene.hose(hose);
         }
 
@@ -1115,6 +1258,12 @@ impl App {
                 return;
             }
         }
+        if self.kind == Kind::Molecule
+            && let Some(edit) = molecule_key(key)
+        {
+            self.actions.push(Action::Molecule(edit));
+            return;
+        }
         match key {
             KeyCode::Escape if self.placing.is_some() => self.placing = None,
             KeyCode::Tab => {
@@ -1257,36 +1406,16 @@ impl App {
     }
 
     fn drawing_key(&mut self, key: KeyCode) {
-        match (key, &mut self.drawing) {
-            (KeyCode::Enter | KeyCode::NumpadEnter, Some(drawing)) if drawing.is_typing() => {
-                drawing.close_entry();
-            }
-            (KeyCode::Enter | KeyCode::NumpadEnter, _) => self.finish_drawing(),
-            (KeyCode::Escape, Some(drawing)) if drawing.is_typing() => drawing.cancel_entry(),
-            (KeyCode::Backspace, Some(drawing)) => drawing.erase(),
-            (KeyCode::Tab, Some(drawing)) => drawing.tab(),
-            (KeyCode::KeyT, Some(drawing)) => drawing.sizes(),
-            (_, Some(drawing)) if drawing.is_typing() => {
-                if let Some(c) = typed(key) {
-                    drawing.write(c);
-                }
-            }
-            (KeyCode::KeyN, Some(drawing)) => drawing.command('N'),
-            (KeyCode::KeyU, Some(drawing)) => drawing.command('U'),
-            (KeyCode::KeyG, Some(drawing)) => drawing.command('G'),
-            (KeyCode::KeyF, Some(drawing)) => drawing.command('F'),
-            (KeyCode::Escape, _) => {
+        let Some(drawing) = &mut self.drawing else {
+            return;
+        };
+        match drawing.key(key) {
+            Answer::Stay => {}
+            Answer::Finish => self.finish_drawing(),
+            Answer::Cancel => {
                 self.drawing = None;
                 self.capture(true);
             }
-            (_, Some(drawing)) => {
-                let digit = typed(key).and_then(|c| c.to_digit(10));
-                let rank = digit.and_then(|d| (d as usize).checked_sub(1));
-                if let Some(&tool) = rank.and_then(|rank| Tool::ALL.get(rank)) {
-                    drawing.choose(tool);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1305,21 +1434,15 @@ impl App {
         let Some(sizes) = &mut self.sizes else {
             return;
         };
-        match key {
-            KeyCode::Tab => sizes.next(),
-            KeyCode::Backspace => sizes.erase(&mut self.brush),
-            KeyCode::Enter | KeyCode::NumpadEnter => {
+        match sizes.key(key, &mut self.brush) {
+            Answer::Stay => {}
+            Answer::Finish => {
                 self.close_sizes();
             }
-            KeyCode::Escape => {
+            Answer::Cancel => {
                 self.brush = sizes.before();
                 self.sizes = None;
                 self.message.clear();
-            }
-            _ => {
-                if let Some(c) = typed(key) {
-                    sizes.write(c, &mut self.brush);
-                }
             }
         }
     }
@@ -1510,25 +1633,6 @@ impl App {
     }
 }
 
-/// Chiffre ou point d'une touche, sans Maj sur un clavier français. Le point est
-/// aussi sur « , », « ; » et « : ».
-fn typed(key: KeyCode) -> Option<char> {
-    Some(match key {
-        KeyCode::Digit0 | KeyCode::Numpad0 => '0',
-        KeyCode::Digit1 | KeyCode::Numpad1 => '1',
-        KeyCode::Digit2 | KeyCode::Numpad2 => '2',
-        KeyCode::Digit3 | KeyCode::Numpad3 => '3',
-        KeyCode::Digit4 | KeyCode::Numpad4 => '4',
-        KeyCode::Digit5 | KeyCode::Numpad5 => '5',
-        KeyCode::Digit6 | KeyCode::Numpad6 => '6',
-        KeyCode::Digit7 | KeyCode::Numpad7 => '7',
-        KeyCode::Digit8 | KeyCode::Numpad8 => '8',
-        KeyCode::Digit9 | KeyCode::Numpad9 => '9',
-        KeyCode::KeyM | KeyCode::Comma | KeyCode::Period | KeyCode::NumpadDecimal => '.',
-        _ => return None,
-    })
-}
-
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.graphics.is_some() {
@@ -1548,6 +1652,15 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if self.modeling {
+            if self.workshop_event(&event) {
+                return;
+            }
+            if matches!(event, WindowEvent::RedrawRequested) {
+                event_loop.exit();
+                return;
+            }
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -1798,6 +1911,26 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Touches de la scène `molecule`, toutes à la même place en AZERTY et en QWERTY.
+fn molecule_key(key: KeyCode) -> Option<MoleculeEdit> {
+    Some(match key {
+        KeyCode::KeyN => MoleculeEdit::Add,
+        KeyCode::KeyF => MoleculeEdit::AddFree,
+        KeyCode::KeyX => MoleculeEdit::Remove,
+        KeyCode::KeyV => MoleculeEdit::Mark,
+        KeyCode::KeyL => MoleculeEdit::Link,
+        KeyCode::KeyB => MoleculeEdit::Order,
+        KeyCode::KeyT => MoleculeEdit::Heat,
+        KeyCode::KeyG => MoleculeEdit::Next,
+        KeyCode::KeyC => MoleculeEdit::Clear,
+        KeyCode::KeyU => MoleculeEdit::Charge,
+        KeyCode::KeyE => MoleculeEdit::Hydrogens,
+        KeyCode::KeyR => MoleculeEdit::React,
+        KeyCode::Enter | KeyCode::NumpadEnter => MoleculeEdit::Create,
+        _ => return None,
+    })
+}
+
 /// Pas à lancer pour le temps `pending` (s) pas encore simulé, qui en est retiré. `cost` :
 /// durée de calcul d'un pas (s) ; `speed` : temps simulé voulu par seconde réelle.
 ///
@@ -1823,7 +1956,12 @@ fn due(pending: &mut f64, cost: f64, speed: f64) -> u32 {
     steps
 }
 
-pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<dyn Error>> {
+pub fn run(
+    kind: Kind,
+    frame_limit: Option<u64>,
+    live: bool,
+    workshop: bool,
+) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut scene = Scene::new(kind)?;
@@ -1840,6 +1978,7 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         spectacle: Spectacle::new(),
         speed: 1.0,
         brush: Brush::default(),
+        liquid: Poured::WATER,
         mode: Mode::Form,
         placing: None,
         holding: false,
@@ -1847,6 +1986,8 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         drilling: false,
         drawing: None,
         shelf: Vec::new(),
+        atelier: None,
+        modeling: false,
         carried: None,
         naming: None,
         last_fixing: Fixing::Resting,
@@ -1882,6 +2023,9 @@ pub fn run(kind: Kind, frame_limit: Option<u64>, live: bool) -> Result<(), Box<d
         steps: 0,
         failure: None,
     };
+    if workshop {
+        app.open_workshop();
+    }
     event_loop.run_app(&mut app)?;
     match app.failure {
         Some(failure) => Err(failure.into()),

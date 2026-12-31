@@ -19,6 +19,7 @@ mod load;
 mod machine;
 mod magnet;
 mod magnetism;
+mod molecule;
 mod noise;
 mod nuclear;
 mod pile;
@@ -45,6 +46,7 @@ use physics_structures::{
 };
 
 use crate::build::{Brush, Form, Mesh, Model, model};
+use crate::creations::{self, Created, Poured};
 use crate::mesh::{self, Vertex};
 use crate::objects;
 use crate::player::{Player, RADIUS};
@@ -57,7 +59,7 @@ use crate::storage::{Fixings, Op, Scenario};
 use air::Air;
 use alkali::Bath;
 use assemble::Make;
-pub use assemble::NOTCH;
+pub use assemble::{MockUp, NOTCH, mock_up};
 use attack::{Attack, Climate, Effect, Exposed};
 use beaker::Beaker;
 use burst::{Burst, Extent, Target};
@@ -66,6 +68,8 @@ use flood::Flood;
 use gravitation::Gravitation;
 use machine::Machine;
 use magnet::Neighbour;
+pub use molecule::MoleculeEdit;
+use molecule::Molecules;
 use nuclear::{Criticality, Reactor};
 use pile::Pile;
 use plasma::{FusionBench, Instability, PlasmaBench};
@@ -217,12 +221,14 @@ pub enum Kind {
     Instability,
     /// Un tokamak.
     Fusion,
+    /// Des atomes qu’on assemble en molécules, vus à leur échelle.
+    Molecule,
     /// Des plasmas courants et leurs grandeurs.
     Plasma,
 }
 
 impl Kind {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Wall,
         Self::Tower,
         Self::Shapes,
@@ -262,6 +268,7 @@ impl Kind {
         Self::Instability,
         Self::Fusion,
         Self::Plasma,
+        Self::Molecule,
     ];
 
     pub fn name(self) -> &'static str {
@@ -286,6 +293,7 @@ impl Kind {
             Self::Instability => "instabilite",
             Self::Fusion => "fusion",
             Self::Plasma => "plasma",
+            Self::Molecule => "molecule",
             Self::Wall => "mur",
             Self::Tower => "tour",
             Self::Shapes => "formes",
@@ -627,6 +635,7 @@ pub struct Scene {
     samples: Option<Samples>,
     machine: Option<Machine>,
     gravitation: Option<Gravitation>,
+    molecules: Option<Molecules>,
     relativity: Option<Relativity>,
     radiation: Radiation,
     criticality: Criticality,
@@ -644,6 +653,8 @@ pub struct Scene {
     /// L'eau versée hors des bassins, dès qu'il y en a, et le jet du joueur.
     flood: Option<Flood>,
     hose: Option<(DVec3, DVec3)>,
+    /// Ce que verse la lance.
+    liquid: Poured,
     /// L'air enfermé dans les constructions.
     chambers: chamber::Chambers,
     /// Le courant dans les métaux, dès qu'une batterie est posée.
@@ -886,6 +897,7 @@ fn contents(kind: Kind) -> Result<Vec<Spawn>, SimulationError> {
         | Kind::Instability
         | Kind::Fusion
         | Kind::Plasma
+        | Kind::Molecule
         | Kind::Cell
         | Kind::Mixture => {}
         Kind::Radioactivity => spawns = radiation::contents()?,
@@ -1124,6 +1136,16 @@ const FRAGMENTS: u32 = 16;
 
 impl Scene {
     pub fn new(kind: Kind) -> Result<Self, SimulationError> {
+        Self::built(kind, true)
+    }
+
+    /// Un sol et rien d'autre : pour montrer ce qui se dessine hors de toute partie.
+    pub(crate) fn bare() -> Result<Self, SimulationError> {
+        Self::built(Kind::Site, false)
+    }
+
+    /// La scène `kind`, avec ou sans les pièces qu'elle contient au départ.
+    fn built(kind: Kind, furnished: bool) -> Result<Self, SimulationError> {
         // Le moteur démarre avec un corps : un témoin, aussitôt retiré.
         let witness = Particle::new(
             Position(DVec3::new(0.0, 0.0, 1.0)),
@@ -1178,6 +1200,7 @@ impl Scene {
             samples: (kind == Kind::States).then(Samples::new),
             machine: (kind == Kind::Machine).then(Machine::new),
             gravitation: (kind == Kind::Gravitation).then(Gravitation::new),
+            molecules: (kind == Kind::Molecule).then(Molecules::new),
             relativity: (kind == Kind::Relativity).then(Relativity::new),
             radiation: match kind {
                 Kind::Radioactivity => Radiation::bench(),
@@ -1199,6 +1222,7 @@ impl Scene {
             fire: None,
             flood: None,
             hose: None,
+            liquid: Poured::WATER,
             chambers: chamber::Chambers::default(),
             circuit: circuit::Circuit::default(),
             magnetic: magnetism::Magnetic::default(),
@@ -1217,7 +1241,12 @@ impl Scene {
             scene.simulation.add_static(Position(center), glass)?;
         }
         scene.set_precision(Precision::default());
-        for spawn in contents(kind)? {
+        let contents = if furnished {
+            contents(kind)?
+        } else {
+            Vec::new()
+        };
+        for spawn in contents {
             scene.add(spawn, &[])?;
         }
         // La source d’essai est la première pièce de sa scène.
@@ -1361,6 +1390,17 @@ impl Scene {
         Ok(scene)
     }
 
+    /// Édite la molécule de la scène `molecule` ; rend le message à montrer.
+    pub fn molecule(&mut self, edit: MoleculeEdit) -> (String, Option<Created>) {
+        let Some(molecules) = self.molecules.as_mut() else {
+            return (String::new(), None);
+        };
+        if edit == MoleculeEdit::Create {
+            return molecules.create(std::path::Path::new(creations::FOLDER));
+        }
+        (molecules.edit(edit), None)
+    }
+
     /// Change les réglages de la scène, en crans : température et pression des échantillons,
     /// machine et température de son thermostat chaud, pile et ce qui la relie, métal et
     /// température de l'eau, chaleur du fond d'un bassin.
@@ -1373,6 +1413,9 @@ impl Scene {
         }
         if let Some(gravitation) = &mut self.gravitation {
             gravitation.adjust(warmer, tighter);
+        }
+        if let Some(molecules) = &mut self.molecules {
+            molecules.adjust(warmer, tighter);
         }
         if let Some(relativity) = &mut self.relativity {
             relativity.adjust(warmer, tighter);
@@ -1492,6 +1535,9 @@ impl Scene {
             .structures
             .add_whole(&mut self.simulation, placed, contacts)?;
         let serial = ids.first().map_or(0, |id| id.index());
+        if let (Some(&first), Some(brush)) = (ids.first(), spawn.brush) {
+            self.keep_bore(first, &brush, (spawn.position, spawn.orientation));
+        }
         for (id, part) in ids.into_iter().zip(parts) {
             // Un contour sur mesure a son propre maillage, en mètres.
             let (mesh, scale) = match mesh {
@@ -1969,6 +2015,15 @@ impl Scene {
                 .and_then(|distance| flood::launch(from, eye + distance * toward));
             (from, launched.unwrap_or(toward))
         });
+        // Les liquides ne se mélangent pas : en changer assèche la nappe.
+        if self.hose.is_some()
+            && self
+                .flood
+                .as_ref()
+                .is_some_and(|f| f.liquid() != self.liquid)
+        {
+            self.flood = None;
+        }
         if self.flood.is_none()
             && let Some((eye, toward)) = self.hose
         {
@@ -1976,12 +2031,19 @@ impl Scene {
         }
     }
 
+    /// Change le liquide de la lance.
+    pub fn fill_hose(&mut self, liquid: Poured) {
+        self.liquid = liquid;
+    }
+
     /// Prépare le sol à recevoir de l'eau autour de `center`.
     fn wetten(&mut self, center: DVec3) {
         if self.flood.is_none() {
             let walls = Self::walls(self.kind);
             let blocks = walls.iter().map(|(at, half)| (*at - *half, *at + *half));
-            self.flood = Flood::new(center, blocks.collect(), self.basin(), compute()).ok();
+            self.flood = Flood::new(center, blocks.collect(), self.basin(), compute())
+                .ok()
+                .map(|flood| flood.of(self.liquid));
         }
     }
 
@@ -2026,7 +2088,9 @@ impl Scene {
             .collect();
         let objects = &self.objects;
         let tank = self.tank.as_ref();
-        let inside = tank.map(|tank| |x: DVec3| tank.surface_at(x));
+        // Seule l'eau entre dans le liquide du bassin.
+        let inside =
+            (tank.filter(|_| flood.liquid().water)).map(|tank| |x: DVec3| tank.surface_at(x));
         let panels = |id| burst::panels(&*objects[&id].shape);
         let result = flood.step(&bodies, self.hose, panels, inside);
         if let Some(tank) = &mut self.tank {
@@ -2211,13 +2275,38 @@ impl Scene {
                 self.resize(*id, ratio)?;
             }
         }
+        let detonated = fire.take_detonated();
         self.fire = Some(fire);
+        for (id, energy) in detonated {
+            self.detonate(id, energy)?;
+        }
         for id in gone {
             if self.objects.contains_key(&id) {
                 self.remove_part(id)?;
             }
         }
         Ok(())
+    }
+
+    /// Une pièce explosive détone : elle disparaît et son énergie (J/kg) part en souffle,
+    /// comme un gaz à 100 bar.
+    fn detonate(&mut self, id: PartId, energy: f64) -> Result<(), SimulationError> {
+        const PRESSURE: f64 = 1e7;
+        let Some((object, (position, _))) = self.objects.get(&id).zip(self.placed(id)) else {
+            return Ok(());
+        };
+        let energy = object.mass * energy;
+        self.remove_part(id)?;
+        let volume = 0.4 * energy / PRESSURE;
+        let radius = (3.0 * volume / (4.0 * std::f64::consts::PI)).cbrt();
+        // La boîte fine ne suit que les petits souffles.
+        let (radius, extent) = if radius > 2.0 * POCKET {
+            (radius.clamp(1.5 * Extent::LARGE.side, 1.2), Extent::LARGE)
+        } else {
+            (radius.max(POCKET), FINE)
+        };
+        let center = position.with_z(position.z.max(radius));
+        self.release(center, (radius, energy), extent)
     }
 
     /// Fait réagir les métaux que l'eau ou l'air attaque.
@@ -2388,6 +2477,9 @@ impl Scene {
         }
         if let Some(gravitation) = &mut self.gravitation {
             gravitation.step(TIME_STEP);
+        }
+        if let Some(molecules) = &mut self.molecules {
+            molecules.step(TIME_STEP);
         }
         if let Some(relativity) = &mut self.relativity {
             relativity.step(TIME_STEP);
@@ -2815,6 +2907,10 @@ impl Scene {
             extras.extend(gravitation.drawn());
             notes = gravitation.lines();
         }
+        if let Some(molecules) = &self.molecules {
+            extras.extend(molecules.drawn());
+            notes = molecules.lines();
+        }
         if let Some(relativity) = &self.relativity {
             extras.extend(relativity.drawn());
             notes = relativity.lines();
@@ -2911,7 +3007,8 @@ impl Scene {
             showcase: self.reactor.is_some()
                 || self.fusion.is_some()
                 || self.plasma.is_some()
-                || self.instability.is_some(),
+                || self.instability.is_some()
+                || self.molecules.is_some(),
             player: self.player.as_ref().and_then(|player| {
                 Some((
                     player.eye(&self.simulation)?,
@@ -3103,6 +3200,17 @@ impl View {
                 material: None,
             },
         })
+    }
+
+    /// La pièce visée, avec le point et la normale de sa surface.
+    pub fn hit(&self, eye: DVec3, direction: DVec3) -> Option<(PartId, DVec3, DVec3)> {
+        let aim = self.aim(eye, direction)?;
+        Some((aim.part?, aim.point, aim.normal))
+    }
+
+    /// Les pièces et leur apparence.
+    pub fn bodies(&self) -> impl Iterator<Item = (PartId, Drawn)> {
+        self.parts.iter().map(|part| (part.id, part.drawn))
     }
 
     fn aim(&self, eye: DVec3, direction: DVec3) -> Option<Aim> {
@@ -3880,6 +3988,141 @@ mod tests {
         assert_eq!(scene.objects[&steel].mass, first);
         // Le magnésium bout à 1 363 K : la flamme et le chalumeau ensemble le dépassent à peine.
         assert!(hottest[0] < 1400.0 && hottest[1] > 700.0);
+    }
+
+    /// La matière d'une molécule, assemblée comme dans la scène `molecule` : chaque atome
+    /// `(symbole, charge, parent, ordre)` s'accroche à un précédent ; `rings` ferme les
+    /// cycles.
+    fn invent(atoms: &[(&str, i32, usize, u32)], rings: &[(usize, usize, u32)]) -> Created {
+        use physics_molecular::{Element, Molecule, relax};
+        let mut molecule = Molecule::new();
+        for (k, &(symbol, charge, parent, order)) in atoms.iter().enumerate() {
+            let element = Element::find(symbol).expect("élément");
+            let i = if k == 0 {
+                molecule.add(element)
+            } else {
+                molecule.attach(parent, element, order)
+            };
+            let i = i.expect("liaison permise");
+            if charge != 0 {
+                molecule.set_charge(i, charge).expect("charge permise");
+            }
+        }
+        for &(a, b, order) in rings {
+            molecule.bond(a, b, order).expect("cycle permis");
+        }
+        molecule.fill_hydrogens().expect("hydrogènes");
+        relax(&mut molecule);
+        let folder = std::env::temp_dir().join(format!("spage-monde-{}", std::process::id()));
+        creations::create(&folder, &molecule).expect("une matière ou un liquide")
+    }
+
+    /// Chalumeau tenu `seconds` sur la pièce.
+    fn torched(scene: &mut Scene, id: PartId, seconds: f64) {
+        for step in 0..(seconds / TIME_STEP) as u32 {
+            if step.is_multiple_of(200) && scene.objects.contains_key(&id) {
+                scene.heat(id, None);
+            }
+            scene.step().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_created_alloy_melts_under_the_torch() {
+        let Created::Solid(tin) = invent(&[("Sn", 0, 0, 1), ("Sn", 0, 0, 1)], &[]) else {
+            panic!("solide attendu");
+        };
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let bar = put(&mut scene, tin.name, [0.0, 0.0, 0.05], [0.1; 3]);
+        let first = scene.objects[&bar].mass;
+        torched(&mut scene, bar, 30.0);
+        let left = scene.objects.get(&bar).map_or(0.0, |o| o.mass);
+        println!("étain créé : {left:.3} kg restent sur {first:.3}");
+        assert!(left < 0.9 * first);
+    }
+
+    /// Le 1,3,5-trinitrobenzène détone ; la pièce d'acier voisine reçoit le souffle.
+    #[test]
+    fn a_created_explosive_detonates_when_heated() {
+        let mut atoms = vec![("C", 0, 0, 1)];
+        for i in 1..6 {
+            atoms.push(("C", 0, i - 1, if i % 2 == 0 { 2 } else { 1 }));
+        }
+        // Un groupe nitro un carbone sur deux : N+ lié à un O double et à un O-.
+        for k in 0..3 {
+            let n = atoms.len();
+            atoms.extend([("N", 1, 2 * k, 1), ("O", 0, n, 2), ("O", -1, n, 1)]);
+        }
+        let Created::Solid(explosive) = invent(&atoms, &[(5, 0, 2)]) else {
+            panic!("solide attendu");
+        };
+        assert!(creations::fate(explosive.name).blast.is_some());
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let charge = put(&mut scene, explosive.name, [0.0, 0.0, 0.05], [0.1; 3]);
+        put(&mut scene, "ACIER CR-MO", [0.4, 0.0, 0.05], [0.1; 3]);
+        torched(&mut scene, charge, 30.0);
+        assert!(!scene.objects.contains_key(&charge));
+        println!("{:?} {:?}", scene.view().notes(), scene.broken);
+        assert!(
+            scene
+                .broken
+                .as_ref()
+                .is_some_and(|t| t.contains("BAR AU PLUS"))
+        );
+    }
+
+    /// Une molécule organique solide brûle : elle prend feu au chalumeau et perd sa masse.
+    #[test]
+    fn a_created_fuel_catches_fire() {
+        // Glycine : H2N-CH2-COOH.
+        let atoms = [
+            ("N", 0, 0, 1),
+            ("C", 0, 0, 1),
+            ("C", 0, 1, 1),
+            ("O", 0, 2, 2),
+            ("O", 0, 2, 1),
+        ];
+        let Created::Solid(fuel) = invent(&atoms, &[]) else {
+            panic!("solide attendu");
+        };
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let bar = put(&mut scene, fuel.name, [0.0, 0.0, 0.05], [0.1; 3]);
+        let first = scene.objects[&bar].mass;
+        let mut power: f64 = 0.0;
+        for step in 0..(20.0 / TIME_STEP) as u32 {
+            if step.is_multiple_of(200) && scene.objects.contains_key(&bar) {
+                scene.heat(bar, None);
+            }
+            scene.step().unwrap();
+            power = power.max(scene.fire.as_ref().map_or(0.0, Fires::power));
+        }
+        let left = scene.objects.get(&bar).map_or(0.0, |o| o.mass);
+        println!("glycine : {power:.0} W au plus, {left:.3} kg sur {first:.3}");
+        assert!(power > 0.0 && left < 0.95 * first);
+    }
+
+    /// L'éthanol se verse : la nappe a sa densité et ne mouille pas.
+    #[test]
+    fn a_created_liquid_pours_from_the_hose() {
+        let atoms = [("C", 0, 0, 1), ("C", 0, 0, 1), ("O", 0, 1, 1)];
+        let Created::Liquid(ethanol) = invent(&atoms, &[]) else {
+            panic!("liquide attendu");
+        };
+        assert!(!ethanol.water && (600.0..1000.0).contains(&ethanol.density));
+        let mut scene = Scene::new(Kind::Site).unwrap();
+        let pan = put(&mut scene, "PIN", [0.0, 0.0, 0.05], [0.1; 3]);
+        scene.fill_hose(ethanol);
+        let jet = Some((DVec3::new(-2.0, 0.0, 1.0), DVec3::new(0.9, 0.0, -0.436)));
+        for _ in 0..(3.0 / TIME_STEP) as u32 {
+            scene.hose(jet);
+            scene.step().unwrap();
+        }
+        assert_eq!(scene.flood.as_ref().map(Flood::liquid), Some(ethanol));
+        assert!(scene.near(pan).is_none_or(|near| near.wet.is_none()));
+        // Revenir à l'eau assèche la nappe et repart avec elle.
+        scene.fill_hose(Poured::WATER);
+        scene.hose(jet);
+        assert_eq!(scene.flood.as_ref().map(Flood::liquid), Some(Poured::WATER));
     }
 
     /// Un peu d'eau attise le magnésium en feu ; une lance d'incendie l'éteint.

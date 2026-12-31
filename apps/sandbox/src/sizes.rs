@@ -1,9 +1,38 @@
 //! Saisie au clavier des dimensions de la forme à poser.
 
+use winit::keyboard::KeyCode;
+
 use crate::build::{Brush, LONGEST, THINNEST, metres};
 
 /// Caractères au plus par champ.
 const WIDTH: usize = 6;
+
+/// Chiffre ou point d'une touche, sans Maj sur un clavier français. Le point est
+/// aussi sur « , », « ; » et « : ».
+pub fn typed(key: KeyCode) -> Option<char> {
+    Some(match key {
+        KeyCode::Digit0 | KeyCode::Numpad0 => '0',
+        KeyCode::Digit1 | KeyCode::Numpad1 => '1',
+        KeyCode::Digit2 | KeyCode::Numpad2 => '2',
+        KeyCode::Digit3 | KeyCode::Numpad3 => '3',
+        KeyCode::Digit4 | KeyCode::Numpad4 => '4',
+        KeyCode::Digit5 | KeyCode::Numpad5 => '5',
+        KeyCode::Digit6 | KeyCode::Numpad6 => '6',
+        KeyCode::Digit7 | KeyCode::Numpad7 => '7',
+        KeyCode::Digit8 | KeyCode::Numpad8 => '8',
+        KeyCode::Digit9 | KeyCode::Numpad9 => '9',
+        KeyCode::KeyM | KeyCode::Comma | KeyCode::Period | KeyCode::NumpadDecimal => '.',
+        _ => return None,
+    })
+}
+
+/// Ce qu'une touche fait d'une saisie ou d'un dessin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Stay,
+    Finish,
+    Cancel,
+}
 
 /// Saisie en cours : un champ par dimension de la forme. Le pinceau suit chaque
 /// frappe tant que le nombre est valable, donc l'aperçu aussi.
@@ -48,6 +77,22 @@ impl Sizes {
         if let Some(value) = Self::value(&self.texts[self.field]) {
             brush.size[brush.form.dimensions()[self.field].1] = value;
         }
+    }
+
+    /// Une touche de la saisie : valider et annuler reviennent à l'appelant.
+    pub fn key(&mut self, key: KeyCode, brush: &mut Brush) -> Answer {
+        match key {
+            KeyCode::Tab => self.next(),
+            KeyCode::Backspace => self.erase(brush),
+            KeyCode::Enter | KeyCode::NumpadEnter => return Answer::Finish,
+            KeyCode::Escape => return Answer::Cancel,
+            _ => {
+                if let Some(c) = typed(key) {
+                    self.write(c, brush);
+                }
+            }
+        }
+        Answer::Stay
     }
 
     /// Chiffre ou point.

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::FRAC_PI_2;
 use std::sync::Arc;
 
-use engine_core::{DQuat, DVec3, SimulationError};
+use engine_core::{DQuat, DVec3, SimulationError, shape_gap};
 use physics_structures::{Fixing, PartId, Support};
 
 use super::{Aim, Drawn, Refusal, Scene, View, bounds};
@@ -53,6 +53,65 @@ fn spot(aim: Option<&Aim>, snap: bool) -> Result<DVec3, Refusal> {
         round(aim.point.y),
         aim.point.z,
     ))
+}
+
+/// Un assemblage montré hors de toute partie : le temps n'y passe pas.
+pub struct MockUp {
+    pub view: View,
+    /// Rang dans l'objet de la pièce dont chaque morceau est fait.
+    pub ranks: BTreeMap<PartId, usize>,
+    /// Paires de pièces qui se chevauchent.
+    pub overlaps: BTreeSet<(usize, usize)>,
+    /// Paires de pièces qui se touchent.
+    pub touching: BTreeSet<(usize, usize)>,
+    /// Pourquoi un trou demandé n'a pas pu être percé.
+    pub refused: Option<Refusal>,
+}
+
+/// Construit la maquette d'un objet, son milieu de base en `at`.
+pub fn mock_up(gadget: &Gadget, at: DVec3) -> Result<MockUp, SimulationError> {
+    let mut scene = Scene::bare()?;
+    let (parts, refused) = scene.assemble(gadget, at, 0.0)?;
+    let mut ranks = BTreeMap::new();
+    for (rank, &part) in parts.iter().enumerate() {
+        for id in scene.structures.whole(part) {
+            ranks.insert(id, rank);
+        }
+    }
+    let (mut overlaps, mut touching) = (BTreeSet::new(), BTreeSet::new());
+    for (&id, &rank) in &ranks {
+        let Some((position, turn)) = scene.placed(id) else {
+            continue;
+        };
+        let shape = scene.objects[&id].shape.as_ref();
+        for touch in (scene.structures).touching(&scene.simulation, shape, position, turn) {
+            if let Support::Part(other) = touch.support
+                && let Some(&their) = ranks.get(&other)
+                && their != rank
+            {
+                touching.insert((rank.min(their), rank.max(their)));
+            }
+        }
+        for (&other, &their) in &ranks {
+            if their <= rank {
+                continue;
+            }
+            let theirs = scene.objects[&other].shape.as_ref();
+            if let Some((place, way)) = scene.placed(other)
+                && shape_gap((shape, position, turn), (theirs, place, way))
+                    .is_some_and(|(distance, _)| distance < -2e-3)
+            {
+                overlaps.insert((rank, their));
+            }
+        }
+    }
+    Ok(MockUp {
+        view: scene.view(),
+        ranks,
+        overlaps,
+        touching,
+        refused,
+    })
 }
 
 impl View {
@@ -109,20 +168,22 @@ impl Scene {
         gadget: &Gadget,
         at: DVec3,
     ) -> Result<Vec<PartId>, SimulationError> {
-        let parts = self.assemble(gadget, at, 0.0)?;
+        let (parts, _) = self.assemble(gadget, at, 0.0)?;
         self.journal.clear();
         Ok(parts)
     }
 
-    /// Pose les pièces d'un objet, sans vérifier la place. Rend un morceau de chacune.
+    /// Pose les pièces d'un objet, sans vérifier la place. Rend un morceau de chacune, et
+    /// pourquoi le premier trou refusé l'a été.
     fn assemble(
         &mut self,
         gadget: &Gadget,
         at: DVec3,
         yaw: f64,
-    ) -> Result<Vec<PartId>, SimulationError> {
+    ) -> Result<(Vec<PartId>, Option<Refusal>), SimulationError> {
         let turn = DQuat::from_rotation_z(yaw);
         let mut parts: Vec<PartId> = Vec::new();
+        let mut refused = None;
         for op in &gadget.ops {
             match op {
                 Op::Place {
@@ -159,27 +220,35 @@ impl Scene {
                     turn: way,
                 } => {
                     let (position, way) = (at + turn * *position, turn * *way);
-                    self.repeat(Op::Drill {
+                    let done = self.repeat(Op::Drill {
                         brush: *brush,
                         rank: self.rank(Support::Part(parts[*rank])).unwrap_or(usize::MAX),
                         position,
                         turn: way,
                     })?;
-                    parts[*rank] = *self.objects.keys().last().unwrap_or(&parts[*rank]);
+                    match done {
+                        // La pièce percée est faite de morceaux neufs, ajoutés à la fin.
+                        Ok(()) => {
+                            parts[*rank] = *self.objects.keys().last().unwrap_or(&parts[*rank]);
+                        }
+                        Err(refusal) => {
+                            refused.get_or_insert(refusal);
+                        }
+                    }
                 }
                 Op::Motor(part) => {
                     if let Some(rank) = self.rank(Support::Part(parts[*part])) {
-                        self.repeat(Op::Motor(rank))?;
+                        let _ = self.repeat(Op::Motor(rank))?;
                     }
                 }
                 Op::Engine(floor, shaft) => {
                     let ranks = [floor, shaft].map(|&k| self.rank(Support::Part(parts[k])));
                     if let [Some(floor), Some(shaft)] = ranks {
-                        self.repeat(Op::Engine(floor, shaft))?;
+                        let _ = self.repeat(Op::Engine(floor, shaft))?;
                     }
                 }
                 Op::Fill(point, stock) => {
-                    self.repeat(Op::Fill(at + turn * *point, *stock))?;
+                    let _ = self.repeat(Op::Fill(at + turn * *point, *stock))?;
                 }
                 Op::Remove(_) | Op::Ball { .. } | Op::Torch(..) | Op::Burst(_) => {}
             }
@@ -187,11 +256,12 @@ impl Scene {
         if gadget.open {
             self.chambers.skip(&parts);
         }
-        Ok(parts)
+        Ok((parts, refused))
     }
 
     /// Fait une action d'un scénario et la note ; ses rangs sont ceux de la scène.
-    fn repeat(&mut self, op: Op) -> Result<(), SimulationError> {
+    fn repeat(&mut self, op: Op) -> Result<Result<(), Refusal>, SimulationError> {
+        let mut done = Ok(());
         let part = |scene: &Self, rank: usize| scene.objects.keys().copied().nth(rank);
         match op {
             Op::Drill {
@@ -201,7 +271,7 @@ impl Scene {
                 turn,
             } => {
                 if let (Some(id), Some(tool)) = (part(self, rank), brush.tool()) {
-                    let _ = self.hollow(id, brush, &tool, position, turn)?;
+                    done = self.hollow(id, brush, &tool, position, turn)?;
                 }
             }
             Op::Motor(rank) => {
@@ -216,7 +286,7 @@ impl Scene {
             _ => {}
         }
         self.note(op);
-        Ok(())
+        Ok(done)
     }
 
     /// Fait un objet de la construction visée : la pièce, et de proche en proche tout ce qui
@@ -364,6 +434,7 @@ impl Scene {
         let gadget = Gadget {
             name: String::new(),
             ops,
+            mates: Vec::new(),
             open: false,
         };
         Ok((gadget, broken))
@@ -478,7 +549,7 @@ mod tests {
                 threads.spawn(move || {
                     let mut scene = empty();
                     let at = DVec3::new(1.0, 2.0, 0.0);
-                    let ids = scene.assemble(&gadget, at, 2.0 * NOTCH).unwrap();
+                    let (ids, _) = scene.assemble(&gadget, at, 2.0 * NOTCH).unwrap();
                     for _ in 0..30 {
                         scene.step().unwrap();
                     }

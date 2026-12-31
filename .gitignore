@@ -6,9 +6,11 @@
 # Résultats de simulation exportés
 /output/
 
-# Scénarios, replays et objets enregistrés par le bac à sable
+# Scénarios, replays, objets et pièces enregistrés par le bac à sable
 sauvegardes/
 objets/
+pieces/
+materiaux/
 
 # Réglages locaux
 .claude/settings.local.json

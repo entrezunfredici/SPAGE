@@ -160,6 +160,30 @@ impl Scene {
         self.drives.holes.iter().filter_map(placed).collect()
     }
 
+    /// Retient l'alésage d'une pièce tournée qu'on pose : un axe s'y centre comme dans un
+    /// trou percé. `part` en est un morceau ; la pose est celle de son pinceau.
+    pub(super) fn keep_bore(&mut self, part: PartId, brush: &Brush, pose: (DVec3, DQuat)) {
+        if brush.form != Form::Custom {
+            return;
+        }
+        let Some(lathe) = brush.outline.lathe().filter(|l| l.bore > 0) else {
+            return;
+        };
+        let Some((at, turn)) = self.placed(part) else {
+            return;
+        };
+        let back = turn.inverse();
+        let whole = lathe.size();
+        self.drives.holes.push(Hole {
+            part,
+            center: back * (pose.0 - at),
+            axis: back * (pose.1 * DVec3::Z),
+            diameter: f64::from(lathe.bore) * 1e-3 * brush.size.x / whole.x,
+            length: brush.size.z,
+            bottom: None,
+        });
+    }
+
     /// Perce, et retient où est le trou s'il est rond.
     pub(super) fn hollow(
         &mut self,

@@ -32,8 +32,62 @@ pub const LONGEST: usize = 24;
 pub struct Gadget {
     pub name: String,
     pub ops: Vec<Op>,
+    /// Contraintes de l'atelier : elles ne servent qu'à le rouvrir.
+    pub mates: Vec<Mate>,
     /// Il ne peut rien enfermer : inutile de chercher des volumes clos autour de ses pièces.
     pub open: bool,
+}
+
+/// Une contrainte entre deux pièces : la première suit la seconde.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mate {
+    pub child: usize,
+    pub parent: usize,
+    /// Deux axes alignés ; sinon deux faces plaquées.
+    pub axis: bool,
+    /// Un point de la face ou de l'axe, et sa direction.
+    pub point: DVec3,
+    pub way: DVec3,
+}
+
+const MATE: &str = "contrainte\t";
+
+impl Mate {
+    fn text(&self) -> String {
+        let kind = if self.axis { "axe" } else { "face" };
+        let [p, w] = [self.point, self.way];
+        format!(
+            "{MATE}{}\t{}\t{kind}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}",
+            self.child, self.parent, p.x, p.y, p.z, w.x, w.y, w.z
+        )
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split('\t');
+        let child = fields.next()?.parse().ok()?;
+        let parent = fields.next()?.parse().ok()?;
+        let axis = match fields.next()? {
+            "axe" => true,
+            "face" => false,
+            _ => return None,
+        };
+        let mut values = [0.0_f64; 6];
+        for value in &mut values {
+            *value = fields
+                .next()?
+                .parse()
+                .ok()
+                .filter(|v: &f64| v.is_finite())?;
+        }
+        let [px, py, pz, wx, wy, wz] = values;
+        fields.next().is_none().then_some(Self {
+            child,
+            parent,
+            axis,
+            point: DVec3::new(px, py, pz),
+            way: DVec3::new(wx, wy, wz),
+        })
+    }
 }
 
 /// Le texte réduit à ce que la police sait écrire dans un nom.
@@ -68,6 +122,10 @@ impl Gadget {
         for op in &self.ops {
             text += &op.line();
         }
+        for mate in &self.mates {
+            text += &mate.text();
+            text.push('\n');
+        }
         text
     }
 
@@ -80,7 +138,14 @@ impl Gadget {
         let name = clean(name.ok_or("objet sans nom")?);
         let mut ops = Vec::new();
         let mut count = 0;
+        let mut mates = Vec::new();
         for line in lines {
+            if let Some(mate) = line.strip_prefix(MATE) {
+                let mate = Mate::parse(mate)
+                    .filter(|m| m.child < count && m.parent < count && m.child != m.parent);
+                mates.push(mate.ok_or_else(|| format!("contrainte illisible : {line}"))?);
+                continue;
+            }
             let op = Op::parse(line)?;
             // Une action ne peut citer que des pièces déjà posées.
             let known = |rank: &usize| *rank < count;
@@ -105,6 +170,7 @@ impl Gadget {
         Ok(Self {
             name,
             ops,
+            mates,
             open: false,
         })
     }
@@ -311,6 +377,7 @@ impl Kit {
         Gadget {
             name: name.into(),
             ops: self.ops,
+            mates: Vec::new(),
             open,
         }
     }

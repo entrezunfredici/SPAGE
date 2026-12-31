@@ -10,6 +10,7 @@ use physics_fluids::{FluidError, Panels, Shallow};
 use physics_structures::PartId;
 
 use super::{Drawn, GRAVITY, Mesh, TIME_STEP, Visual, water::WATER_MESH};
+use crate::creations::Poured;
 use crate::mesh::Vertex;
 use crate::ray::Hitbox;
 
@@ -21,8 +22,7 @@ const CELLS: usize = 200;
 const SIDE: f64 = 0.1;
 /// La nappe avance une fois tous les tant de pas de la scène.
 const STRIDE: u64 = 2;
-/// Eau à 20 °C : kg/m³ et m²/s.
-const DENSITY: f64 = 998.2;
+/// Eau à 20 °C : m²/s.
 const VISCOSITY: f64 = 1.0e-6;
 /// Frottement d'un sol lisse, et épaisseur d'une flaque : ordres de grandeur.
 const FRICTION: f64 = 0.003;
@@ -105,6 +105,8 @@ struct Columns {
 pub type Block = (DVec3, DVec3);
 
 pub struct Flood {
+    /// Ce qui coule : de l'eau, ou un liquide créé.
+    liquid: Poured,
     water: Shallow,
     /// De bas en haut.
     roofs: Vec<Roof>,
@@ -157,6 +159,7 @@ impl Flood {
         // Calée sur les mailles : les murs alignés sur la grille du jeu tombent juste.
         let corner = |x: f64| (x / SIDE).round() * SIDE - 0.5 * CELLS as f64 * SIDE;
         Ok(Self {
+            liquid: Poured::WATER,
             covered: vec![false; water.len()],
             water,
             roofs: Vec::new(),
@@ -176,6 +179,16 @@ impl Flood {
             steps: 0,
             fresh: true,
         })
+    }
+
+    /// La même nappe, pour un autre liquide. La viscosité reste celle de l'eau.
+    pub fn of(mut self, liquid: Poured) -> Self {
+        self.liquid = liquid;
+        self
+    }
+
+    pub fn liquid(&self) -> Poured {
+        self.liquid
     }
 
     fn cell(&self, x: DVec3) -> Option<usize> {
@@ -608,10 +621,14 @@ impl Flood {
             let point = drop.x + distance * toward;
             let relative = drop.v - body.velocity - body.spin.cross(point - body.position);
             let into = relative.dot(normal).min(0.0) * normal;
-            pushes.push((body.id, point, DENSITY * volume / TIME_STEP * into));
+            pushes.push((
+                body.id,
+                point,
+                self.liquid.density * volume / TIME_STEP * into,
+            ));
             let area = self.panels[&body.id].area();
             let film = self.wetted.entry(body.id).or_default();
-            *film = (*film + DENSITY * volume).min(HELD * area);
+            *film = (*film + self.liquid.density * volume).min(HELD * area);
             // Elle ruisselle ensuite le long de la pièce.
             drop.x = point + 0.02 * normal;
             drop.v = 0.5 * (drop.v - into) + 0.3 * normal;
@@ -696,7 +713,8 @@ impl Flood {
         if !wet {
             return roof;
         }
-        let weigh = |level: f64, z: f64| DENSITY * GRAVITY.length() * (level - z).max(0.0);
+        let weigh =
+            |level: f64, z: f64| self.liquid.density * GRAVITY.length() * (level - z).max(0.0);
         // Sous une pièce posée, la pression passe d'un bord à l'autre.
         let below = |center: DVec3| {
             let at = center - self.origin;
@@ -712,7 +730,7 @@ impl Flood {
             if normal.z > 0.7
                 && let Some(depth) = above(center)
             {
-                return DENSITY * GRAVITY.length() * depth;
+                return self.liquid.density * GRAVITY.length() * depth;
             }
             let (level, cell) = if normal.z.abs() > 0.7 {
                 (below(center), self.cell(center))
@@ -729,7 +747,7 @@ impl Flood {
             let [u, v] = cell.map_or([0.0; 2], |i| self.water.velocity(i));
             let own = body.velocity + body.spin.cross(center - body.position);
             let against = (DVec3::new(u, v, 0.0) - own).dot(-normal);
-            still + 0.5 * DRAG * DENSITY * against * against.abs()
+            still + 0.5 * DRAG * self.liquid.density * against * against.abs()
         };
         let mut loads = self.panels[&body.id].loads(body.position, body.orientation, pressure);
         let total: DVec3 = loads.iter().map(|(_, force)| *force).sum();
@@ -764,7 +782,7 @@ impl Flood {
                 if let Some(&(z, Some(id))) = roof.tops.get(&i)
                     && id == body.id
                 {
-                    let own = DENSITY * SIDE * SIDE * water.depth(i);
+                    let own = self.liquid.density * SIDE * SIDE * water.depth(i);
                     mass += own;
                     moment += own * self.top(i, z);
                 }
@@ -779,6 +797,10 @@ impl Flood {
     /// Part de la surface d'une pièce que l'eau mouille : tout si la nappe couvre `at`, le
     /// quart bas de la pièce.
     pub fn wet(&self, id: PartId, at: DVec3) -> f64 {
+        // Un liquide créé porte les pièces, mais ne les refroidit ni ne les attaque.
+        if !self.liquid.water {
+            return 0.0;
+        }
         let columns = self.columns.get(&id);
         let deep = columns.is_some_and(|columns| {
             (columns.cells.iter())
@@ -875,7 +897,11 @@ impl Flood {
             visual: Visual {
                 mesh,
                 scale,
-                color: [0.10, 0.38, 0.62],
+                color: if self.liquid.water {
+                    [0.10, 0.38, 0.62]
+                } else {
+                    [0.72, 0.52, 0.12]
+                },
                 opacity,
                 material: None,
             },
